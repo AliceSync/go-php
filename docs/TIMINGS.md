@@ -1,6 +1,6 @@
 # 50 项脚本耗时
 
-下文的计时与“当前”列对应首版 `40ca659`，见[该版源码摘要](bench/v1-source.sha256)。新增的虚拟机池、Web 实测与首版回归对照见[订单试算测试](WEB_BENCH.md)。
+最近一次复测见[六组规则、50 项脚本和 Web 试算](SHOWCASE_BENCH.md)。下文的计时与“当前”列对应首版 `40ca659`，见[该版源码摘要](bench/v1-source.sha256)。新增的虚拟机池、Web 实测与首版回归对照见[订单试算测试](WEB_BENCH.md)。
 
 [测量方法](BENCHMARKING.md) · [3,750 条计时](bench/timings.csv) · [72 份 PHP 运行配置](bench/php.csv) · [完整请求](SERVICE.md)
 

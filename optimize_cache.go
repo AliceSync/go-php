@@ -15,6 +15,9 @@ const (
 	readConstant
 	readNested
 	readMatch
+	readPredicates
+	readList
+	readKeyed
 )
 
 func literalRead(x, y *instruction) uint8 {
@@ -90,19 +93,18 @@ func (f *frame) nestedRead(x, y, z *instruction, pc int) bool {
 
 func (r *run) cachedIndex(a *array, v Value, pc int) Value {
 	hint := &r.columns[pc%len(r.columns)]
-	i := int(*hint)
-	if i >= len(a.items) || a.items[i].Key != v {
-		k := key{i: v.n}
-		if v.kind == KindString {
-			k = key{text: true, s: v.str()}
-		}
-		pos, ok := a.find(k)
-		if !ok {
-			return Null()
-		}
-		i = pos
-		*hint = uint8(i)
+	k := key{i: v.n}
+	if v.kind == KindString {
+		k = key{text: true, s: v.str()}
 	}
+	if p := k.at(a, int(*hint)); p != nil {
+		return p.read()
+	}
+	i, ok := a.find(k)
+	if !ok {
+		return Null()
+	}
+	*hint = uint8(i)
 	return a.items[i].Value.read()
 }
 

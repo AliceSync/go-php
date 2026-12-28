@@ -27,14 +27,32 @@ func (t token) word() string {
 	}
 	return t.kind
 }
+
+// PHP names fold ASCII letters only. Unicode case folding can alias
+// distinct byte strings (notably non-ASCII identifiers).
+func lowerByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + 32
+	}
+	return c
+}
+func nameIs(s, folded string) bool {
+	if len(s) != len(folded) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if lowerByte(s[i]) != folded[i] {
+			return false
+		}
+	}
+	return true
+}
 func lower(s string) string {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= 'A' && s[i] <= 'Z' {
 			b := []byte(s)
 			for j := i; j < len(b); j++ {
-				if b[j] >= 'A' && b[j] <= 'Z' {
-					b[j] += 32
-				}
+				b[j] = lowerByte(b[j])
 			}
 			return string(b)
 		}

@@ -1,9 +1,6 @@
 package php
 
-import (
-	"context"
-	"math"
-)
+import "math"
 
 // Reduce an integer arithmetic progression in closed form only if a
 // conservative bound proves that *every* partial sum and intermediate
@@ -22,7 +19,7 @@ func progression(r *run, t transform, i, dst *Value, n, cost int64) bool {
 	// A context with a deadline, cancellation, or a custom Err implementation
 	// still gets checkpoints at the normal instruction granularity.
 	stride := n
-	if r.ctx != context.Background() && r.ctx != context.TODO() {
+	if r.mustPoll() {
 		stride = max(1, 256/cost)
 	}
 	for n > 0 {
@@ -49,6 +46,29 @@ func remainderSum(r *run, t transform, i, dst *Value, n, cost int64) bool {
 		return false
 	}
 	x, delta := t.eval(i.n), t.scale%t.mod
+	// A complete period visits each residue congruent to x modulo gcd
+	// exactly once, then returns to x. Its sum is an arithmetic series.
+	// Keep normal checkpoint spacing for timeouts and custom contexts.
+	if n >= 128 && !r.mustPoll() {
+		g := t.mod
+		for d := delta; d != 0; {
+			g, d = d, g%d
+		}
+		period := t.mod / g
+		if count := n - n%period; count != 0 {
+			// Endpoints fit by the modulus bound. Halve the even
+			// factor first so every product fits by the sum bound.
+			ends := 2*(x%g) + (t.mod - g)
+			if count&1 == 0 {
+				dst.n += (count / 2) * ends
+			} else {
+				dst.n += count * (ends / 2)
+			}
+			i.n += count
+			n -= count
+			r.step(count * cost)
+		}
+	}
 	for n > 0 {
 		batch := min(n, int64(32))
 		sum := dst.n

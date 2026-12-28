@@ -33,6 +33,7 @@ type stmt struct {
 type capture struct {
 	name string
 	ref  bool
+	slot uint32 // compiler-derived destination in the closure, never serialized
 }
 type param struct {
 	name, typ, visibility   string

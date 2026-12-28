@@ -3,6 +3,7 @@ package php_test
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	php "github.com/AliceSync/go-php"
@@ -340,5 +341,58 @@ func TestNestedKeys(t *testing.T) {
 			p := checkedPlan(t, init+"$v="+expr+";return [$v,$a];", "index.nested", true)
 			checkPlanBudget(t, p, nil, true)
 		}
+	}
+}
+
+func TestGroupedMatch(t *testing.T) {
+	var rows []php.Value
+	for i := 0; i < 19; i++ {
+		pairs := []php.Pair{
+			{Key: php.String("kind"), Value: php.Int(int64(i % 4))},
+			{Key: php.String("group"), Value: []php.Value{php.Int(-1), php.String("02"), php.String("2"), php.String("g")}[i%4]},
+			{Key: php.String("units"), Value: php.Int(int64(i + 2))},
+		}
+		if i%2 == 0 {
+			pairs[0], pairs[2] = pairs[2], pairs[0]
+		}
+		v, err := php.Array(pairs...)
+		must(t, err)
+		rows = append(rows, v)
+	}
+	const loop = `foreach($items as $v){
+		$m=match($v['kind']){0,1=>2,2=>-3,default=>0};
+		$key=$v['group'];
+		$a[$key]=($a[$key]??7)+$m*$v['units'];
+	}return [$a,$m,$key,$v];`
+	in := map[string]php.Value{"items": php.List(rows...)}
+	for i, src := range []string{
+		"$a=[];" + loop,
+		"$a=[];" + strings.Replace(loop, "+$m*$v['units']", "-$m", 1),
+		"$a=[];" + strings.Replace(loop, "+$m*$v['units']", "+($v['units']-$m)", 1),
+		"$a=[];$m=&$key;" + loop,
+		"$a=[];$v=&$m;" + loop,
+		"$a=[];$x=&$a;" + loop,
+		"$a=[];$items[9]['units']=PHP_INT_MAX;" + loop,
+		"$a=[];unset($items[10]['kind']);" + loop,
+		"$a=[];$items[4]['group']=[];" + loop,
+		"$a=[];$items[11]['units']='42';" + loop,
+		`enum Weight:int{case A=3;case B=4;case C=9;}
+		$a=[];foreach($items as $v){
+			$m=match($v['kind']){0=>Weight::A,2=>Weight::B,default=>Weight::C};
+			$key=$v['group'];
+			$a[$key]=($a[$key]??0)+$m->value*$v['units'];
+		}return [$a,$m->value,$key,$v];`,
+	} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			p := checkedPlan(t, src, "foreach.match.group", true)
+			checkPlanBudget(t, p, in, i == 0 || i == 10)
+		})
+	}
+	for _, src := range []string{
+		strings.Replace(loop, "$key=$v['group'];", "$m=$v['group'];", 1),
+		strings.Replace(loop, "$a[$key]", "$m[$key]", -1),
+		strings.Replace(loop, "$v['units']", "nextValue()", 1),
+	} {
+		checkedPlan(t, "$a=[];"+src, "foreach.match.group", false)
 	}
 }

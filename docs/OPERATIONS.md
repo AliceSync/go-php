@@ -37,7 +37,7 @@ func newSession(w io.Writer) *php.VM {
 
 每次顶层执行单独计量。`Run` 后另调 `Call` 会重置预算。嵌套回调、`require` 和同一次执行中的生成器恢复共用预算。`MapInts` 整批共用一次预算。Go 连续调用 `Next` 时要另用共享截止时间和总条数限制整条流。
 
-`Eval` 的截止时间包含编译。单独编译可用 `CompileContext` 或 `CompileFileContext`。单个源文件上限 1 MiB，词法单元最多 120,000 个，解析嵌套上限 256 层。宿主另需限定文件数、输入总量、并行编译数和回调分配。指令包限制见[格式说明](OPCODE.md#format)。
+解释器在入口固定截止时间，通过绝对时间和上下文检查取消。仅在编译或 Go 回调调用 `Call.Context()` 等需要时创建带时限的上下文，嵌套调用不延长原始期限。`Eval` 的截止时间包含编译。单独编译可用 `CompileContext` 或 `CompileFileContext`。单个源文件上限 1 MiB，词法单元最多 120,000 个，解析嵌套上限 256 层。宿主另需限定文件数、输入总量、并行编译数和回调分配。指令包限制见[格式说明](OPCODE.md#format)。
 
 <a id="errors"></a>
 
@@ -63,6 +63,6 @@ func newSession(w io.Writer) *php.VM {
 ## 并发与换版
 
 1. 启动时编译或打开只读程序。在独立 VM 加载入口并校验业务样例，捕获重名、类依赖、模块路径和绑定错误。
-2. 每个独立请求独占一个 VM。[池](WEB.md#pool)用 `Size` 限制并行度，用 `MaxWaiting` 限制等待者数量。给每次 `Run` 传入带截止时间的上下文，处理 `pool.ErrFull`。用[完整请求](SERVICE.md)测吞吐，并用[尾延迟数据](PERFORMANCE.md#gc)评估并发度。
+2. 每个独立请求独占一个 VM。[池](WEB.md#pool)用 `Size` 限制并行度，用 `MaxWaiting` 限制等待者数量。给每次 `Run` 传入带截止时间的上下文，处理 `pool.ErrFull`。用[完整请求](SERVICE.md)测吞吐，分别查看[排队、执行与总延迟](SHOWCASE_BENCH.md#latency)。维持槽位数不变时，增加等待者可能显著推高总延迟的 P99。
 3. 升级时用新模块集创建新 VM。每个请求固定使用一个版本，旧请求结束后释放旧模块。新包验证失败时保留当前版本。[在线换版示例](RELOAD.md)
 4. 记录版本、错误类别、耗时和资源统计。对脚本正文、输出、路径及错误内容做脱敏。

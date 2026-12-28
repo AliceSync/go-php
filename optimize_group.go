@@ -14,7 +14,7 @@ type groupLoop struct {
 func indexedBy(p *place, reg int) bool {
 	return len(p.path) == 1 && p.path[0].op == "index" && p.path[0].key == reg
 }
-func planGroup(body []instruction, pc, val, iterKey int) (*groupLoop, int) {
+func planGroup(body []instruction, pc, val, iterKey int, match *matchRows) (*groupLoop, int) {
 	if len(body) < 10 || body[len(body)-1].op != opWrite {
 		return nil, -1
 	}
@@ -72,7 +72,11 @@ func planGroup(body []instruction, pc, val, iterKey int) (*groupLoop, int) {
 	q.initial = base.n
 	q.subtract = op.op == opSub
 	expr := body[7 : len(body)-2]
-	if len(expr) == 1 && expr[0].a == op.c {
+	if match != nil {
+		if !match.planTerm(expr, op.c) {
+			return nil, -1
+		}
+	} else if len(expr) == 1 && expr[0].a == op.c {
 		switch x := expr[0]; x.op {
 		case opLoad:
 			if x.b != val {
@@ -97,7 +101,7 @@ func planGroup(body []instruction, pc, val, iterKey int) (*groupLoop, int) {
 	return &q, dst
 }
 
-func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, cost int64) bool {
+func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, cost int64, match *selection) bool {
 	a, ok := it.data.(*array)
 	if !ok || dst.kind != KindArray {
 		return false
@@ -112,7 +116,7 @@ func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, 
 	var group *Value
 	if q.group >= 0 {
 		group = f.slots[q.group].target()
-		if group == dst || group == val || group == iterKey {
+		if group == dst || group == val || group == iterKey || match != nil && group == match.level {
 			return false
 		}
 	}
@@ -128,6 +132,7 @@ func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, 
 			return false
 		}
 		var lastGroup Value
+		var lastArm int
 		used, total := int64(0), int64(0)
 	outer:
 		for used < count {
@@ -162,8 +167,14 @@ func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, 
 				break outer
 			}
 			k, _ := keyOf(label)
-			amount := q.delta
-			if q.expr != nil {
+			amount, bill := q.delta, cost
+			var arm int
+			if match != nil {
+				amount, bill, arm, ok = match.term(v, &hints)
+				if !ok {
+					break outer
+				}
+			} else if q.expr != nil {
 				amount, ok = q.expr.eval(v, &hints)
 				if !ok {
 					break outer
@@ -175,7 +186,7 @@ func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, 
 				amount = v.n
 			}
 			j, exists := out.find(k)
-			prior, bill := q.initial, cost
+			prior := q.initial
 			if exists {
 				cur := out.items[j].Value
 				if cur.kind == KindInt {
@@ -213,7 +224,7 @@ func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, 
 			if v.kind == KindArray {
 				v.share()
 			}
-			lastGroup = label
+			lastGroup, lastArm = label, arm
 			used++
 			total += bill
 		}
@@ -221,6 +232,9 @@ func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, 
 			out.id = r.vm.id
 			if group != nil {
 				*group = lastGroup
+			}
+			if match != nil {
+				*match.level = match.choices[lastArm]
 			}
 			commitEach(f, site, it, val, iterKey, &a.items[it.n+used-1], used)
 			r.step(total)

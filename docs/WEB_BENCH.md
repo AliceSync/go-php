@@ -1,5 +1,7 @@
 # Web 试算与虚拟机池性能
 
+下文是订单池初版 `dd294ce` 的历史数据。[本轮复测](SHOWCASE_BENCH.md)包含新增的示例集和相同订单接口。
+
 [运行示例](WEB.md) · [进程内样本](bench/web.csv) · [回环样本](bench/web-loopback.csv) · [与首版配对](bench/web-paired.csv) · [验证记录](bench/web-verification.txt)
 
 Linux amd64，Intel Core Ultra 5 225H，14 个逻辑 CPU，Go 1.27.5，`CGO_ENABLED=0`、`GOGC=100`，未使用 PGO。P 表示 `GOMAXPROCS`。同机结果受调度、频率和后台任务影响，不能直接用作生产容量目标。
@@ -68,7 +70,7 @@ Linux amd64，Intel Core Ultra 5 225H，14 个逻辑 CPU，Go 1.27.5，`CGO_ENAB
 从仓库根目录运行。`--web` 使用 Linux、taskset、本地 Go 和 Python 3。将 CPU 2 换成可用编号。`--smoke` 仅快速验证结果，正式运行输出独立的 `.bench/` 目录。
 
 ```sh
-sha256sum -c docs/bench/source.sha256
+sha256sum -c docs/bench/web-source.sha256
 python3 -I scripts/report.py
 python3 -I scripts/bench.py --web --core 2 --smoke
 python3 -I scripts/bench.py --web --core 2

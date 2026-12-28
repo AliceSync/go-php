@@ -2,6 +2,8 @@
 
 Go 接收订单、检查输入、管理商品价格和并发。PHP 计算会员优惠、满减、运费与应付金额。双方在同一个进程中按值交换数据。示例只做试算，不创建订单，也不发起支付。
 
+[PHP 示例集](SHOWCASE.md)与订单页共用 HTTP 服务。两个池的 VM、脚本、宿主函数、执行限额和计数分别管理。它们共享进程内存、CPU 和连接资源。
+
 ## 启动
 
 在仓库根目录运行，使用本地 Go 工具链。无需 PHP、Node.js、数据库或前端构建步骤。
@@ -13,10 +15,11 @@ go run ./examples/web -port 8080 -pool 4 -queue 16
 打开 `http://127.0.0.1:8080/`。初始订单自动试算，结果为 **¥735.65**。增加一件机械键盘，选金卡和加急配送，点击“运行试算”，结果为 **¥1,003.40**。点击“并发试算”可发出 12 个真实请求，核对成功响应的五项金额。浏览器可能分批发送，使用过的槽位数不能代表同一时刻的并行度。
 
 - `-port` 取 0 到 65535，0 自动选端口。仅监听 IPv4 回环地址。按 Ctrl+C 停止接收请求，最多等 6 秒再强制关闭连接。[启动与停机](../examples/web/main.go) · [Go Server.Shutdown](https://pkg.go.dev/net/http#Server.Shutdown)
-- `-pool` 取 1 到 64。`-queue` 取 0 到 1024，0 表示池忙即拒绝。页面显示最近完成试算所用的槽位，最多展示 8 个槽位。最近 30 次请求只保留在当前页面。
-- 商品、[计价脚本](../examples/web/pricing.php)和[界面](../examples/web/ui/)都随程序编译。修改后重新启动。页面可以查看和复制实际运行的规则。
+- `-pool` 和 `-queue` 分别设置**每个池**的槽位数（1 到 64）和等待上限（0 到 1024）。默认两个池总计 8 个槽位、32 个等待位置，不能相互借用。等待上限为 0 表示池忙即拒绝。订单页显示最近完成试算所用的槽位，最多展示 8 个槽位。最近 30 次请求只保留在当前页面。
+- 打开 `http://127.0.0.1:8080/examples#stream/skip` 查看示例集。选择规则和输入，切换标签查看真实脚本与依赖。
+- 商品、[示例集](../examples/showcase/rules/)、[计价脚本](../examples/web/pricing.php)和[界面](../examples/web/ui/)都随程序编译。修改后重新启动。页面可以查看和复制实际运行的规则。
 
-## 一次请求
+## 一次订单试算
 
 1. [启动探针](../examples/web/pricing.go)只编译一次 `pricing.php`。独立 VM 运行默认订单核对已知结果。探针失败则不开始监听，成功后创建正式池，统计从零开始。
 2. [HTTP 入口](../examples/web/http.go)限制请求体并检查来源。[解码器](../examples/web/input.go)拒绝重复字段、额外字段和非法数量。Go 按商品目录的固定顺序构造 PHP 关联数组，记录用于核对的小计。
@@ -27,6 +30,16 @@ go run ./examples/web -port 8080 -pool 4 -queue 16
 <a id="api"></a>
 
 ## HTTP 接口
+
+### PHP 示例
+
+```sh
+curl --noproxy '*' -sS -X POST http://127.0.0.1:8080/api/examples/stock/rollback
+```
+
+`POST /api/examples/<组名>/<输入名>` 只接受[固定的 18 个 ID](SHOWCASE.md)。不接受请求体、分块传输、`Content-Encoding`、查询参数或转义路径。成功响应包含 `id`、PHP 返回的 `result` 和本次执行的 `vm`。缺货、未知状态和循环依赖等业务结果仍返回 HTTP 200。接口不接收脚本、模块路径或自定义输入。
+
+### 订单试算
 
 ```sh
 curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
@@ -48,9 +61,11 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
 {"subtotal":82700,"member":4135,"promotion":5000,"shipping":0,"total":73565}
 ```
 
-- `vm.slot` 从 1 开始。`wait_ns` 只测获取槽位，`execution_ns` 只测 `VM.Run`，包含进入 PHP 和回调 Go 的时间。二者之和不包含读请求、转换、重建、结果校验、重置与响应编码。
+### 执行指标与响应状态
+
+- `vm.slot` 在每个池内从 1 开始。`wait_ns` 只测获取槽位，`execution_ns` 只测 `VM.Run`，包含进入 PHP 和回调 Go 的时间。二者之和不包含读请求、转换、重建、结果校验、重置与响应编码。
 - `vm.steps`、`peak_depth`、`memory_charged` 来自 `LastStats`。计费字节与实际堆分配不同。[执行计量](OPERATIONS.md#limits)
-- `GET /api/pool` 返回与 `pool` 同结构的进程内统计。`GET /healthz` 返回 `ok`，仅表示 HTTP 服务存活，不执行 PHP。两者均支持 `HEAD`。
+- `GET /api/pool` 仅返回订单池的进程内统计，与 `pool` 同结构。`GET /healthz` 返回 `ok`，仅表示 HTTP 服务存活，不执行 PHP。两者均支持 `HEAD`。
 
 | 状态 | 含义 |
 | --- | --- |
@@ -58,7 +73,7 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
 | 403、404、405 | 不满足本机来源检查、路径不开放、方法不符 |
 | 408、504 | 上下文取消、排队或执行超过截止时间。断开的客户端可能收不到响应 |
 | 503 | 槽位和等待位置都已用完，返回 `pool_full` 及 `Retry-After: 1` |
-| 500 | 脚本错误、执行预算超限或结果不符合约定。对外只返回 `pricing_failed` |
+| 500 | 脚本错误、执行预算超限或结果不符合约定。仅返回 `pricing_failed` 或 `example_failed` |
 
 <a id="pool"></a>
 
@@ -81,8 +96,8 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
 ## 部署边界
 
 - 示例只接受本机主机名，检查浏览器来源，禁用跨域读取。没有登录、租户鉴权、TLS、持久订单或按用户限流，且公开展示规则和统计。请勿直接反向代理到公网。
-- HTTP 读头、读请求、写响应、空闲连接的超时分别为 2、3、5、30 秒。请求体通过 [MaxBytesReader](https://pkg.go.dev/net/http#MaxBytesReader) 限制。读取和解码之后，转换、排队及试算共用 250 ms 上下文。池只限制进入执行阶段的并发和等待量，连接数和前置解析需由接入层另限。
-- 单次脚本限 100 ms、10,000 步、16 层、单数组 32 项、累计计费 256 KiB、输出 128 字节。Go 回调和结果处理需要主动响应取消。运行第三方脚本应使用[进程隔离](../SECURITY.md)。
+- HTTP 读头、读请求、写响应、空闲连接的超时分别为 2、3、5、30 秒。请求体通过 [MaxBytesReader](https://pkg.go.dev/net/http#MaxBytesReader) 限制。订单解码后创建 250 ms 的上下文，用于转换、排队和试算。示例接口检查请求后也给排队和调用合计 250 ms。池只限制进入执行阶段的并发和等待量，连接数和前置解析需由接入层另限。
+- 两个池的脚本均限 100 ms。订单限 10,000 步、16 层、单数组 32 项、累计计费 256 KiB、输出 128 字节。示例集限 50,000 步、48 层、单数组 512 项、累计计费 1 MiB、输出 256 字节。输出限额是脚本写出的字节数，HTTP 结果另行验证。Go 回调和结果处理需要主动响应取消。运行第三方脚本应使用[进程隔离](../SECURITY.md)。
 - 商用时从授权数据源取得身份和会员等级，配合真实流量做容量与故障演练。结算需在可信服务端重新计价，并处理库存、幂等与事务。
 
-[性能数据和复测](WEB_BENCH.md) · [测试入口](TESTING.md) · [模块换版](RELOAD.md)
+[本轮性能数据](SHOWCASE_BENCH.md) · [订单池初版实测](WEB_BENCH.md) · [测试入口](TESTING.md) · [模块换版](RELOAD.md)

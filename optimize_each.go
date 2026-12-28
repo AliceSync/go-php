@@ -96,7 +96,7 @@ func planEach(loop []instruction) *eachLoop {
 	q.dst = last.a
 	if last.op == opWrite {
 		pc := loop[len(loop)-1].a + len(loop) - 1 - len(body)
-		if g, reg := planGroup(body, pc, q.val, q.key); g != nil {
+		if g, reg := planGroup(body, pc, q.val, q.key, nil); g != nil {
 			q.group = g
 			q.dst = reg
 			return &q
@@ -180,7 +180,7 @@ func (q *eachLoop) run(f *frame, site *iterSite, it *Value) bool {
 		return q.format.run(f, site, it, dst, val, key, q.cost)
 	}
 	if q.group != nil {
-		return q.group.run(f, site, it, dst, val, key, q.cost)
+		return q.group.run(f, site, it, dst, val, key, q.cost, nil)
 	}
 	if !q.append && dst.kind != KindInt && dst.kind != KindFloat {
 		return false
@@ -268,6 +268,9 @@ func (q *eachLoop) run(f *frame, site *iterSite, it *Value) bool {
 			fn, o, owner := q.call.resolve(f, dst, val, key)
 			if fn == nil {
 				return false
+			}
+			if fn.record != nil {
+				return fn.record.run(f, site, it, dst, val, key, a, o, owner, q)
 			}
 			if mutation = fn.mutation; mutation != nil {
 				cell = mutation.bind(r, o, owner)
@@ -469,7 +472,7 @@ func (c caseRef) ready(r *run, f *frame) (Value, int64, bool) {
 	if m == nil || !m.enumCase || !m.ready || !visible(m, f) || m.value.kind != KindObject {
 		return Null(), 0, false
 	}
-	v := m.value.obj().props["value"]
+	v := m.value.obj().slot("value")
 	if v == nil || v.kind != KindInt {
 		return Null(), 0, false
 	}
@@ -482,7 +485,7 @@ func (c caseRef) ready(r *run, f *frame) (Value, int64, bool) {
 // is eligible. Per-arm pricing preserves the exact step count.
 func (y *yieldLoop) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, val, key *Value) {
 	r, gf := f.r, g.f
-	if q.enumValue != y.conditional || g.closing || g.delegate != nil || len(g.handlers) > 0 ||
+	if q.enumValue != y.conditional || g.closing || g.delegating() || len(g.handlers) > 0 ||
 		r.depth >= r.vm.limits.MaxDepth || !q.enumValue && q.expr != identityExpr() {
 		return
 	}

@@ -20,6 +20,17 @@ import (
 // Supply test data as JSON on stdin, never in harness or file.
 func Run(t *testing.T, harness string, file, data []byte) *json.Decoder {
 	t.Helper()
+	var sources map[string][]byte
+	if file != nil {
+		sources = map[string][]byte{"program.php": file}
+	}
+	return RunFiles(t, harness, sources, data)
+}
+
+// RunFiles loads a closed set of reviewed files into a fresh directory.
+// Both their names and contents must be fixed by the caller, never input.
+func RunFiles(t *testing.T, harness string, sources map[string][]byte, data []byte) *json.Decoder {
+	t.Helper()
 	exe := os.Getenv("PHP_CLI")
 	info, err := os.Stat(exe)
 	if err != nil || !filepath.IsAbs(exe) || !info.Mode().IsRegular() {
@@ -40,8 +51,12 @@ func Run(t *testing.T, harness string, file, data []byte) *json.Decoder {
 	code := `
 if (PHP_VERSION_ID < 80500 || PHP_VERSION_ID >= 80600 || PHP_INT_SIZE !== 8 || PHP_SAPI !== 'cli') exit(1);
 ` + harness
-	if file != nil {
-		if err := os.WriteFile(filepath.Join(dir, "program.php"), file, 0600); err != nil {
+	for name, file := range sources {
+		base, ok := strings.CutSuffix(name, ".php")
+		if !ok || len(base) == 0 || len(base) > 48 || strings.Trim(base, "abcdefghijklmnopqrstuvwxyz") != "" {
+			t.Fatal("expected a simple PHP filename")
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), file, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}

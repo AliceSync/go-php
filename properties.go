@@ -47,9 +47,9 @@ func missing(o *object, name string, f *frame) bool {
 	}
 	m := propertyField(o, name, f)
 	if m != nil {
-		return !visible(m, f) || o.props[m.storage] == nil
+		return !visible(m, f) || o.slot(m.storage) == nil
 	}
-	return o.props[name] == nil
+	return o.slot(name) == nil
 }
 func (r *run) hasHook(o *object, method, name string) bool {
 	return o.class.method(method) != nil && !r.hooks[magicKey{o, method, name}]

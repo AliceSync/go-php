@@ -6,6 +6,7 @@
   <title>订单试算台 · go-php</title>
   <link rel="icon" href="/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
+  <script defer src="/common.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -24,17 +25,7 @@
     <symbol id="icon-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 10-13h-8z"/></symbol>
   </svg>
 
-  <header class="top">
-    <div class="wrap top-inner">
-      <a class="brand" href="/" aria-label="go-php 首页"><img src="/logo.svg" alt="">go-php</a>
-      <span class="divider"></span><span class="brand-caption">虚拟机池示例</span>
-      <div class="right">
-        <span class="connection" id="connection" role="status"><i></i><span>连接中</span></span>
-        <span class="divider"></span>
-        <a class="repo" href="https://github.com/AliceSync/go-php" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon"><use href="#icon-arrow"/></svg></a>
-      </div>
-    </div>
-  </header>
+  {{template "top" "quote"}}
 
   <main class="wrap">
     <div class="heading">

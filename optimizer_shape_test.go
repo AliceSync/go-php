@@ -113,6 +113,19 @@ func TestConcatSnapshotsAndLimits(t *testing.T) {
 	}
 }
 
+func TestIndexRemainderWidth(t *testing.T) {
+	p := checkedPlan(t, `$a=$items;for($i=0;$i<64;++$i)$a[$i]%=$m;return [$a,$items,$i];`, "range.update", true)
+	bounds := []int64{0, 1, -1, -7, 1<<31 - 1, 1 << 31, 1<<32 - 1, 1 << 32, 1<<32 + 1, 1<<63 - 1, -1 << 63}
+	items := make([]php.Value, 64)
+	for i := range items {
+		items[i] = php.Int(bounds[i%len(bounds)])
+	}
+	for _, divisor := range append(bounds, 7, 257, -1<<32) {
+		in := map[string]php.Value{"items": php.List(items...), "m": php.Int(divisor)}
+		checkPlanBudget(t, p, in, false)
+	}
+}
+
 func TestIndexMap(t *testing.T) {
 	xs := make([]php.Value, 80)
 	for i := range xs {

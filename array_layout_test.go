@@ -244,3 +244,83 @@ func TestHostContainerAgreement(t *testing.T) {
 		}
 	}
 }
+
+func TestPairAt(t *testing.T) {
+	for _, v := range []Value{Null(), String("ab"), Bool(false), List()} {
+		if p, ok := v.PairAt(0); ok || p != (Pair{}) {
+			t.Fatal(p, ok)
+		}
+	}
+	vm := New()
+	v, err := vm.Eval(context.Background(), `$x=["nested"=>7];$items=["07"=>null,"7"=>4,1000=>2,"last"=>5];$items["ref"]=&$x;
+	unset($items[1000]);$items[1000]=9;return $items;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range v.Pairs() {
+		got, ok := v.PairAt(i)
+		if !ok || got != p {
+			t.Fatalf("position %d: %v %t, want %v", i, got, ok, p)
+		}
+	}
+	for _, i := range []int{-1, v.Len(), 1000, int(^uint(0) >> 1)} {
+		if p, ok := v.PairAt(i); ok || p != (Pair{}) {
+			t.Fatal(p, ok)
+		}
+	}
+	zero, ok := v.PairAt(0)
+	if !ok || zero.Key != String("07") || !zero.Value.IsNull() {
+		t.Fatal(zero)
+	}
+	end, ok := v.PairAt(v.Len() - 1)
+	if !ok || end.Key != Int(1000) || end.Value != Int(9) {
+		t.Fatal(end)
+	}
+	// Read the nested value through a reference without Pairs marking
+	// that new child shared first. Later PHP writes must separate it.
+	if _, err = vm.Eval(context.Background(), `$x=["nested"=>77];`); err != nil {
+		t.Fatal(err)
+	}
+	child, ok := v.PairAt(3)
+	if !ok || child.Key != String("ref") || child.Value.Kind() != KindArray {
+		t.Fatal(child, ok)
+	}
+	if _, err = vm.Eval(context.Background(), `$x["nested"]=99;`); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := child.Value.Lookup(String("nested"))
+	after, _ := v.PairAt(3)
+	changed, _ := after.Value.Lookup(String("nested"))
+	if old != Int(77) || changed != Int(99) {
+		t.Fatal(old, changed)
+	}
+}
+
+func BenchmarkArrayIteration(b *testing.B) {
+	in := make([]Value, 128)
+	for i := range in {
+		in[i] = Int(int64(i))
+	}
+	v := List(in...)
+	for _, method := range []string{"Pairs", "PairAt"} {
+		b.Run(method, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				var sum int64
+				if method == "Pairs" {
+					for _, p := range v.Pairs() {
+						sum += p.Value.Int()
+					}
+				} else {
+					for j := 0; j < v.Len(); j++ {
+						p, _ := v.PairAt(j)
+						sum += p.Value.Int()
+					}
+				}
+				if sum != 8128 {
+					b.Fatal(sum)
+				}
+			}
+		})
+	}
+}

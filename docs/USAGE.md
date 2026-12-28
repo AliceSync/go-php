@@ -90,7 +90,7 @@ func square(ctx context.Context) (php.Value, error) {
 | 有序键值 | `php.Array(php.Pair{Key: php.String("id"), Value: php.Int(7)})` 返回 `(Value, error)`。也可给 `vm.Set` 传 `[]php.Pair`。[混合键示例](ARRAYS.md#host) |
 | 容器 | `[]byte` 转字符串，`[]php.Pair` 按键值构造数组，其他支持的数组和切片按位置转换。map 只支持字符串键，先按字节序排序，再按 [PHP 键规则](ARRAYS.md#keys)转换 |
 | 空值 | `nil` 转 `null`。`[]int(nil)` 和 `map[string]any(nil)` 转空数组，`[]byte(nil)` 转空字符串 |
-| 读数组 | `item, ok := v.Lookup(php.String("id"))` 区分缺键和 `null`。`v.Pairs()` 返回有序浅拷贝，`v.Len()` 返回项数 |
+| 读数组 | `item, ok := v.Lookup(php.String("id"))` 区分缺键和 `null`。`p, ok := v.PairAt(i)` 读取遍历位置 `i` 的键值对。`v.Pairs()` 返回有序浅拷贝，`v.Len()` 返回项数 |
 | 字符串和对象 | 字符串长度按字节。Go 的 `v.String()` 对对象返回类名，脚本内字符串转换可执行 `__toString` |
 
 `FromGo` 拒绝超出 `int64` 的无符号数、递归转换深度超过 64 的 Go 值和不支持的类型。重复使用只读纯数据时，直接传原来的 `php.Value`。用 `Pairs()` 重建数组可能改变[追加位置](ARRAYS.md#append)，也不会深拷贝嵌套对象。[输入复用的计时和限制](PREPARED.md)
@@ -135,7 +135,7 @@ func first(ctx context.Context) (err error) {
 
 `vm.Reset()` 清空 PHP 状态、缓存和执行统计，保留 Go 绑定、模块集、限制与输出对象。旧的对象、枚举、闭包和生成器失效。保留的 Go 闭包、缓冲区可能仍含上次请求的数据。
 
-`vm.ResetForReuse()` 也清除 PHP 状态和统计。区别在于它允许保留[已清空的帧缓冲和小函数表](ARCHITECTURE.md#pool)，新会话的首轮计费与冷启动相同。两种重置均不可在 VM 执行中调用。
+`vm.ResetForReuse()` 也清除 PHP 状态和统计。区别在于它允许保留[已清空的帧缓冲和小表](ARCHITECTURE.md#pool)，新会话的首轮计费与冷启动相同。两种重置均不可在 VM 执行中调用。
 
 `echo`、`print` 和模板文本默认丢弃，仍计入输出预算。需要接收时给 `php.New` 传入 `php.WithOutput(w)`，其中 `w` 实现 `io.Writer`。使用模板时按目标格式转义数据。
 

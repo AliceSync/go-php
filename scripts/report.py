@@ -155,8 +155,8 @@ def check_go(folder, published):
 
 
 def paired(folder, names=None, filename='paired.csv'):
-    repeat = filename == 'web-repeat.csv'
-    count, rounds = (2, 24) if repeat else (64, 6)
+    repeat = filename in ('web-repeat.csv', 'repeat.csv')
+    rounds = 24 if repeat else 6
     pairs = defaultdict(dict)
     seen = []
     for r in read(folder / filename):
@@ -170,9 +170,10 @@ def paired(folder, names=None, filename='paired.csv'):
         pairs[block, job][r['version']] = float(r['ns_op'])
         seen.append((block, job, pos))
     jobs = [job for block, job in pairs if block == 1]
-    require(len(jobs) == count and seen == [(b, j, p) for b in range(1, rounds+1)
-                                        for j in jobs for p in (1, 2)], 'incomplete pairs')
-    if repeat:
+    require(1 <= len(jobs) <= 64 if repeat else len(jobs) == 64, 'wrong number of paired jobs')
+    require(seen == [(b, j, p) for b in range(1, rounds+1)
+                     for j in jobs for p in (1, 2)], 'incomplete pairs')
+    if filename == 'web-repeat.csv':
         require(jobs == [('Request/Session', 4), ('Mixed/stockTags', 1)], 'unexpected repeat jobs')
     elif names:
         expected = {(g.capitalize() + '/' + n, 1) for n, g in names.items()}
@@ -180,7 +181,7 @@ def paired(folder, names=None, filename='paired.csv'):
         for p in (1, 4):
             expected.update((n, p) for n in ['Request/SharedNew', 'Request/Session',
                             'Scale/FreshSession', 'Scale/Rules', 'Scale/Bound'])
-        require(set(jobs) == expected, 'unexpected paired jobs')
+        require((set(jobs) <= expected if repeat else set(jobs) == expected), 'unexpected paired jobs')
     return {job: [pairs[b, job]['before'] / pairs[b, job]['current'] for b in range(1, rounds+1)]
             for job in jobs}
 
@@ -235,6 +236,77 @@ def capacity(folder):
         print(name, 'updates', updates, 'requests', updates * workers * 2)
 
 
+def calls(folder, published):
+    groups = ('ranking', 'stream', 'review', 'freight', 'build', 'stock')
+    all_modes = ('current', 'before', 'cli', 'opcache', 'jit')
+    samples = defaultdict(list)
+    seen = []
+    for row in read(folder / 'calls.csv'):
+        block, pos = int(row['round']), int(row['position'])
+        group, engine = row['group'], row['engine']
+        ns, count = float(row['ns_op']), int(row['n'])
+        require(0 < ns < math.inf and count > 0, row)
+        if engine in NATIVE:
+            require(count >= 9000 and count % 3 == 0 and not row['bytes_op'] and not row['allocs_op'], row)
+        else:
+            require(int(row['bytes_op']) >= 0 and int(row['allocs_op']) >= 0, row)
+        seen.append((block, group, pos, engine))
+        samples[group, engine].append(ns)
+    present = {engine for _, engine in samples}
+    require('current' in present and (not present & NATIVE or NATIVE <= present), 'missing engine')
+    modes = [engine for engine in all_modes if engine in present or published]
+    expected = []
+    for i in range(8):
+        offset = (i % 4) % len(modes)
+        order = modes[offset:] + modes[:offset]
+        if i >= 4:
+            order.reverse()
+        for group in groups[i % len(groups):] + groups[:i % len(groups)]:
+            expected.extend((i+1, group, pos, mode) for pos, mode in enumerate(order, 1))
+    require(seen == expected, 'unexpected function samples or run order')
+    if present & NATIVE:
+        runtime(folder / 'calls-php.csv', [(b, g, e) for b, g, _, e in expected])
+    print('Warm function samples', len(seen))
+    print('median_ns', *modes)
+    for group in groups:
+        print(group, *(median(samples[group, e]) for e in modes))
+
+
+def showcase(folder, published=False):
+    groups = ('ranking', 'stream', 'review', 'freight', 'build', 'stock')
+    procs = (1, 2, 4, 8, 14)
+    expected, seen, samples = [], [], defaultdict(list)
+    for row in read(folder / 'showcase.csv'):
+        name, p, version = row['benchmark'], int(row['procs']), row['version']
+        ns, size, allocs = float(row['ns_op']), int(row['bytes_op']), int(row['allocs_op'])
+        require(int(row['n']) > 0 and 0 < ns < math.inf and size >= 0 and allocs >= 0, row)
+        seen.append((int(row['round']), name, p, int(row['position']), version))
+        samples[name, p, version].append((ns, size, allocs))
+    both = published or any(version == 'before' for _, _, version in samples)
+    for i in range(8):
+        versions = ('current', 'before') if i % 2 == 0 else ('before', 'current')
+        for group in groups[i % len(groups):] + groups[:i % len(groups)]:
+            for pos, version in enumerate(versions if both else ('current',), 1):
+                expected.append((i+1, 'ShowcaseVM/' + group, 1, pos, version))
+            expected.append((i+1, 'Showcase/' + group, 1, 1, 'current'))
+        for p in (procs if i % 2 == 0 else procs[::-1]):
+            expected.append((i+1, 'ShowcaseParallel', p, 1, 'current'))
+        methods = ('Pairs', 'PairAt')
+        for pos, method in enumerate(methods if i % 2 == 0 else methods[::-1], 1):
+            expected.append((i+1, 'ArrayIteration/' + method, 1, pos, 'current'))
+    require(seen == expected, 'unexpected showcase samples or run order')
+    print('Showcase samples', len(seen))
+    print('benchmark procs version median_ns median_bytes median_allocs')
+    for key, series in samples.items():
+        print(*key, *(median(column) for column in zip(*series)))
+    if both:
+        print('VM workload paired_median_before_over_current faster_pairs')
+        for group in groups:
+            key = 'ShowcaseVM/' + group
+            ratios = [a[0] / b[0] for a, b in zip(samples[key, 1, 'before'], samples[key, 1, 'current'])]
+            print(group, f'{median(ratios):.4f}', sum(x > 1 for x in ratios))
+
+
 def web(folder):
     variants = ('Quote/Fresh', 'Quote/PoolReset', 'Quote/Pool', 'HTTPQuote')
     procs = (1, 2, 4, 8, 14)
@@ -258,6 +330,28 @@ def web(folder):
             print(p, name, *(median(column) for column in zip(*samples[p, name])))
 
 
+def latency(folder):
+    samples = defaultdict(list)
+    expected = [(i+1, (4, 8, 16)[(i+k) % 3], (50, 100, 200)[(i+k+(j if i < 3 else -j)) % 3])
+                for i in range(6) for k in range(3) for j in range(3)]
+    seen = []
+    for row in read(folder / 'latency.csv'):
+        b, clients, goal = map(int, (row['round'], row['clients'], row['gogc']))
+        seen.append((b, clients, goal))
+        n, elapsed = int(row['calls']), int(row['elapsed_ns'])
+        ns = [int(row[f + '_ns']) for f in ('p50', 'p95', 'p99', 'p999', 'max')]
+        wait, vm = int(row['wait99_ns']), int(row['vm99_ns'])
+        gc, pause = int(row['gc']), int(row['pause_ns'])
+        require(n == 103680 and ns[0] > 0 and ns == sorted(ns) and ns[-1] <= elapsed and
+                0 <= wait <= ns[2] and 0 <= vm <= ns[2] and gc >= 0 and 0 <= pause <= elapsed, row)
+        samples[clients, goal].append([n * 1e9 / elapsed, *ns, wait, vm, gc, pause])
+    require(seen == expected, 'unexpected latency cases or order')
+    print('Showcase latency samples', len(seen))
+    print('clients GOGC rps p50_ns p95_ns p99_ns p999_ns max_ns wait99_ns vm99_ns gc pause_ns')
+    for job, series in sorted(samples.items()):
+        print(*job, *(round(median(col), 1) for col in zip(*series)))
+
+
 def loopback(folder):
     samples = []
     for row in read(folder / 'web-loopback.csv'):
@@ -276,10 +370,22 @@ def main():
         raise SystemExit('Usage: python3 -I scripts/report.py [RESULT_FOLDER]')
     published = len(sys.argv) == 1
     root = DATA if published else Path(sys.argv[1])
+    summarize(root, published)
+    if published:
+        print('Showcase revision compared with dd294ce')
+        summarize(root / 'showcase', False, True)
+    print('PASS')
+
+
+def summarize(root, published, latest=False):
+    if latest:
+        for file in ('timings.csv', 'php.csv', 'paired.csv', 'web.csv', 'showcase.csv',
+                     'calls.csv', 'calls-php.csv', 'web-loopback.csv', 'repeat.csv', 'latency.csv'):
+            require((root / file).is_file(), f'missing {file}')
     names = None
     if published or (root / 'timings.csv').exists():
         names, times, engines = timings(root)
-        if published:
+        if published or latest:
             require(len(engines) == 5, 'incomplete published comparison')
         print('Timing samples', len(times) * 15)
         print('workload', *engines)
@@ -293,7 +399,8 @@ def main():
                 wins, fast, slow, ratio = compare(jobs, times, mode)
                 print(category, mode, f'{wins}/{len(jobs)}', fast, slow, f'{ratio:.3f}')
     elif not any((root / f).exists() for f in ('go.csv', 'paired.csv', 'pgo.csv', 'initial-timings.csv',
-                                                               'web.csv', 'web-paired.csv', 'web-loopback.csv', 'web-repeat.csv')):
+                                                               'web.csv', 'web-paired.csv', 'web-loopback.csv', 'web-repeat.csv', 'repeat.csv', 'showcase.csv',
+                                                               'calls.csv', 'latency.csv')):
         raise SystemExit('No supported benchmark CSV file found.')
     if published or (root / 'initial-timings.csv').exists():
         earlier, trials, options = timings(root, initial=True)
@@ -332,9 +439,19 @@ def main():
         print('Follow-up job procs median_before_over_current faster_pairs')
         for (n, p), values in checks.items():
             print(n, p, f'{median(values):.4f}', sum(x > 1 for x in values))
+    if (root / 'repeat.csv').exists():
+        checks = paired(root, names, 'repeat.csv')
+        print('Follow-up job procs median_before_over_current faster_pairs')
+        for (n, p), values in checks.items():
+            print(n, p, f'{median(values):.4f}', sum(x > 1 for x in values))
+    if (root / 'latency.csv').exists():
+        latency(root)
+    if (root / 'calls.csv').exists():
+        calls(root, latest)
+    if (root / 'showcase.csv').exists():
+        showcase(root, latest)
     if published:
         capacity(root)
-    print('PASS')
 
 
 if __name__ == '__main__':

@@ -2,7 +2,7 @@
 
 在 Go 进程内执行 **PHP 8 语法子集**。Go 提供函数和数据，PHP 编写规则、操作对象、排序并返回结果。只依赖 Go 标准库，无需安装 PHP 或启用 cgo。[MIT 许可](LICENSE)
 
-[Web 示例与虚拟机池](docs/WEB.md) · [使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/PERFORMANCE.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
+[六组 PHP 示例](docs/SHOWCASE.md) · [Web 示例与虚拟机池](docs/WEB.md) · [使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/SHOWCASE_BENCH.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
 
 **适用范围**　适合经过审核的规则脚本。没有完整的 PHP 标准库、Composer 自动加载或 Web 请求环境。`require` 只能访问宿主预先登记的模块。运行不可信代码需要[进程隔离](SECURITY.md)。
 
@@ -23,6 +23,16 @@ go run ./examples/embed
 小余 / 53
 ```
 
+## 运行复杂规则
+
+```sh
+go run ./examples/showcase -list
+go run ./examples/showcase
+go run ./examples/showcase -json stock/rollback
+```
+
+[六组脚本和 18 个输入](docs/SHOWCASE.md)覆盖有序排名、生成器调度、枚举状态转换、运费策略、依赖解析和库存预留。最后一条命令演示整单拒绝。第一笔订单的 B 缺货，第二笔仍能取走全部 5 件 A。
+
 ## 运行 Web 示例
 
 ```sh
@@ -31,11 +41,13 @@ go run ./examples/web
 
 打开 `http://127.0.0.1:8080/`。Go 管理 HTTP 请求和商品价格，[PHP](examples/web/pricing.php)计算折扣与运费。默认订单应付 **¥735.65**。可以修改数量，查看实际执行的脚本，或并发试算 12 次。仅监听本机，无需其他服务。
 
-[示例源码](examples/web/) · [启动参数与接口](docs/WEB.md) · [可复用的池](pool/example_test.go) · [并发与延迟实测](docs/WEB_BENCH.md)
+打开 `http://127.0.0.1:8080/examples`。在页面上切换六组规则和输入，查看 PHP 源码、执行结果、步数和峰值调用深度。两个页面各用一个池，默认各有 4 个槽位。
+
+[示例源码](examples/web/) · [启动参数与接口](docs/WEB.md) · [可复用的池](pool/example_test.go) · [本轮实测](docs/SHOWCASE_BENCH.md)
 
 ## 在 Go 项目中调用
 
-模块路径为 [`github.com/AliceSync/go-php`](https://github.com/AliceSync/go-php)，包名为 `php`。在已有 Go 模块中可用 `go get github.com/AliceSync/go-php` 获取已发布的版本。使用新增的 `pool` 包前确认所选版本包含该目录。
+模块路径为 [`github.com/AliceSync/go-php`](https://github.com/AliceSync/go-php)，包名为 `php`。在已有 Go 模块中可用 `go get github.com/AliceSync/go-php` 获取已发布的版本。使用 `pool` 或 `examples/showcase/rules` 前，确认所选版本包含对应目录。
 
 本地联调时，假设调用方与 `go-php/` 同级，在调用方的 `go.mod` 中加入以下两行。
 
@@ -86,17 +98,17 @@ bash scripts/test.sh offline     # 严格使用本地缓存
 
 ## 性能
 
-在[订单试算](docs/WEB_BENCH.md)中，4 个并行工作者共享只读程序。每次新建 VM 为 1,534.5 ns/次、4,177 B/次，使用默认池为 1,114.5 ns/次、1,241 B/次。并行耗时按总时间除以完成数计算，包含输入转换和结果校验，不含 HTTP。
+[六组规则](docs/SHOWCASE.md)每组轮换三个输入。与 `dd294ce` 相比，六组的池内执行均有加速，配对加速比为 **1.32× 至 1.83×**。计时包含借还 VM、传入预先转换的值、脚本执行和重置。8 个并发工作者在进程内混跑 18 个输入，含 JSON 编码与结果核对，合计约 42.9 万次/秒。
 
-以下跨引擎数据来自[首版](https://github.com/AliceSync/go-php/commit/40ca6596517e8b1b076db0aa205b5445c6fc97dd)。Linux amd64 单核，Go 1.27.5 对比 PHP 8.5.4。表中是 **go-php 中位耗时更低的项数**。每项每种配置测 15 个样本，含调用和结果检查，不含进程启动与编译。
-
-| 场景 | 对比调整前 | PHP CLI | OPcache | tracing JIT |
+| 单核运行已加载函数 | 比旧版快 | 比 PHP CLI 快 | 比 OPcache 快 | 比 tracing JIT 快 |
 | --- | ---: | ---: | ---: | ---: |
-| 新增场景 5 项 | 5/5 | 1/5 | 1/5 | 0/5 |
-| 参与优化的 45 项 | 31/45 | 37/45 | 37/45 | 19/45 |
-| 合计 | 36/50 | 38/50 | 38/50 | 19/50 |
+| 六组示例 | 6/6 | 0/6 | 0/6 | 0/6 |
+| 既有脚本 | 37/50 | 41/50 | 40/50 | 21/50 |
+| 其中的五项业务脚本 | 5/5 | 2/5 | 2/5 | 1/5 |
 
-用例由项目自行编写，部分整数循环能合并计算。新增场景中的逐行对象调用、分组统计和按条件消费生成器仍慢于 PHP。详见 [50 项耗时及退化项](docs/TIMINGS.md)、[多核与 GC](docs/PERFORMANCE.md#scale)、[完整订单请求](docs/SERVICE.md)和[复测命令](docs/BENCHMARKING.md)。
+Linux amd64，Go 1.27.5，PHP 8.5.4。表中按各项中位耗时计数。既有脚本包含可合并计算的整数循环。六组复杂示例的热调用耗时仍为 PHP CLI 的 3.12 至 8.00 倍。结果适用于这些输入，部署前请复测自己的负载。
+
+[实测明细、慢项和原始数据](docs/SHOWCASE_BENCH.md) · [复测命令](docs/BENCHMARKING.md) · [优化条件](docs/OPTIMIZER.md)
 
 ## 更多示例与文档
 

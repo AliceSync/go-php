@@ -26,6 +26,7 @@ func runNativeTrace(t *testing.T, p *php.Program, input php.Value, limits php.Li
 	var trace nativeTrace
 	var events, out strings.Builder
 	var saved [][]php.Value
+	var snapshot php.Value
 	var outer *php.Call
 	must(t, vm.Set("items", input))
 	must(t, vm.Register("inner", func(c *php.Call, a []php.Value) (php.Value, error) {
@@ -90,6 +91,20 @@ func runNativeTrace(t *testing.T, p *php.Program, input php.Value, limits php.Li
 				return php.List(php.Int(11)), nil
 			case "returnFloat":
 				return php.Float(0.25), nil
+			case "snapshot":
+				snapshot, _ = c.Get("a")
+			case "maxKey":
+				x, e := php.Array(php.Pair{Key: php.Int(1<<63 - 1), Value: php.Int(8)})
+				if e != nil {
+					return php.Null(), e
+				}
+				if e = c.Set("a", x); e != nil {
+					return php.Null(), e
+				}
+			case "fill":
+				if e := c.Set("a", input); e != nil {
+					return php.Null(), e
+				}
 			case "changeInput":
 				if e := c.Set("items", php.List(php.Int(-8))); e != nil {
 					return php.Null(), e
@@ -122,6 +137,7 @@ func runNativeTrace(t *testing.T, p *php.Program, input php.Value, limits php.Li
 	trace.stats, err = vm.LastStats()
 	must(t, err)
 	encode(result, &out)
+	encode(snapshot, &out)
 	for _, name := range []string{"s", "x", "a", "key", "alias", "items"} {
 		if v, ok := vm.Get(name); ok {
 			out.WriteString(name)
@@ -164,7 +180,7 @@ func TestNativeLoopWriteback(t *testing.T) {
 		must(t, e)
 		p, e = php.LoadProgram(wire)
 		must(t, e)
-		for _, action := range []string{"ok", "write", "reenter", "replace", "invalid", "error", "cancel", "panic", "returnArray", "returnFloat", "changeInput", "overwrite"} {
+		for _, action := range []string{"ok", "write", "reenter", "replace", "invalid", "error", "cancel", "panic", "returnArray", "returnFloat", "changeInput", "overwrite", "snapshot", "maxKey", "fill"} {
 			t.Run(fmt.Sprintf("%d/%s", j, action), func(t *testing.T) {
 				check := func(l php.Limits) nativeTrace {
 					t.Helper()
@@ -180,6 +196,7 @@ func TestNativeLoopWriteback(t *testing.T) {
 					t.Fatal(ref.diagnostic)
 				}
 				check(php.Limits{MaxDepth: 1})
+				check(php.Limits{MaxArray: len(items)})
 				if action == "reenter" && j < 2 {
 					for n := int64(1); n <= ref.stats.Steps+1; n++ {
 						check(php.Limits{MaxSteps: n})

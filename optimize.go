@@ -15,14 +15,26 @@ type fastPlan interface{ label() string }
 
 func (f *function) optimize(g *compileGuard) {
 	f.positional = len(f.params) > 0 && len(f.params) <= 8
-	for _, p := range f.params {
-		if p.ref || p.variadic {
-			f.positional = false
-			break
+	if f.positional {
+		for _, p := range f.params {
+			if p.variadic {
+				f.positional, f.directRefs = false, false
+				break
+			}
+			if p.ref {
+				f.positional, f.directRefs = false, true
+			}
 		}
+	}
+	if i, ok := f.vars["this"]; ok {
+		f.thisSlot = i + 1
+	}
+	for i, c := range f.captures {
+		f.captures[i].slot = uint32(f.vars[c.name])
 	}
 	f.packedLocal = f.privateLocal()
 	f.leaf = f.planLeaf()
+	f.record = f.planRecord()
 	f.formula = f.planFormula()
 	f.mutation = f.planMutation()
 	f.paths = f.planPaths()
@@ -34,6 +46,19 @@ func (f *function) optimize(g *compileGuard) {
 			g.poll()
 		}
 		x := &f.code[pc]
+		if x.op == opCall {
+			s := x.aux.(*callSite)
+			s.contiguous = len(s.args) != 0
+			for i, arg := range s.args {
+				if arg.spread || arg.src != s.args[0].src+i {
+					s.contiguous = false
+					break
+				}
+			}
+			if s.dynamic < 0 && !s.firstClass && (s.op == "->" || s.op == "?->" || s.op == "::") && len(s.name) <= 64 {
+				s.methodKey = lower(s.name)
+			}
+		}
 		if x.op == opRequire {
 			f.hasBorrows = true // included code may bind a local with foreach
 		}
@@ -41,6 +66,12 @@ func (f *function) optimize(g *compileGuard) {
 			x.read = literalRead(x, &f.code[pc+1])
 			if x.read == 0 && pc+2 < len(f.code) && nestedRead(x, &f.code[pc+1], &f.code[pc+2]) {
 				x.read = readNested
+			}
+			if x.read == 0 && x.aux.(Value).kind == KindBool {
+				if q := f.planPredicates(pc); q != nil {
+					x.read = readPredicates
+					f.addPlan(pc, q)
+				}
 			}
 			if x.read == 0 && pc >= matchEnd && f.code[pc+1].op == opBinary {
 				if q := planMatch(f.code, pc); q != nil {
@@ -51,8 +82,11 @@ func (f *function) optimize(g *compileGuard) {
 				}
 			}
 		}
-		if x.op == opArray && f.generator {
-			x.tuple = tupleWidth(f.code[pc:])
+		if x.op == opArray {
+			x.read = arrayLiteral(f.code[pc:])
+			if f.generator && x.read == readList {
+				x.tuple = tupleWidth(f.code[pc:])
+			}
 		}
 		if x.op == opNext && x.a > pc && x.a <= len(f.code) {
 			if x.aux.(*iterSite).byRef {
@@ -73,7 +107,27 @@ func (f *function) optimize(g *compileGuard) {
 			continue
 		}
 		loop := f.code[pc:x.a]
-		if len(loop) < 4 || len(loop) > 32 || loop[len(loop)-1].op != opJump || loop[len(loop)-1].a != pc {
+		if len(loop) < 4 || loop[len(loop)-1].op != opJump || loop[len(loop)-1].a != pc {
+			continue
+		}
+		// Remember only a nearby iterator. This hint skips no code, and
+		// never reserves storage until the first actual append.
+		if x.op == opNext && len(loop) <= 32 && !x.aux.(*iterSite).byRef {
+			for i := 1; i < len(loop)-1; i++ {
+				if loop[i].op == opNext {
+					break
+				}
+				if loop[i].op == opAppend {
+					loop[i].growFrom = uint8(i)
+				}
+			}
+		}
+		if len(loop) > 32 {
+			if x.op == opNext {
+				if q := f.planRecordLoop(loop, pc); q != nil {
+					f.addPlan(pc, q)
+				}
+			}
 			continue
 		}
 		if x.op == opNext {
@@ -87,6 +141,10 @@ func (f *function) optimize(g *compileGuard) {
 			} else if q := f.planIntBlock(loop); q != nil {
 				f.addPlan(pc, q)
 			} else if q := planGuardedSum(loop, pc); q != nil {
+				f.addPlan(pc, q)
+			} else if q := f.planRecordLoop(loop, pc); q != nil {
+				f.addPlan(pc, q)
+			} else if q := leadingFilter(loop, pc); q != nil {
 				f.addPlan(pc, q)
 			}
 			continue

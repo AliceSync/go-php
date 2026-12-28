@@ -14,11 +14,25 @@ type frame struct {
 	scope
 	slots            []Value
 	main, strictArgs bool
+	charged          uint16 // idle frame's logical capacity for the current session, up to 4096
 	line             int
 	result           Value
 }
 
-func (r *run) invoke(fn *function, sc scope, a arguments, caller *frame, main bool) (out Value) {
+// Internal hooks, host entry points and other operations expecting a
+// single value propagate exceptions through the existing unwind boundary.
+func mustResult(v Value, thrown *Error) Value {
+	if thrown != nil {
+		panic(thrown)
+	}
+	return v
+}
+
+func (r *run) invoke(fn *function, sc scope, a arguments, caller *frame, main bool) Value {
+	return mustResult(r.invokePHP(fn, sc, a, caller, main))
+}
+
+func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main bool) (Value, *Error) {
 	r.checkDepth()
 	r.step(1)
 	index := r.depth
@@ -28,29 +42,27 @@ func (r *run) invoke(fn *function, sc scope, a arguments, caller *frame, main bo
 		vm.scratch = append(vm.scratch, nil)
 	}
 	f := vm.scratch[index]
-	var storage []Value
 	if f == nil {
 		r.alloc(192)
 		r.frameBytes += 192
 		if vm.cleared != nil && index < len(vm.cleared) && vm.cleared[index] != nil {
 			f, vm.cleared[index] = vm.cleared[index], nil
-			storage, f.slots = f.slots, nil
 		} else {
 			f = new(frame)
 		}
 		vm.scratch[index] = f
 	}
-	slots := f.slots
-	if cap(slots) < fn.size {
+	// Physical storage may span requests. The logical high-water mark
+	// starts at zero and is the only one visible to billing and warm calls.
+	charged := int(f.charged)
+	if charged < fn.size {
 		r.alloc(32 * fn.size)
 		r.frameBytes += int64(32 * fn.size)
-		// A larger physical cache must never grant a warm frame or a
-		// smaller allocation charge to a different program or request.
-		if cap(storage) >= fn.size {
-			slots = storage[:fn.size:fn.size]
-		} else {
-			slots = make([]Value, fn.size)
-		}
+		charged = fn.size
+	}
+	slots := f.slots
+	if cap(slots) < fn.size {
+		slots = make([]Value, fn.size)
 	} else {
 		slots = slots[:fn.size]
 	}
@@ -68,6 +80,7 @@ func (r *run) invoke(fn *function, sc scope, a arguments, caller *frame, main bo
 		*f = frame{}
 		if cap(slots) <= 4096 {
 			f.slots = slots[:0]
+			f.charged = uint16(charged)
 		}
 		if x := recover(); x != nil {
 			err := caught(x)
@@ -93,21 +106,24 @@ func (r *run) invoke(fn *function, sc scope, a arguments, caller *frame, main bo
 		}
 	} else {
 		f.bindArgs(a)
-		if i, ok := fn.vars["this"]; ok {
-			slots[i] = sc.self
+		if fn.thisSlot != 0 {
+			slots[fn.thisSlot-1] = sc.self
 		}
 		if cl := sc.closure; cl != nil {
 			for i, cap := range fn.captures {
-				slots[fn.vars[cap.name]] = cl.captured[i].share()
+				slots[cap.slot] = cl.captured[i].share()
 			}
 		}
 	}
 	if fn.generator {
-		return r.makeGenerator(f)
+		return r.makeGenerator(f), nil
 	}
-	end := f.exec(0, len(fn.code))
+	end, err := f.exec(0, len(fn.code))
+	if err != nil {
+		return Null(), err
+	}
 	if end >= 0 && fn.module {
-		return Int(1)
+		return Int(1), nil
 	}
 	if fn.ret != "" {
 		if end >= 0 && lower(fn.ret) != "void" {
@@ -126,7 +142,7 @@ func (r *run) invoke(fn *function, sc scope, a arguments, caller *frame, main bo
 		}
 		vm.recycle(local)
 	}
-	return f.result
+	return f.result, nil
 }
 
 // An iterator lives entirely in its temporary register. The data field
@@ -166,9 +182,9 @@ func (f *frame) iter(s *iterSite, v Value) Value {
 		}
 		r.entries(len(o.order))
 		a = makeArray(len(o.order)).arr()
-		for _, name := range o.order {
-			if p := o.props[name]; p != nil && p.kind != kindUndefined {
-				key := name
+		for _, slot := range o.order {
+			if p := slot.cell; p.kind != kindUndefined {
+				key := slot.name
 				if strings.HasPrefix(key, "\x00") {
 					cut := strings.LastIndexByte(key, 0)
 					if cut == 0 || f.class == nil || f.class.name != key[1:cut] {
@@ -243,10 +259,9 @@ func (f *frame) region(s span) (pc int, err *Error) {
 			}
 		}
 	}()
-	pc = f.exec(s.lo, s.hi)
-	return
+	return f.exec(s.lo, s.hi)
 }
-func (f *frame) protect(t *tryBlock) int {
+func (f *frame) protect(t *tryBlock) (int, *Error) {
 	r := f.r
 	r.regions++
 	defer func() { r.regions-- }()
@@ -261,7 +276,9 @@ func (f *frame) protect(t *tryBlock) int {
 		e := r.exception(err)
 	outer:
 		for _, h := range t.catches {
-			for _, typ := range strings.Split(h.typ, "|") {
+			for types, more := h.typ, true; more; {
+				var typ string
+				typ, types, more = strings.Cut(types, "|")
 				if r.instance(e, typ, f) {
 					if h.dest >= 0 {
 						*f.slots[h.dest].target() = e
@@ -277,19 +294,16 @@ func (f *frame) protect(t *tryBlock) int {
 	}
 	if t.finally.hi > 0 {
 		result := f.result
-		end := f.exec(t.finally.lo, t.finally.hi)
-		if end != t.finally.hi {
-			return end
+		end, thrown := f.exec(t.finally.lo, t.finally.hi)
+		if thrown != nil || end != t.finally.hi {
+			return end, thrown
 		}
 		f.result = result
 	}
-	if err != nil {
-		panic(err)
-	}
-	return pc
+	return pc, err
 }
-func (f *frame) exec(pc, end int) int { return f.execFrom(pc, pc, end) }
-func (f *frame) execFrom(pc, start, end int) int {
+func (f *frame) exec(pc, end int) (int, *Error) { return f.execFrom(pc, pc, end) }
+func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 	r := f.r
 	s := f.slots
 	code := f.fn.code
@@ -311,6 +325,8 @@ func (f *frame) execFrom(pc, start, end int) int {
 			if ins.read != 0 && !r.vm.noFast && pc < end && r.steps > 0 && r.steps&255 != 1 {
 				if ins.read == readMatch {
 					pc = f.dispatchMatch(pc, end)
+				} else if ins.read == readPredicates {
+					pc = f.dispatchPredicates(pc, end)
 				} else if ins.read == readNested {
 					if pc+1 < end && r.steps > 1 && r.steps&255 != 2 && f.nestedRead(ins, &code[pc], &code[pc+1], pc) {
 						pc += 2
@@ -395,10 +411,21 @@ func (f *frame) execFrom(pc, start, end int) int {
 					continue
 				}
 			}
-			if ins.op == opBinary && !r.vm.noFast && s[b].kind == s[c].kind && (s[b].kind == KindBool || s[b].kind == KindObject || s[b].kind == KindClosure) {
+			if ins.op == opBinary && !r.vm.noFast && s[b].kind == s[c].kind {
 				if op := ins.aux.(string); op == "===" || op == "!==" {
-					s[a] = Bool((s[b] == s[c]) == (op == "==="))
-					continue
+					switch s[b].kind {
+					case KindBool, KindNull, KindInt:
+						s[a] = Bool((s[b].n == s[c].n) == (op == "==="))
+						continue
+					case KindObject, KindClosure:
+						s[a] = Bool((s[b].data == s[c].data) == (op == "==="))
+						continue
+					case KindString:
+						r.stringWork(s[b])
+						r.stringWork(s[c])
+						s[a] = Bool((s[b].str() == s[c].str()) == (op == "==="))
+						continue
+					}
 				}
 			}
 			if s[b].kind == KindInt && s[c].kind == KindInt {
@@ -459,10 +486,11 @@ func (f *frame) execFrom(pc, start, end int) int {
 			*p = r.vm.packed(0)
 		case opAppend:
 			ar := r.writable(&s[a])
-			if len(ar.items) >= r.vm.limits.MaxArray {
-				limit("array size exceeded")
+			r.newEntry(ar)
+			if ins.growFrom != 0 && cap(ar.items) == 0 && !r.vm.noFast {
+				first := &code[pc-1-int(ins.growFrom)]
+				ar.reserveList(r, &s[first.b])
 			}
-			r.alloc(128)
 			ar.append(s[b])
 		case opSort:
 			site := ins.aux.(*callSite)
@@ -471,11 +499,14 @@ func (f *frame) execFrom(pc, start, end int) int {
 			if ins.tuple != 0 && !r.vm.noFast {
 				next := pc - 1 + int(ins.tuple)
 				if next <= end && f.yieldTuple(code[pc-1:next], next) {
-					return genSuspend
+					return genSuspend, nil
 				}
 			}
 			r.entries(b)
 			s[a] = makeArray(b)
+			if ins.read != 0 && !r.vm.noFast {
+				pc = f.fillLiteral(ins, pc, end)
+			}
 		case opPush:
 			ar := s[a].arr()
 			if len(ar.items) >= r.vm.limits.MaxArray || len(ar.items) >= cap(ar.items) {
@@ -593,11 +624,15 @@ func (f *frame) execFrom(pc, start, end int) int {
 					if len(arr.items) >= r.vm.limits.MaxArray {
 						limit("array size exceeded")
 					}
-					arr.put(k, ref)
+					arr.insertKey(k, s[b], ref)
 				}
 			}
 		case opCall:
-			s[a] = f.call(ins.aux.(*callSite))
+			v, err := f.call(ins.aux.(*callSite))
+			if err != nil {
+				return 0, err
+			}
+			s[a] = v
 		case opClosure:
 			s[a] = f.makeClosure(ins.aux.(*closureSite))
 		case opInstance:
@@ -613,7 +648,7 @@ func (f *frame) execFrom(pc, start, end int) int {
 			if a >= 0 {
 				f.result = s[a]
 			}
-			return -1
+			return -1, nil
 		case opIter:
 			var src Value
 			if b >= 0 {
@@ -627,8 +662,8 @@ func (f *frame) execFrom(pc, start, end int) int {
 				case *eachLoop:
 					if q.call != nil && q.call.receiver < 0 && r.vm.native != nil {
 						if host := r.vm.native[q.call.name]; host != nil && host.intUnary == nil && r.vm.funcs[q.call.name] == nil {
-							if q.callHost(f, site, &s[b], a, host) {
-								pc = a - 2
+							if next := q.callHost(f, site, &s[b], a, host); next >= 0 {
+								pc = next
 								continue
 							}
 							break
@@ -638,12 +673,22 @@ func (f *frame) execFrom(pc, start, end int) int {
 						pc = a
 						continue
 					}
+				case *rowFilter:
+					if next := q.run(f, site, &s[b]); next >= 0 {
+						pc = next
+						continue
+					}
 				case *matchRows:
 					if q.run(f, site, &s[b]) {
 						pc = a
 						continue
 					}
 				case *guardedSum:
+					if q.run(f, site, &s[b]) {
+						pc = a
+						continue
+					}
+				case *recordLoop:
 					if q.run(f, site, &s[b]) {
 						pc = a
 						continue
@@ -721,6 +766,9 @@ func (f *frame) execFrom(pc, start, end int) int {
 				}
 			} else {
 				p := s[a].target()
+				if p.kind <= KindClosure && typ == p.kind.String() {
+					continue
+				}
 				*p = r.coerce(p.read(), typ, f.strictArgs, f)
 			}
 		case opPromote:
@@ -734,22 +782,26 @@ func (f *frame) execFrom(pc, start, end int) int {
 			}
 			*p = s[a].read().share()
 		case opThrow:
-			r.throw(s[a])
+			return 0, f.thrown(s[a])
 		case opUnhandled:
 			fail("UnhandledMatchError", "unhandled match case")
 		case opTry:
 			block := ins.aux.(*tryBlock)
 			if f.gen != nil {
 				f.gen.push(block)
-				return genContinue
+				return genContinue, nil
 			}
-			pc = f.protect(block)
+			next, err := f.protect(block)
+			if err != nil {
+				return 0, err
+			}
+			pc = next
 		case opYield:
 			f.gen.emit(pc, a, b, c, false)
-			return genSuspend
+			return genSuspend, nil
 		case opYieldFrom:
 			f.gen.delegateTo(pc, a, s[b])
-			return genContinue
+			return genContinue, nil
 		case opJoin:
 			var buf strings.Builder
 			for _, i := range ins.aux.([]int) {
@@ -762,5 +814,5 @@ func (f *frame) execFrom(pc, start, end int) int {
 			fail("InternalError", "invalid instruction")
 		}
 	}
-	return pc
+	return pc, nil
 }

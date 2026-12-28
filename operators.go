@@ -131,15 +131,12 @@ func (r *run) compare(a, b Value, strict bool, depth int) int {
 			if strict || x.class.enum != nil || x.class != y.class {
 				return 1
 			}
-			if c := cmp(len(x.props), len(y.props)); c != 0 {
+			if c := cmp(len(x.order), len(y.order)); c != 0 {
 				return c
 			}
-			for _, k := range x.order {
+			for _, slot := range x.order {
 				r.step(1)
-				u, v := x.props[k], y.props[k]
-				if u == nil {
-					continue
-				}
+				u, v := slot.cell, y.slot(slot.name)
 				if v == nil {
 					return 1
 				}

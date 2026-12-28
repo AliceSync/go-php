@@ -142,11 +142,52 @@ func TestArraySelection(t *testing.T) {
 	}
 }
 
+func TestPeriodicSelection(t *testing.T) {
+	// In a list the key is the loop position. A failed entry may run
+	// normally before re-entering the plan at a nonzero position.
+	for _, cond := range []string{`$key%1`, `$key%7<5`, `$key%67>=29`, `$key%9223372036854775807===8`} {
+		p := checkedPlan(t, `$s=-9;foreach($items as $key=>$v){$s+=`+cond+`?$v*5-2:$v*3;}return [$s,$key,$v];`, "foreach.select", true)
+		for _, variant := range []string{"packed", "gap", "negative", "numeric string", "mixed"} {
+			items := make([]php.Pair, 73)
+			for i := range items {
+				items[i] = php.Pair{Key: php.Int(int64(i)), Value: php.Int(int64(i - 31))}
+			}
+			switch variant {
+			case "gap":
+				items[21].Key = php.Int(141)
+			case "negative":
+				items[3].Key = php.Int(-16)
+			case "numeric string":
+				items[15].Key = php.String("007")
+			case "mixed":
+				items[29].Value = php.String("6")
+			}
+			v, err := php.Array(items...)
+			must(t, err)
+			in := map[string]php.Value{"items": v}
+			ref := checkPlanBudget(t, p, in, false)
+			if ref.diagnostic != "" {
+				t.Fatal(cond, variant, ref)
+			}
+		}
+	}
+}
+
 // Resume after each possible quota failure via the public API. Looking at
 // the generator object alone does not verify its suspended cursor or key.
 func TestInterruptedProjection(t *testing.T) {
-	const code = `function stream($a){foreach($a as $k=>$r){if(!$r["off"])yield $r["id"]=>$r["value"]+2;}yield 99;return 51;}
-	function consume($g){$s=0;foreach($g as $key=>$v){$s+=$key%3===1?$v+1:$v;}return $s;}`
+	for _, code := range []string{
+		`function stream($a){foreach($a as $k=>$r){if(!$r["off"])yield $r["id"]=>$r["value"]+2;}yield 99;return 51;}
+	function consume($g){$s=0;foreach($g as $key=>$v){$s+=$key%3===1?$v+1:$v;}return $s;}`,
+		`function stream($a){foreach($a as $k=>$r){if($r["off"]===true||$r["value"]===0)continue;
+			yield $r["id"]=>$r["value"];}return 29;}
+		function consume($g){$s=0;$n=1059;foreach($g as $key=>$v){if($v>$n)break;$s+=$key*$v;$n-=$v;}return $s+$n;}`,
+	} {
+		checkInterrupted(t, code)
+	}
+}
+func checkInterrupted(t *testing.T, code string) {
+	t.Helper()
 	p, e := php.Compile(code)
 	must(t, e)
 	input := sourceRows(t, 0)
@@ -159,14 +200,16 @@ func TestInterruptedProjection(t *testing.T) {
 				must(t, e)
 				g, e := vm.Call(ctx, "stream", input)
 				must(t, e)
+				var s strings.Builder
 				if prestart {
-					_, e = vm.CallMethod(ctx, g, "current")
-					must(t, e)
+					first, err := vm.CallMethod(ctx, g, "current")
+					initial, readErr := vm.LastStats()
+					must(t, readErr)
+					fmt.Fprintf(&s, "first=%v err=%v stats=%+v ", first, err, initial)
 				}
 				v, e := vm.Call(ctx, "consume", g)
 				stats, err := vm.LastStats()
 				must(t, err)
-				var s strings.Builder
 				fmt.Fprintf(&s, "out=%v err=%v stats=%+v", v, e, stats)
 				for _, method := range []string{"valid", "key", "current"} {
 					out, err := vm.CallMethod(ctx, g, method)
@@ -180,5 +223,34 @@ func TestInterruptedProjection(t *testing.T) {
 				t.Fatalf("MaxSteps %d prestart %v\nbaseline %s\noptimized %s", limit, prestart, got[0], got[1])
 			}
 		}
+	}
+}
+
+func TestGeneratorCapacity(t *testing.T) {
+	const src = `function stream($items){foreach($items as $r){
+		if($r["flag"]!=="yes"&&$r["flag"]!=="maybe")continue;
+		yield $r[2]=>$r["rate"];}return 103;}
+	$g=stream($items);$s=4;$n=41;
+	foreach($g as $key=>$v){if($v>$n)break;$s+=$key*$v;$n-=$v;}
+	return [$s,$n,$key,$v,$g->valid(),$g->key(),$g->current(),$g->send(7),$g->key()];`
+	in := invoiceRows(t, -1, php.Null())
+	checkedPlan(t, src, "yield.rows", true)
+	p := checkedPlan(t, src, "foreach.stream", true)
+	ref := checkPlanBudget(t, p, in, true)
+	if ref.diagnostic != "" {
+		t.Fatal(ref)
+	}
+	for i, change := range []string{`$n=1;`, `$n=149;`, `$n=0;`, `$n=3.5;`, `$n="40";`, `$n=&$s;`, `$n=&$v;`, `$n=&$key;`, `$n=&$items[7]["rate"];`, `$s=&$items[7][2];`,
+		`$items[9]["flag"]=&$n;`, `$items[7][2]="07";`, `$items[7]["rate"]=9223372036854775807;`, `$n=9223372036854775807;$items[7]["rate"]=-800;`} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			q := checkedPlan(t, strings.Replace(src, "$n=41;", change, 1), "foreach.stream", true)
+			checkPlanBudget(t, q, in, false)
+		})
+	}
+	for _, change := range []string{`if($v>=$n)break;$s+=$v;$n-=$v;`, `if($v===$n)break;$s+=$v-$key;$n-=$v;`} {
+		checkPlanBudget(t, checkedPlan(t, strings.Replace(src, `if($v>$n)break;$s+=$key*$v;$n-=$v;`, change, 1), "foreach.stream", true), in, false)
+	}
+	for _, change := range []string{`$n-=$key;`, `$key-=$v;`, `$v-=$v;`, `$s-=$v;`, `$n+=$v;`, `echo "hit";$n-=$v;`} {
+		checkPlanBudget(t, checkedPlan(t, strings.Replace(src, `$n-=$v;`, change, 1), "foreach.stream", false), in, false)
 	}
 }

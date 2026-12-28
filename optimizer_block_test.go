@@ -84,7 +84,7 @@ func TestIntegerBlocks(t *testing.T) {
 }
 
 func FuzzIntegerBlocks(f *testing.F) {
-	for _, seed := range []string{"a", "abcdefgj012345678", "abcdefghijklmnopqrst", "123xyz", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"} {
+	for _, seed := range []string{"\x80\x81\x82\x83\x84", "\xff\x00\xfe", "a", "abcdefgj012345678", "abcdefghijklmnopqrst", "123xyz", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"} {
 		f.Add(seed, int64(5), uint16(1311))
 	}
 	f.Fuzz(func(t *testing.T, data string, offset int64, steps uint16) {
@@ -102,13 +102,26 @@ func FuzzIntegerBlocks(f *testing.F) {
 		for i := 0; i < min(len(data), 6); i++ {
 			test += actions[int(data[i])%len(actions)]
 		}
+		if data[0]&0x80 != 0 {
+			// No iteration key or dependent updates: exercise the
+			// independent accumulator fast path with varying bounds.
+			test = intBlockPre + `$offset=$distance;foreach($items as $v){`
+			if data[0]&1 == 0 {
+				test += `if($v<$offset)$s-=$v;if($v>$offset)$n+=$v;`
+			} else {
+				test += `if($offset<$v)$s+=$v;if($offset>$v)$n-=$v;`
+			}
+			test += `if($v<$last)$last=$v;`
+		}
 		p, e := php.Compile(test + intBlockEnd)
 		must(t, e)
 		v := make([]php.Value, max(len(data), 32))
 		for i := range v {
 			n := data[i%len(data)]
 			v[i] = php.Int(int64(int8(n)))
-			if n == 254 {
+			if n == 253 {
+				v[i] = php.Int(math.MinInt64)
+			} else if n == 254 {
 				v[i] = php.String("3")
 			} else if n == 255 {
 				v[i] = php.Int(math.MaxInt64)

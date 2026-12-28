@@ -9,9 +9,10 @@ import (
 
 // Program is immutable and safe to run concurrently on different VMs.
 type Program struct {
-	main    *function
-	funcs   []*function
-	classes []*classDef
+	main        *function
+	funcs       []*function
+	classes     []*classDef
+	classesPlan *classPlan
 }
 
 // IsZero reports whether p is nil or has no compiled entry point.
@@ -85,16 +86,18 @@ const (
 )
 
 type instruction struct {
-	op      opcode
-	read    uint8
-	tuple   uint8
-	concat  uint8 // local execution hint, never stored in an image
-	a, b, c int
-	line    int
-	aux     any
+	op       opcode
+	read     uint8
+	tuple    uint8
+	concat   uint8 // local execution hint, never stored in an image
+	growFrom uint8 // preceding iterator distance for the first list append
+	a, b, c  int
+	line     int
+	aux      any
 }
 type function struct {
 	positional      bool
+	directRefs      bool
 	recursive       bool
 	hasBorrows      bool
 	generator       bool
@@ -102,9 +105,11 @@ type function struct {
 	strict          bool
 	order           *comparator
 	leaf            *intLeaf
+	record          *recordPlan
 	formula         *intFormula
 	mutation        *intMutation
 	paths           []intPath
+	thisSlot        int // slot+1, zero when the body does not use $this
 	packedLocal     int // slot+1, zero if none
 	plans           map[int]fastPlan
 	bodyStart       int
@@ -156,8 +161,10 @@ type callArg struct {
 }
 type callSite struct {
 	firstClass      bool
+	contiguous      bool // argument registers can be borrowed as a window
 	fallback        string
 	op, name        string
+	methodKey       string // derived ASCII-folded spelling, never serialized
 	target, dynamic int
 	args            []callArg
 }
@@ -246,8 +253,7 @@ func build(ctx context.Context, name, src string, html bool) (program *Program, 
 	}()
 	var g *compileGuard
 	if ctx != nil {
-		deadline, _ := ctx.Deadline()
-		g = &compileGuard{ctx, deadline}
+		g = &compileGuard{ctx, contextDeadline(ctx)}
 		g.poll()
 	}
 	if len(src) > maxSource {
@@ -288,6 +294,7 @@ func build(ctx context.Context, name, src string, html bool) (program *Program, 
 		}
 	}
 	program.main.optimize(g)
+	program.prepareClasses()
 	g.poll()
 	return program, nil
 }
@@ -348,6 +355,7 @@ func (c *compiler) compileClass(x *classSyntax) *classDef {
 			init := newCompiler(c.guard, c.fn.file, "{initializer}", c.fn.strict, m.line)
 			v := init.expression(m.def)
 			init.emit(opReturn, m.line, v, 0, 0, nil)
+			init.fn.optimize(c.guard)
 			a.init = init.fn
 		}
 		def.members = append(def.members, a)
@@ -418,7 +426,7 @@ func (c *compiler) compileFunction(s *funcSyntax) *function {
 					}
 				}
 				if !isArg {
-					f.captures = append(f.captures, capture{name, false})
+					f.captures = append(f.captures, capture{name: name})
 				}
 			}
 		}

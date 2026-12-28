@@ -55,25 +55,26 @@ func planSelect(body []instruction, pc int, q *eachLoop) *selectedSum {
 	return &p
 }
 
-func (p *selectedSum) term(k, v Value) (int64, int64, bool) {
-	if v.kind != KindInt {
-		return 0, 0, false
-	}
-	x := v.n
+func (p *selectedSum) term(k Value, v int64) (int64, int64, bool) {
+	x := v
 	if p.onKey {
 		if k.kind != KindInt {
 			return 0, 0, false
 		}
 		x = k.n
 	}
-	t, cost := p.no, p.noCost
-	if p.test.matches(x) {
-		t, cost = p.yes, p.yesCost
+	return p.amount(v, p.test.matches(x))
+}
+
+func (p *selectedSum) amount(x int64, yes bool) (int64, int64, bool) {
+	t, cost := &p.no, p.noCost
+	if yes {
+		t, cost = &p.yes, p.yesCost
 	}
-	if !t.safeAt(v.n) {
+	if !t.safeAt(x) {
 		return 0, 0, false
 	}
-	return t.eval(v.n), cost, true
+	return t.eval(x), cost, true
 }
 
 func (p *selectedSum) run(f *frame, site *iterSite, it, dst, val, key *Value, a *array) bool {
@@ -84,12 +85,38 @@ func (p *selectedSum) run(f *frame, site *iterSite, it, dst, val, key *Value, a 
 		return false
 	}
 	width := min(int64(16), 256/price)
+	// In a packed array each key is exactly the iteration position.
+	// Advance that position's remainder once per entry, starting at the
+	// real cursor even if the ordinary path consumed an earlier item.
+	test := p.test
+	var phase, period int64
+	if p.onKey && test.modulo > 0 && a.packed() {
+		period, test.modulo = test.modulo, 0
+		phase = it.n % period
+	}
 	for n > 0 {
 		count := min(n, width)
 		chunk := a.items[it.n : it.n+count]
 		sum, bill := dst.n, int64(0)
 		for i := range chunk {
-			x, cost, ok := p.term(chunk[i].Key, chunk[i].Value)
+			item := &chunk[i]
+			if item.Value.kind != KindInt {
+				return false
+			}
+			probe := item.Value.n
+			if period != 0 {
+				probe = phase
+				phase++
+				if phase == period {
+					phase = 0
+				}
+			} else if p.onKey {
+				if item.Key.kind != KindInt {
+					return false
+				}
+				probe = item.Key.n
+			}
+			x, cost, ok := p.amount(item.Value.n, test.matches(probe))
 			z := sum + x
 			if !ok || (sum^z)&(x^z) < 0 {
 				return false

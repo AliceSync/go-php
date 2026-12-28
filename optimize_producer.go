@@ -1,12 +1,11 @@
 package php
 
-import "context"
-
 // Read-only projections in a generator's array foreach. The optional
-// condition tests a scalar column for truthiness or compares it to an integer.
+// condition can use a truth test, integer comparison or strict continue guard.
 // Filtering is lazy: only a compatible reduction, never Next or send, may
 // ask for a fused step between two ordinary yields.
 type rowYield struct {
+	guard                          *rowFilter
 	head, variable, iterationKey   int
 	predicate, field               key
 	filter, negate, byKey, byField bool
@@ -38,7 +37,12 @@ func planRowYield(loop []instruction, pc int) *rowYield {
 	}
 	p.variable = body[0].a
 	body = body[1:]
-	if len(body) > 3 && (body[2].op == opFalse || body[2].op == opUnary) {
+	start := pc + len(loop) - len(body) - 2
+	if guard := planFilter(body, start, p.iterationKey, p.variable); guard != nil {
+		p.guard = guard
+		body = body[guard.body-start:]
+		p.price-- // a yielded row did not execute the continue
+	} else if len(body) > 3 && (body[2].op == opFalse || body[2].op == opUnary) {
 		target := body[2].b
 		var ok bool
 		if p.predicate, ok = column(body[:2], p.variable, target); !ok {
@@ -58,7 +62,7 @@ func planRowYield(loop []instruction, pc int) *rowYield {
 		p.filter = true
 		p.miss = int64(len(loop) - len(body) - 1)
 	}
-	if !p.filter && len(body) > 5 && body[2].op == opConst && comparisonKind(body[3]) != always &&
+	if p.guard == nil && !p.filter && len(body) > 5 && body[2].op == opConst && comparisonKind(body[3]) != always &&
 		body[2].a != body[1].a && body[3].c == body[2].a && body[4].op == opFalse &&
 		body[4].b == body[3].a && body[4].a == pc+len(loop)-1 {
 		k, ok := column(body[:2], p.variable, body[3].b)
@@ -101,7 +105,7 @@ func planRowYield(loop []instruction, pc int) *rowYield {
 
 func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, val, key *Value) {
 	r, gf := f.r, g.f
-	if q.enumValue || g.closing || g.delegate != nil || len(g.handlers) != 0 || r.depth >= r.vm.limits.MaxDepth {
+	if q.enumValue || g.closing || g.delegating() || len(g.handlers) != 0 || r.depth >= r.vm.limits.MaxDepth {
 		return
 	}
 	head, send := gf.fn.code[y.head], gf.fn.code[g.pc-1]
@@ -123,8 +127,8 @@ func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, v
 		}
 	}
 	var counter *Value
-	if q.stream != nil && q.stream.after.slot >= 0 {
-		counter = f.slots[q.stream.after.slot].target()
+	if q.stream != nil && q.stream.counter.slot >= 0 {
+		counter = f.slots[q.stream.counter.slot].target()
 		if counter == dst || counter == key || counter == val || counter.kind != KindInt {
 			return
 		}
@@ -137,8 +141,9 @@ func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, v
 		}
 	}
 	var hints rowHints
+	var guardHints [2]int
 	var predicate, field int
-	poll := r.ctx != context.Background() && r.ctx != context.TODO()
+	poll := r.mustPoll()
 	// Look ahead only inside a small batch. A rejected tail or an unsafe
 	// operation stays on the original resume path. Each commit ends on an
 	// actual yield so the VM can stop at any subsequent instruction.
@@ -164,7 +169,18 @@ func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, v
 			}
 			row := v.arr()
 			share = share || !row.shared.Load()
-			if y.filter {
+			var short int64
+			if y.guard != nil {
+				var skip, good bool
+				skip, short, good = y.guard.skip(row, &guardHints)
+				if !good {
+					break
+				}
+				if skip {
+					missed += y.guard.cost - short
+					continue
+				}
+			} else if y.filter {
 				x := y.predicate.hinted(row, &predicate)
 				if x == nil || x.kind >= KindArray {
 					break
@@ -193,8 +209,17 @@ func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, v
 			}
 			amount, cost := x, q.cost
 			if q.stream != nil {
-				if counter != nil && (left == -1<<63 || q.stream.after.kind.take(left-1, q.stream.after.bound)) {
-					break
+				if counter != nil {
+					if q.stream.spend {
+						if q.stream.counter.kind.take(x, left) {
+							break
+						}
+						if _, ok := rowArithmetic(opSub, left, x); !ok {
+							break
+						}
+					} else if left == -1<<63 || q.stream.counter.kind.take(left-1, q.stream.counter.bound) {
+						break
+					}
 				}
 				if q.stream.op != 0 {
 					if k.kind != KindInt {
@@ -210,7 +235,7 @@ func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, v
 					}
 				}
 			} else if q.choose != nil {
-				amount, cost, ok = q.choose.term(k, Int(x))
+				amount, cost, ok = q.choose.term(k, x)
 				if !ok {
 					break
 				}
@@ -220,14 +245,18 @@ func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, v
 				}
 				amount = t.eval(x)
 			}
-			cost += y.price + missed
+			cost += y.price - short + missed
 			z := sum + amount
 			if cost > r.steps-bill || poll && bill+cost > 256 || (sum^z)&(amount^z) < 0 {
 				break
 			}
 			sum = z
 			if counter != nil {
-				left--
+				if q.stream.spend {
+					left -= x
+				} else {
+					left--
+				}
 			}
 			if send.b < 0 || k.kind == KindInt && k.n > last {
 				last = k.n
@@ -277,16 +306,36 @@ type streamSum struct {
 	op       opcode
 	keyFirst bool
 	before   intTest
-	after    intTest
+	counter  intTest
+	spend    bool
 }
 
 func planStreamSum(body []instruction, pc, end int, q *eachLoop) *streamSum {
-	plan := streamSum{after: intTest{slot: -1}}
+	plan := streamSum{counter: intTest{slot: -1}}
 	if len(body) >= 6 {
 		if guard, n, target := parseGuard(body, pc); n > 0 && guard.second.kind == always &&
 			n < len(body) && target == pc+n+1 && body[n].op == opJump && body[n].a == end {
 			plan.before = guard.first
 			body = body[n+1:]
+			q.cost--
+		}
+	}
+	// A consumer can stop before a value exceeds its remaining capacity.
+	// The stop and debit must refer to the same local, with no extra writes.
+	if (len(body) == 8 || len(body) == 11) && plan.before.kind == always {
+		a, b, cmp, j, stop := body[0], body[1], body[2], body[3], body[4]
+		load, debit := body[len(body)-2], body[len(body)-1]
+		if a.op == opLoad && b.op == opLoad && a.b == q.val && a.a != b.a &&
+			comparisonKind(cmp) != always && cmp.b == a.a && cmp.c == b.a &&
+			j.op == opFalse && j.b == cmp.a && j.a == pc+5 && stop.op == opJump && stop.a == end &&
+			load.op == opLoad && load.b == q.val && debit.op == opUpdate && debit.a == b.b && debit.b == load.a {
+			u := debit.aux.(*updateSite)
+			if len(u.target.path) != 0 || u.target.base != b.b || u.op != "-" {
+				return nil
+			}
+			plan.counter = intTest{slot: b.b, kind: comparisonKind(cmp)}
+			plan.spend = true
+			body = body[5 : len(body)-2]
 			q.cost--
 		}
 	}
@@ -301,14 +350,14 @@ func planStreamSum(body []instruction, pc, end int, q *eachLoop) *streamSum {
 			if len(target.path) != 0 || bound.kind != KindInt {
 				return nil
 			}
-			plan.after = intTest{target.base, comparisonKind(tail[2]), bound.n}
+			plan.counter = intTest{target.base, comparisonKind(tail[2]), bound.n}
 			body = body[:len(body)-5]
 			q.cost--
 		}
 	}
 	switch len(body) {
 	case 1:
-		if body[0].op != opAddSlot || body[0].b != q.val || plan.before.kind == always && plan.after.slot < 0 {
+		if body[0].op != opAddSlot || body[0].b != q.val || plan.before.kind == always && plan.counter.slot < 0 {
 			return nil
 		}
 	case 4:
@@ -332,7 +381,7 @@ func planStreamSum(body []instruction, pc, end int, q *eachLoop) *streamSum {
 	q.dst = body[len(body)-1].a
 	if q.dst == q.val || q.dst == q.key || q.val == q.key ||
 		plan.before.kind != always && plan.before.slot != q.dst ||
-		plan.after.slot >= 0 && (plan.after.slot == q.dst || plan.after.slot == q.key || plan.after.slot == q.val) {
+		plan.counter.slot >= 0 && (plan.counter.slot == q.dst || plan.counter.slot == q.key || plan.counter.slot == q.val) {
 		return nil
 	}
 	return &plan

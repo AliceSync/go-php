@@ -1,0 +1,17 @@
+{{define "top"}}
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="/" aria-label="go-php 首页"><img src="/logo.svg" alt="">go-php</a>
+      <span class="divider"></span>
+      <nav class="pages" aria-label="示例导航">
+        <a href="/" {{if eq . "quote"}}aria-current="page"{{end}}>订单试算</a>
+        <a href="/examples" {{if eq . "examples"}}aria-current="page"{{end}}>PHP 示例</a>
+      </nav>
+      <div class="right">
+        <span class="connection" id="connection" role="status"><i></i><span>连接中</span></span>
+        <span class="divider"></span>
+        <a class="repo" href="https://github.com/AliceSync/go-php" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon"><use href="#icon-arrow"/></svg></a>
+      </div>
+    </div>
+  </header>
+{{end}}

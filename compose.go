@@ -1,6 +1,6 @@
 package php
 
-// compose resolves class dependencies once per VM. Trait members become
+// compose resolves class dependencies at link time. Trait members become
 // members of the consuming class, including its visibility scope and statics.
 func (c *class) compose(r *run, d *classDef, resolve func(string) *class) {
 	c.members = d.members

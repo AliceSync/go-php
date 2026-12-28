@@ -99,4 +99,6 @@
 | 60 | `TRY` | `000` | 按元数据进入 try、catch、finally 区间 |
 | 61 | `JOIN` | `t00` | 拼接附带寄存器列表中的值到 A |
 
+`[row.return]`、`[foreach.record]`、`[match.guards]` 等是[可选执行计划](OPTIMIZER.md)。`[class.prelinked]` 标注已预链接的类描述。这些标记在编译或校验加载后生成，不占用指令编号，也不写入包。
+
 格式以[编号定义](../program.go)、[写入器](../opcode_write.go)、[读入器](../opcode_read.go)和[操作数校验](../opcode_verify.go)为准。运行逻辑见[解释器](../execute.go)、[生成器](../generator.go)和[执行计划](OPTIMIZER.md)。测试固定了版本 1 的最小程序字节和较大样本摘要。更改既有编号或含义要升级格式版本。

@@ -54,6 +54,21 @@ func FuzzRecordExpressions(f *testing.F) {
         foreach($items as $x){$v=match($x['g']){0,1=>E::A,"x","00"=>E::B,default=>E::C};$s+=$v->value*($x['p']-$x['q']);}
         return [$s,$x,$v->name];`)
 	compile(`$s=1;foreach($items as $key=>$x){$v=$items[9]['p']+($items[17]['q']??5);$s+=$v;}return [$s,$v];`)
+	compile(`function fee(array $r):int{if($r["on"]!==true)return 1;$x=$r["p"];$y=$r["q"];if($x>4)$y-=7;return $x*$y;}
+		$s=2;foreach($items as $key=>$x)$s+=fee($x);return [$s,$key,$x];`)
+	compile(`class Price{function __construct(private int $x){} function f($r){if($r["q"]>$this->x)return $r["p"]+1;return $r["q"]*5;}}
+		$o=new Price(20);$a=[];foreach($items as $x)$a[]=$o->f($x);return $a;`)
+	compile(`$s="head";$last=1;foreach($items as $key=>$x){if($x["g"]==="x"||$x["on"]!==true)continue;
+		$last=$x["p"]*$x["q"];$s.=$key.":".$last."\n";}return [$s,$last];`)
+	compile(`function proj($rows){foreach($rows as $x){if($x["on"]===false&&$x["g"]!=="x")continue;yield $x[0]=>$x["q"];}}
+		$g=proj($items);$n=37;$s=0;foreach($g as $key=>$v){if($v>$n)break;$s+=$key*$v;$n-=$v;}return [$s,$n,$g->current(),$g->key()];`)
+	compile(`$a=[];foreach($items as $x){$n=match($x["g"]){0,"00"=>5,"x"=>-3,default=>1};
+		$v=$x["g"];$a[$v]=($a[$v]??0)+$n*$x["p"];}return [$a,$n,$v];`)
+	compile(`$s=0;$last=0;foreach($items as $v){$x=$v["p"];$n=$x+$v["q"];if($n<=$last)continue;
+		$s+=$n-($x>$last?$x:$last);$last=$n;}return [$s,$n,$last];`)
+	compile(`$s=9;foreach($items as $v){if(!$v["on"]||$v["q"]<2)continue;
+		$x=$v["p"]-($v["col"]["off"]??3);$s+=$v["q"]*$x;}return [$x,$s,$v];`)
+	compile(`$s=2;$last=3;foreach($items as $key=>$v){if($v["p"]!==0)$last=$v["q"]*2; $s+=$last;}return [$s,$key,$last];`)
 	for i := range progs {
 		f.Add(uint8(i), uint16(2000), uint16(53000), []byte("1019b05bxyz0327"))
 	}
@@ -91,6 +106,15 @@ func FuzzRecordExpressions(f *testing.F) {
 				values = values[:4]
 			} else if k == 250 {
 				values[0], values[4] = values[4], values[0]
+			}
+			if int(idx)%len(progs) == len(progs)-2 {
+				var fields []php.Pair
+				if k%4 != 0 {
+					fields = append(fields, php.Pair{Key: php.String("off"), Value: q})
+				}
+				child, e := php.Array(fields...)
+				must(t, e)
+				values = append(values, php.Pair{Key: php.String("col"), Value: child})
 			}
 			row, err := php.Array(values...)
 			must(t, err)

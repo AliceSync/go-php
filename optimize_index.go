@@ -1,5 +1,7 @@
 package php
 
+import "math"
+
 // In-place maps over a consecutive slice of an existing packed array.
 // The producer and consumer of the index must be the same loop variable.
 // Exclude aliases and preserve PHP's delayed copy on the first write.
@@ -83,15 +85,26 @@ func (q *countLoop) mapSlice(f *frame, i, dst *Value, n int64) {
 	if copyNeeded && (len(a.items) > r.vm.limits.MaxArray || r.memory < 128*int64(len(a.items))+64) {
 		return
 	}
+	// Use the narrower unsigned operation only when both operands
+	// fit exactly. Negative remainders and zero divisors retain PHP
+	// semantics through the original arithmetic and binding checks.
+	shortMod := t.mod > 0 && t.mod <= math.MaxUint32
+	var values [32]int64
 	for n > 0 {
-		batch := min(n, int64(32))
-		var values [32]int64
-		for j := int64(0); j < batch; j++ {
-			p := &a.items[i.n+j].Value
+		batch := min(n, int64(len(values)))
+		part := a.items[i.n : i.n+batch]
+		for j := range part {
+			p := &part[j].Value
 			if p.kind != KindInt || !t.safeAt(p.n) {
 				return
 			}
-			values[j] = t.eval(p.n)
+			y := p.n*t.scale + t.bias
+			if shortMod && uint64(y) <= math.MaxUint32 {
+				y = int64(uint32(y) % uint32(t.mod))
+			} else if t.mod != 0 {
+				y %= t.mod
+			}
+			values[j] = y
 		}
 		if copyNeeded {
 			if !f.main && f.fn.packedLocal == q.dst+1 && len(a.items) <= 4096 {
@@ -102,12 +115,13 @@ func (q *countLoop) mapSlice(f *frame, i, dst *Value, n int64) {
 			} else {
 				a = r.writable(dst)
 			}
+			part = a.items[i.n : i.n+batch]
 			copyNeeded = false
 		}
 		// An indexed write binds the result to this session as usual.
 		a.id = r.vm.id
-		for j := int64(0); j < batch; j++ {
-			a.items[i.n+j].Value.n = values[j]
+		for j := range part {
+			part[j].Value.n = values[j]
 		}
 		n -= batch
 		i.n += batch

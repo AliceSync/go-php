@@ -12,6 +12,8 @@
 /gophp
 /vmprobe
 /web
+/showcase
+/examples/showcase/showcase
 /examples/web/web
 /large-verify
 /.bench/

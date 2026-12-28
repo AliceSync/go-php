@@ -57,6 +57,9 @@ func (p *Program) Disassemble(w io.Writer) error {
 	}
 	d := listing{w: w}
 	d.write("file %q\n", p.main.file)
+	if p.classesPlan != nil {
+		d.write("  [class.prelinked]\n")
+	}
 	d.function(p.main)
 	for _, f := range p.funcs {
 		d.function(f)
@@ -100,6 +103,9 @@ func (d *listing) function(f *function) {
 		d.write("  [row.comparator]\n")
 	} else if f.order != nil {
 		d.write("  [int.comparator]\n")
+	}
+	if f.record != nil {
+		d.write("  [row.return]\n")
 	}
 	if f.mutation != nil {
 		d.write("  [int.mutation]\n")
@@ -150,6 +156,10 @@ func (d *listing) function(f *function) {
 			d.write("  [index.nested]")
 		case readConstant:
 			d.write("  [class.literal]")
+		case readList, readKeyed:
+			if x.tuple == 0 {
+				d.write("  [array.literal]")
+			}
 		}
 		if x.tuple != 0 {
 			if x.op == opNext {

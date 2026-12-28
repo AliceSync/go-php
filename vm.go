@@ -93,7 +93,8 @@ type VM struct {
 	classes     map[string]*class
 	statics     map[staticKey]*Value
 	scratch     []*frame
-	cleared     *[4]*frame // opt-in, outside the current session and its high-water marks
+	finished    [2]*frame  // cleared storage from fully finished generators
+	cleared     *[8]*frame // opt-in, outside the current session and its high-water marks
 	sortBuf     []int64
 	spare       *array
 }
@@ -316,7 +317,7 @@ func (vm *VM) Eval(ctx context.Context, src string) (Value, error) {
 	return vm.execute(ctx, func(r *run) Value { return r.eval(src) })
 }
 func (r *run) eval(src string) Value {
-	p, err := CompileContext(r.ctx, src)
+	p, err := CompileContext(r.context(), src)
 	if err != nil {
 		panic(err)
 	}
@@ -349,7 +350,9 @@ func (r *run) link(p *Program) {
 			panic(&Error{Kind: "Error", File: fn.file, Line: fn.line, Message: "function " + fn.name + " already defined"})
 		}
 	}
-	r.declareClasses(p.classes)
+	if p.classesPlan == nil || vm.noFast || !p.classesPlan.install(r) {
+		r.declareClasses(p.classes)
+	}
 	for _, fn := range p.funcs {
 		table(&vm.funcs)[lower(fn.name)] = fn
 	}
@@ -369,7 +372,7 @@ func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, erro
 		(ctx == nil || ctx == context.Background() || ctx == context.TODO()) && len(vm.scratch) > 0 {
 		fn := vm.lastFn
 		if fn != nil && fn.name == name && (fn.leaf != nil || fn.paths != nil || fn.formula != nil) &&
-			vm.scratch[0] != nil && cap(vm.scratch[0].slots) >= fn.size && vm.limits.MaxDepth > 0 {
+			vm.scratch[0] != nil && int(vm.scratch[0].charged) >= fn.size && vm.limits.MaxDepth > 0 {
 			if y, cost, ok := fn.scalarResult(args, vm.limits.MaxSteps); ok {
 				vm.last = Stats{Steps: cost, PeakDepth: 1}
 				return Int(y), nil
@@ -391,7 +394,7 @@ func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, erro
 		// spelling can reuse this pointer. Other spellings use PHP name
 		// resolution as usual. Reset discards the entry with the table.
 		if fn := vm.lastFn; fn != nil && fn.name == name && !vm.noFast {
-			return r.invokeNamed(fn, a, nil)
+			return mustResult(r.invokeNamed(fn, a, nil))
 		}
 		n := lower(strings.TrimPrefix(name, "\\"))
 		if c, m, ok := strings.Cut(n, "::"); ok {
@@ -401,7 +404,7 @@ func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, erro
 			if !vm.noFast {
 				vm.lastFn = fn
 			}
-			return r.invokeNamed(fn, a, nil)
+			return mustResult(r.invokeNamed(fn, a, nil))
 		}
 		return r.builtinOrHost(n, a)
 	})
@@ -436,16 +439,19 @@ func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value) (v Value, e
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if d := vm.limits.Timeout; d > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, d)
-		defer cancel()
-	}
 	r := &vm.state
-	deadline, _ := ctx.Deadline()
+	deadline := contextDeadline(ctx)
+	if d := vm.limits.Timeout; d > 0 {
+		if end := time.Now().Add(d); deadline.IsZero() || end.Before(deadline) {
+			deadline = end
+		}
+	}
 	*r = run{vm: vm, ctx: ctx, deadline: deadline, steps: vm.limits.MaxSteps, memory: vm.limits.MaxMemory, remaining: vm.limits.MaxOutput}
 	defer func() {
 		vm.last = Stats{Steps: vm.limits.MaxSteps - max(0, r.steps), PeakDepth: r.peak, MemoryCharged: vm.limits.MaxMemory - r.memory, OutputBytes: vm.limits.MaxOutput - r.remaining, ModulesLoaded: r.loaded}
+		if r.cancel != nil {
+			r.cancel()
+		}
 		*r = run{}
 		if x := recover(); x != nil {
 			v = Null()
@@ -472,6 +478,7 @@ type run struct {
 	hooks                    map[magicKey]bool
 	vm                       *VM
 	ctx                      context.Context
+	cancel                   context.CancelFunc
 	steps, memory, remaining int64
 	depth                    int
 	regions                  int
@@ -479,11 +486,38 @@ type run struct {
 	aborted                  *Error
 }
 
+// PHP polls the absolute deadline directly. Only compilation and Go
+// callbacks that actually request a Context need a timer and Done channel.
+// A nested callback must see the original deadline, never a fresh timeout.
+func (r *run) context() context.Context {
+	if r.vm.limits.Timeout > 0 && r.cancel == nil {
+		r.ctx, r.cancel = context.WithDeadline(r.ctx, r.deadline)
+	}
+	return r.ctx
+}
+
+func (r *run) mustPoll() bool {
+	return !r.deadline.IsZero() || r.ctx != context.Background() && r.ctx != context.TODO()
+}
+
 func (r *run) poll() {
 	if r.aborted != nil {
 		panic(r.aborted)
 	}
 	checkContext(r.ctx, r.deadline)
+}
+
+// The time returned by a custom Context has no meaning when ok is false.
+// Keep the zero value reserved for the absence of a deadline.
+func contextDeadline(ctx context.Context) time.Time {
+	d, ok := ctx.Deadline()
+	if !ok {
+		return time.Time{}
+	}
+	if d.IsZero() {
+		return time.Unix(0, 0)
+	} // an explicitly expired deadline
+	return d
 }
 
 // Checking the absolute deadline also works if a CPU-bound execution has
@@ -521,11 +555,15 @@ func (r *run) entries(n int) {
 }
 func (r *run) grow(a *array, k key) {
 	if _, exists := a.find(k); !exists {
-		if len(a.items) >= r.vm.limits.MaxArray {
-			limit("array size exceeded")
-		}
-		r.alloc(128)
+		r.newEntry(a)
 	}
+}
+
+func (r *run) newEntry(a *array) {
+	if len(a.items) >= r.vm.limits.MaxArray {
+		limit("array size exceeded")
+	}
+	r.alloc(128)
 }
 func (r *run) validate(v Value) {
 	if err := r.vm.accept(v); err != nil {
@@ -552,8 +590,9 @@ func (r *run) output(s string) {
 func (vm *VM) Reset() error { return vm.reset(false) }
 
 // ResetForReuse starts a new PHP session just like Reset. It may retain
-// cleared storage for four ordinary frames of at most 256 slots each and
-// a small function table. The next execution is charged as a cold session.
+// cleared storage for eight ordinary frames (up to 256 slots each, 1024
+// in total), two completed generator frames (up to 32 slots each) and small
+// session tables. The next execution is charged as a cold session.
 // Use Reset to release this storage. Neither method resets Go callbacks.
 func (vm *VM) ResetForReuse() error { return vm.reset(true) }
 
@@ -562,23 +601,23 @@ func (vm *VM) reset(reuse bool) error {
 		return ErrBusy
 	}
 	defer vm.release()
-	vm.included = nil
 	vm.last = Stats{}
 	vm.id = &owner{}
-	vm.globals = globalTable{}
-	vm.consts = nil
+	// These maps grow monotonically between resets. Clearing them releases
+	// all keys and values. Drop large maps and the class table (link failure
+	// can delete entries and hide a much larger backing table).
 	vm.classes = nil
-	vm.statics = nil
-	if reuse && len(vm.funcs) <= 16 {
-		clear(vm.funcs)
-	} else {
-		vm.funcs = nil
-	}
+	vm.included = resetTable(vm.included, reuse)
+	vm.globals = globalTable{more: resetTable(vm.globals.more, reuse)}
+	vm.funcs = resetTable(vm.funcs, reuse)
+	vm.consts = resetTable(vm.consts, reuse)
+	vm.statics = resetTable(vm.statics, reuse)
 	if reuse && len(vm.scratch) != 0 {
 		vm.keepFrames()
 	} else {
 		vm.scratch = nil
 		vm.cleared = nil
+		clear(vm.finished[:])
 	}
 	vm.sortBuf = nil
 	vm.spare = nil
@@ -589,18 +628,28 @@ func (vm *VM) reset(reuse bool) error {
 	return nil
 }
 
+func resetTable[K comparable, V any](m map[K]V, reuse bool) map[K]V {
+	if !reuse || len(m) > 16 {
+		return nil
+	}
+	clear(m)
+	return m
+}
+
 // Keep only inert allocation buffers. Generators own separate suspended
 // frames. Neither an active frame nor a pointer to session data is cached.
 func (vm *VM) keepFrames() {
 	if vm.cleared == nil {
-		vm.cleared = new([4]*frame)
+		vm.cleared = new([8]*frame)
 	}
 	clear(vm.cleared[:])
+	remaining := 1024
 	for i, f := range vm.scratch[:min(len(vm.scratch), len(vm.cleared))] {
-		if f == nil || f.r != nil || f.fn != nil || len(f.slots) != 0 || cap(f.slots) > 256 {
+		if f == nil || f.r != nil || f.fn != nil || len(f.slots) != 0 || cap(f.slots) > min(remaining, 256) {
 			continue
 		}
 		slots := f.slots
+		remaining -= cap(slots)
 		clear(slots[:cap(slots)])
 		*f = frame{slots: slots}
 		vm.cleared[i] = f

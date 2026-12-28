@@ -207,7 +207,7 @@ func (d *imageReader) fn(depth int, role fnRole) *function {
 		_, ok := f.vars[name]
 		requireImage(ok && role == closureRole && !used[name] && name != "this", "invalid capture")
 		used[name] = true
-		f.captures[i] = capture{name, d.flags(1) != 0}
+		f.captures[i] = capture{name: name, ref: d.flags(1) != 0}
 	}
 	n = d.count(128)
 	requireImage(n <= len(d.buf)/5 && f.bodyStart >= 0 && f.bodyStart <= n, "invalid function bounds")

@@ -6,6 +6,8 @@ Omitting --php measures Go only. All results go in a fresh ignored folder.
 import argparse
 from collections import Counter
 import csv
+import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -130,7 +132,14 @@ def pairs(args, folder, names):
         jobs.extend(('Scale', name, p) for name in ('FreshSession', 'Rules', 'Bound'))
     require(len(jobs) == 64, 'unexpected paired benchmark count')
     filename, rounds, duration = 'paired.csv', 6, '185ms'
-    if args.recheck:
+    if args.repeat:
+        by_id = {f'{group}/{name}/{procs}': (group, name, procs)
+                 for group, name, procs in jobs}
+        require(len(set(args.repeat)) == len(args.repeat) and set(args.repeat) <= set(by_id),
+                'use distinct Group/name/procs identifiers from the paired workload list')
+        jobs = [by_id[job] for job in args.repeat]
+        filename, rounds, duration = 'repeat.csv', 24, '850ms'
+    elif args.recheck:
         # The two lowest ratios in the Web revision's 64-job comparison.
         jobs = [('Request', 'Session', 4), ('Mixed', 'stockTags', 1)]
         filename, rounds, duration = 'web-repeat.csv', 24, '850ms'
@@ -164,6 +173,193 @@ def pairs(args, folder, names):
             print('paired round', block, flush=True)
 
 
+def sample(folder, binary, name, p, core, smoke):
+    pin = ['taskset', '-c', str(core)] if p == 1 else []
+    suffix = '' if p == 1 else f'-{p}'
+    pattern = (rf'^Benchmark{name}{suffix}\s+(\d+)\s+([\d.]+) ns/op'
+               r'\s+(\d+) B/op\s+(\d+) allocs/op$')
+    benchmark = '^Benchmark' + name.replace('/', '$/^') + '$'
+    command = [*pin, folder / binary, '-test.run=^$', f'-test.cpu={p}', '-test.benchmem',
+               '-test.bench=' + benchmark, '-test.count=1',
+               '-test.benchtime=1x' if smoke else '-test.benchtime=420ms']
+    proc = subprocess.run(command, cwd=ROOT, check=True, text=True, capture_output=True,
+                          env={'GOMAXPROCS': str(p), 'GOGC': '100', 'LC_ALL': 'C'},
+                          stdin=subprocess.DEVNULL, timeout=60)
+    rows = re.findall(pattern, proc.stdout, re.MULTILINE)
+    require(not proc.stderr and proc.stdout.endswith('PASS\n') and len(rows) == 1,
+            f'failed {binary} {name} {p}')
+    return rows[0]
+
+
+def build_engine(folder, label, repo):
+    """Use identical sources and inputs in a private module. Never patch either checkout."""
+    require(repo.is_absolute() and (repo / 'go.mod').read_bytes() == (ROOT / 'go.mod').read_bytes(),
+            'expected an absolute path to a reviewed local version with this go.mod')
+    source = ROOT / 'examples/showcase/rules'
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        work = Path(tmp)
+        module = 'github.com/AliceSync/go-php'
+        path = json.dumps(str(repo.resolve()), ensure_ascii=False)
+        (work / 'go.mod').write_text(
+            f'module local.test/showcase\n\ngo 1.22\n\nrequire {module} v0.0.0\n'
+            f'replace {module} => {path}\n', encoding='utf-8')
+        for src in [source / 'suite.go', source / 'cases.go', source / 'engine_test.go',
+                    *source.glob('*.php')]:
+            require(src.is_file() and not src.is_symlink(), f'expected regular file {src.name}')
+            (work / src.name).write_bytes(src.read_bytes())
+        subprocess.run(['go', 'test', '-c', '-o', folder / f'{label}-engine.test', '.'],
+                       cwd=work, env={**os.environ, **GO}, check=True, timeout=300)
+
+
+def native_cases(folder, groups):
+    """Copy only the checked bytes, then pass JSON presets through stdin."""
+    root = ROOT / 'examples/showcase/rules'
+    names = [f'{g}.php' for g in groups] + ['state.php', 'dispatch.php', 'testdata/timing.php']
+    pins = (root / 'testdata/native.sha256').read_text(encoding='ascii').splitlines()
+    require(len(names) == len(pins), 'unexpected PHP source list')
+    for name, line in zip(sorted(names), pins):
+        source = root / name
+        require(source.is_file() and source.resolve() == source, name)
+        data = source.read_bytes()
+        require(hashlib.sha256(data).hexdigest() + '  ' + name == line, f'review {name} first')
+        (folder / source.name).write_bytes(data)
+    proc = subprocess.run(['go', 'run', './examples/showcase', '-json'], cwd=ROOT, timeout=300,
+                          env={**os.environ, **GO}, check=True, capture_output=True)
+    records = [json.loads(line) for line in proc.stdout.splitlines()]
+    require(not proc.stderr and len({r['id'] for r in records}) == len(records) == 18, 'invalid presets')
+    result = {}
+    for group in groups:
+        subset = [r for r in records if r['id'].startswith(group + '/')]
+        require(len(subset) == 3, 'need three presets per rule')
+        result[group] = json.dumps(subset)
+    return result
+
+
+def native_call(args, root, engine, group, data):
+    env = {'LC_ALL': 'C'}
+    if args.library_dir:
+        env['LD_LIBRARY_PATH'] = str(args.library_dir)
+    cmd = ['taskset', '-c', str(args.core), args.php, '-n', '-d', f'open_basedir={root}',
+           '-d', 'allow_url_fopen=0', '-d', 'allow_url_include=0', '-d', 'memory_limit=128M',
+           '-d', 'max_execution_time=10', *PHP[engine], root / 'timing.php', group]
+    if args.smoke:
+        cmd.append('--check')
+    proc = subprocess.run(cmd, cwd=root, env=env, check=True, capture_output=True,
+                          text=True, input=data, timeout=20)
+    status = parse_php(proc.stdout, engine)
+    result = re.findall(rf'^{group} n=(\d+) ([\d.]+) ns/op$', proc.stdout, re.MULTILINE)
+    require(not proc.stderr and len(result) == 1, f'unexpected PHP output for {group}')
+    return (*result[0], '', ''), status
+
+
+def calls(args, folder):
+    """Warm functions, rotate three inputs, check full results before and after each sample."""
+    groups = ('ranking', 'stream', 'review', 'freight', 'build', 'stock')
+    engines = ['current']
+    build_engine(folder, 'current', ROOT)
+    if args.before:
+        build_engine(folder, 'before', args.before)
+        engines.append('before')
+    rows, runtimes = [], []
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        if args.php:
+            engines.extend(PHP)
+            inputs = native_cases(Path(tmp), groups)
+        for i in range(1 if args.smoke else 8):
+            offset = (i % 4) % len(engines)
+            order = engines[offset:] + engines[:offset]
+            if i >= 4:
+                order.reverse()
+            for group in groups[i % len(groups):] + groups[:i % len(groups)]:
+                for pos, engine in enumerate(order, 1):
+                    if engine in PHP:
+                        row, status = native_call(args, Path(tmp), engine, group, inputs[group])
+                        runtimes.append([i+1, group, engine, *status])
+                    else:
+                        row = sample(folder, engine + '-engine.test', 'ShowcaseCall/' + group,
+                                     1, args.core, args.smoke)
+                    rows.append([i+1, group, pos, engine, *row])
+            print('call round', i+1, flush=True)
+    if not args.smoke:
+        for filename, fields, values in [
+            ('calls', 'round,group,position,engine,n,ns_op,bytes_op,allocs_op', rows),
+            ('calls-php', 'block,group,engine,version,opcache,cached,jit_enabled,jit_on,jit_kind,jit_buffer',
+             runtimes),
+        ]:
+            if values:
+                with (folder / (filename + '.csv')).open('x', newline='', encoding='utf-8') as f:
+                    writer = csv.writer(f, lineterminator='\n')
+                    writer.writerow(fields.split(','))
+                    writer.writerows(values)
+
+
+def showcase(args, folder):
+    """Pair identical VM workloads. Time display encoding and mixed parallel requests separately."""
+    build_engine(folder, 'current', ROOT)
+    if args.before:
+        build_engine(folder, 'before', args.before)
+    for binary, package in [('encoded.test', './examples/showcase/rules'), ('array.test', '.')]:
+        subprocess.run(['go', 'test', '-c', '-o', folder / binary, package],
+                       cwd=ROOT, env={**os.environ, **GO}, check=True, timeout=300)
+    groups = ('ranking', 'stream', 'review', 'freight', 'build', 'stock')
+    procs = (1, 2, 4, 8, 14)
+    results = []
+
+    def record(name, binary, p=1, pos=1, label='current'):
+        row = sample(folder, binary, name, p, args.core, args.smoke)
+        results.append([i+1, name, p, pos, label, *row])
+
+    for i in range(1 if args.smoke else 8):
+        versions = ('current', 'before') if i % 2 == 0 else ('before', 'current')
+        order = groups[i % len(groups):] + groups[:i % len(groups)]
+        for group in order:
+            for position, version in enumerate(versions if args.before else ('current',), 1):
+                record('ShowcaseVM/' + group, version + '-engine.test', pos=position, label=version)
+            record('Showcase/' + group, 'encoded.test')
+        for p in (procs if i % 2 == 0 else procs[::-1]):
+            record('ShowcaseParallel', 'encoded.test', p)
+        methods = ('Pairs', 'PairAt')
+        for position, method in enumerate(methods if i % 2 == 0 else methods[::-1], 1):
+            record('ArrayIteration/' + method, 'array.test', pos=position)
+        print('showcase round', i+1, flush=True)
+    if not args.smoke:
+        with (folder / 'showcase.csv').open('x', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f, lineterminator='\n')
+            writer.writerow('round,benchmark,procs,position,version,n,ns_op,bytes_op,allocs_op'.split(','))
+            writer.writerows(results)
+
+
+def latency(args, folder):
+    """Use a fresh four-P process for each client count and GC setting."""
+    binary = folder / 'latency.test'
+    subprocess.run(['go', 'test', '-c', '-tags=soak', '-o', binary, './examples/showcase/rules'],
+                   cwd=ROOT, env={**os.environ, **GO}, check=True, timeout=300)
+    fields = 'clients calls elapsed_ns p50_ns p95_ns p99_ns p999_ns max_ns wait99_ns vm99_ns gc pause_ns'.split()
+    pattern = ' '.join(field + r'=(\d+)' for field in fields)
+    results = []
+    for i in range(1 if args.smoke else 6):
+        for k in range(3):
+            clients = (4, 8, 16)[(i+k) % 3]
+            for j in range(3):
+                goal = (50, 100, 200)[(i+k+(j if i < 3 else -j)) % 3]
+                cmd = [binary, '-test.v', '-test.cpu=4', f'-test.run=^TestShowcaseLatency$/^{clients}$']
+                if args.smoke:
+                    cmd.append('-test.short')
+                p = subprocess.run(cmd, cwd=ROOT, env={'GOMAXPROCS': '4', 'GOGC': str(goal), 'LC_ALL': 'C'},
+                                   check=True, capture_output=True, text=True, timeout=90)
+                rows = re.findall(pattern, p.stdout)
+                require(not p.stderr and p.stdout.endswith('PASS\n') and len(rows) == 1 and
+                        int(rows[0][0]) == clients and int(rows[0][1]) == (288 if args.smoke else 103680),
+                        f'invalid latency run {i+1} {clients} {goal}')
+                results.append([i+1, goal, *rows[0]])
+        print('latency round', i+1, flush=True)
+    if not args.smoke:
+        with (folder / 'latency.csv').open('x', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f, lineterminator='\n')
+            writer.writerow(['round', 'gogc', *fields])
+            writer.writerows(results)
+
+
 def web(args, folder):
     """Alternate all four variants. Include the HTTP handler, without a socket."""
     binary = folder / 'web.test'
@@ -177,22 +373,9 @@ def web(args, folder):
         if i >= 4:
             order = order[::-1]
         for p in (procs if i % 2 == 0 else procs[::-1]):
-            pin = ['taskset', '-c', str(args.core)] if p == 1 else []
-            suffix = '' if p == 1 else f'-{p}'
             for position, name in enumerate(order, 1):
-                pattern = (rf'^Benchmark{name}{suffix}\s+(\d+)\s+([\d.]+) ns/op'
-                           r'\s+(\d+) B/op\s+(\d+) allocs/op$')
-                benchmark = '^Benchmark' + name.replace('/', '$/^') + '$'
-                command = [*pin, binary, '-test.run=^$', f'-test.cpu={p}', '-test.benchmem',
-                           '-test.bench=' + benchmark, '-test.count=1',
-                           '-test.benchtime=1x' if args.smoke else '-test.benchtime=420ms']
-                proc = subprocess.run(command, cwd=ROOT, check=True, text=True, capture_output=True,
-                                      env={'GOMAXPROCS': str(p), 'GOGC': '100', 'LC_ALL': 'C'},
-                                      stdin=subprocess.DEVNULL, timeout=60)
-                rows = re.findall(pattern, proc.stdout, re.MULTILINE)
-                require(not proc.stderr and proc.stdout.endswith('PASS\n') and len(rows) == 1,
-                        f'failed web run {i+1} {name} {p}')
-                results.append([i+1, p, position, name, *rows[0]])
+                row = sample(folder, binary.name, name, p, args.core, args.smoke)
+                results.append([i+1, p, position, name, *row])
         print('web round', i+1, flush=True)
     if not args.smoke:
         with (folder / 'web.csv').open('x', encoding='utf-8', newline='') as f:
@@ -204,6 +387,11 @@ def web(args, folder):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--recheck', action='store_true', help='repeat the two Web regression checks with --pair-cores')
+    ap.add_argument('--repeat', action='append', metavar='Group/name/procs',
+                    help='repeat one paired job for 24 rounds, can be specified more than once')
+    ap.add_argument('--calls', action='store_true', help='benchmark the six warm functions, optionally with PHP')
+    ap.add_argument('--showcase', action='store_true', help='benchmark all six PHP examples and array iteration')
+    ap.add_argument('--latency', action='store_true', help='measure queue and VM latency on four shared slots')
     ap.add_argument('--web', action='store_true', help='benchmark the Web example in-process')
     ap.add_argument('--core', type=int, default=min(os.sched_getaffinity(0)))
     ap.add_argument('--php', type=Path, help='absolute path to trusted PHP 8.5 CLI')
@@ -212,8 +400,17 @@ def main():
     ap.add_argument('--pair-cores', help='four comma-separated CPU numbers for a paired Go comparison')
     ap.add_argument('--smoke', action='store_true', help='check all results without collecting timings')
     args = ap.parse_args()
-    if args.recheck and not args.pair_cores:
-        ap.error('--recheck requires --pair-cores and --before')
+    if args.recheck and args.repeat:
+        ap.error('choose either --repeat or --recheck')
+    if (args.recheck or args.repeat) and not args.pair_cores:
+        ap.error('--repeat and --recheck require --pair-cores and --before')
+    if args.latency and (args.calls or args.web or args.showcase or args.before or args.php or
+                         args.pair_cores or args.library_dir):
+        ap.error('--latency runs independently of other benchmarks')
+    if args.calls and (args.web or args.showcase or args.pair_cores):
+        ap.error('--calls cannot be combined with --web, --showcase or --pair-cores')
+    if args.showcase and (args.web or args.php or args.pair_cores or args.library_dir):
+        ap.error('--showcase accepts only --core, --before and --smoke')
     if args.web and (args.before or args.php or args.pair_cores or args.library_dir):
         ap.error('--web accepts only --core and --smoke')
     if args.core not in os.sched_getaffinity(0):
@@ -234,8 +431,15 @@ def main():
     output.mkdir(mode=0o700, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='timing-', dir=output))
     print(folder, flush=True)
-    if args.web:
-        web(args, folder)
+    if args.showcase or args.web or args.calls or args.latency:
+        if args.latency:
+            latency(args, folder)
+        elif args.calls:
+            calls(args, folder)
+        elif args.showcase:
+            showcase(args, folder)
+        else:
+            web(args, folder)
         print('PASS', folder)
         return
     build(folder, 'current', ROOT, bool(args.pair_cores))

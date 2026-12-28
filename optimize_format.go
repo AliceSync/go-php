@@ -1,11 +1,12 @@
 package php
 
-import "context"
+import "strconv"
 
 // A single left-associated .= expression over the current key, value,
-// literal bytes or scalar columns. A leading conditional may choose between
-// two literals based on one column. No user conversion can run inside the
-// builder. Commit a prefix on any guard failure, then continue in PHP.
+// literal bytes or scalar columns. A guard can skip a row. An optional
+// local can hold a literal choice or an integer expression over that row.
+// No user conversion runs inside the builder. Commit a prefix on any
+// guard failure, then continue in PHP.
 type formatKind uint8
 
 const (
@@ -22,10 +23,12 @@ type formatPart struct {
 	text   string
 }
 type formatLoop struct {
-	parts     []formatPart
-	choice    int
-	predicate key
-	yes, no   Value
+	parts      []formatPart
+	filter     *rowFilter
+	projection rowExpr
+	choice     int
+	predicate  key
+	yes, no    Value
 }
 
 func planFormat(code []instruction, pc int, q *eachLoop) *formatLoop {
@@ -39,6 +42,11 @@ func planFormat(code []instruction, pc int, q *eachLoop) *formatLoop {
 	}
 	p := formatLoop{choice: -1}
 	code = code[:len(code)-1]
+	if filter := planFilter(code, pc, q.key, q.val); filter != nil {
+		p.filter = filter
+		code = code[filter.body-pc:]
+		pc = filter.body
+	}
 	if len(code) > 9 && code[2].op == opFalse {
 		// $label = $row["field"] ? <literal> : <literal>.
 		var ok bool
@@ -55,6 +63,19 @@ func planFormat(code []instruction, pc int, q *eachLoop) *formatLoop {
 		}
 		p.choice = set.a
 		code = code[9:]
+	} else {
+		for i, set := range code {
+			if set.op != opMove {
+				continue
+			}
+			p.projection = rowExpression(code[:i], q.val, set.b)
+			if p.projection == nil || set.a == q.val || set.a == q.key || set.a == q.dst {
+				return nil
+			}
+			p.choice = set.a
+			code = code[i+1:]
+			break
+		}
 	}
 	prev := -1
 	for len(code) > 0 {
@@ -142,18 +163,22 @@ func (p *formatLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value,
 		}
 	}
 	var hints [maxConcatParts]int
-	var parts [maxConcatParts]string
+	var calculated rowHints
+	var filterHints [2]int
+	var scratch [512]byte
 	flag := 0
 	buf := &r.concatBuf
 	if int64(len(dst.str())) > r.memory {
 		return false
 	}
+	// Delay copying a nonempty prefix until at least one row matches.
+	var prefix string
 	if buf.String() != dst.str() {
 		buf.Reset()
-		buf.WriteString(dst.str())
+		prefix = dst.str()
 	}
 	width := min(int64(16), 256/cost)
-	if r.ctx == context.Background() || r.ctx == context.TODO() {
+	if !r.mustPoll() {
 		width = 128
 	}
 	for n > 0 {
@@ -161,6 +186,7 @@ func (p *formatLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value,
 		items := a.items[it.n : it.n+count]
 		used, bill := int64(0), int64(0)
 		var last Value
+		wrote := false
 	outer:
 		for j := range items {
 			pair := &items[j]
@@ -177,7 +203,29 @@ func (p *formatLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value,
 			}
 			var choice Value
 			steps := cost
-			if target != nil {
+			if filter := p.filter; filter != nil {
+				if row == nil {
+					break
+				}
+				skip, short, ok := filter.skip(row, &filterHints)
+				if !ok {
+					break
+				}
+				if skip {
+					bill += filter.cost - short
+					val.share()
+					used++
+					continue
+				}
+				steps -= 1 + short
+			}
+			if p.projection != nil {
+				x, ok := p.projection.eval(val, &calculated)
+				if !ok {
+					break
+				}
+				choice = Int(x)
+			} else if target != nil {
 				if row == nil {
 					break
 				}
@@ -193,21 +241,23 @@ func (p *formatLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value,
 					steps -= 3
 				}
 			}
-			var length, charge int64
+			// A short line stays on the stack. For a longer line leave the
+			// current row to normal concatenation without publishing a prefix.
+			line := scratch[:0]
+			var charge int64
 			for i := range p.parts {
 				part := &p.parts[i]
+				var item Value
 				switch part.kind {
-				case formatLiteral:
-					parts[i] = part.text
 				case formatKey:
-					parts[i] = pair.Key.String()
+					item = pair.Key
 				case formatValue:
 					if row != nil {
 						break outer
 					}
-					parts[i] = val.String()
+					item = val
 				case formatChoice:
-					parts[i] = choice.String()
+					item = choice
 				case formatColumn:
 					if row == nil {
 						break outer
@@ -216,33 +266,56 @@ func (p *formatLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value,
 					if x == nil || x.kind >= KindArray {
 						break outer
 					}
-					parts[i] = x.String()
+					item = *x
 				}
-				length += int64(len(parts[i]))
+				if item.kind == KindInt {
+					if cap(line)-len(line) < 20 {
+						break outer
+					}
+					line = strconv.AppendInt(line, item.n, 10)
+				} else {
+					s := part.text
+					if part.kind != formatLiteral {
+						s = item.String()
+					}
+					if len(s) > cap(line)-len(line) {
+						break outer
+					}
+					line = append(line, s...)
+				}
 				if i != 0 {
-					charge += length
+					charge += int64(len(line))
 				}
 			}
-			total := int64(buf.Len()) + length
+			length := int64(len(line))
+			total := int64(buf.Len()+len(prefix)) + length
 			if total > int64(int(^uint(0)>>1)) || charge > r.memory-total {
 				break
 			}
-			if buf.Cap() == 0 && length > 0 {
-				buf.Grow(int(min(4096, (length+4)*min(n, 128), r.memory)))
+			if buf.Cap() == 0 && total > 0 {
+				estimate := min(n, 128)
+				if p.filter != nil {
+					estimate = min(estimate, 16)
+				}
+				buf.Grow(int(min(4096, int64(len(prefix))+(length+4)*estimate, r.memory)))
+				if len(prefix) != 0 {
+					buf.WriteString(prefix)
+					prefix = ""
+				}
 			}
-			for i := range p.parts {
-				buf.WriteString(parts[i])
-			}
+			buf.Write(line)
 			r.memory -= charge + total
 			val.share()
-			last = choice
+			last, wrote = choice, true
 			bill += steps
 			used++
 		}
 		if used > 0 {
-			*dst = String(buf.String())
-			if target != nil {
-				*target = last
+			if wrote {
+				*dst = String(buf.String())
+				if target != nil {
+					*target = last
+				}
 			}
 			commitEach(f, site, it, val, iterKey, &items[used-1], used)
 			r.step(bill)

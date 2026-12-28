@@ -23,7 +23,7 @@ func (c *Call) Context() context.Context {
 	if !c.valid() {
 		return nil
 	}
-	return c.r.ctx
+	return c.r.context()
 }
 func (c *Call) Get(name string) (Value, bool) {
 	if !c.valid() {
@@ -161,23 +161,13 @@ func (r *run) nativeInt(fn func(int64) int64, x int64) Value {
 	r.poll()
 	return Int(result)
 }
-func (r *run) native(binding *nativeBinding, a arguments) (v Value) {
+func (r *run) native(binding *nativeBinding, a arguments) Value {
 	if binding.intUnary != nil && !r.vm.noFast && len(a.values) == 1 && a.values[0].kind == KindInt {
 		return r.nativeInt(binding.intUnary, a.values[0].n)
 	}
 	prev := r.beginNative()
 	defer r.endNative(prev)
-	var err error
-	func() {
-		defer callbackPanic()
-		if binding.direct != nil {
-			if fast, ok := binding.direct(a.values); ok {
-				v = fast
-				return
-			}
-		}
-		v, err = r.invokeHost(binding.fn, a)
-	}()
+	v, err := r.invokeHost(binding, a)
 	r.poll()
 	if err != nil {
 		if e, ok := err.(*Error); ok && e != nil && (e.thrown.IsNull() || e.thrown.obj().id == r.vm.id) {
@@ -190,7 +180,13 @@ func (r *run) native(binding *nativeBinding, a arguments) (v Value) {
 	return v.share()
 }
 
-func (r *run) invokeHost(fn NativeFunc, a arguments) (Value, error) {
+func (r *run) invokeHost(binding *nativeBinding, a arguments) (Value, error) {
+	defer callbackPanic()
+	if binding.direct != nil {
+		if v, ok := binding.direct(a.values); ok {
+			return v, nil
+		}
+	}
 	// Keep the exposed arguments independent from the VM register file.
 	// Co-allocate common small argument lists with their unique Call token.
 	var c *Call
@@ -203,6 +199,7 @@ func (r *run) invokeHost(fn NativeFunc, a arguments) (Value, error) {
 			Call
 			v [1]Value
 		})
+		x.v[0] = a.values[0]
 		c = &x.Call
 		values = x.v[:]
 	case 2:
@@ -210,18 +207,19 @@ func (r *run) invokeHost(fn NativeFunc, a arguments) (Value, error) {
 			Call
 			v [2]Value
 		})
+		x.v[0], x.v[1] = a.values[0], a.values[1]
 		c = &x.Call
 		values = x.v[:]
 	default:
 		c = &Call{}
 		values = make([]Value, len(a.values))
+		copy(values, a.values)
 	}
-	copy(values, a.values)
 	prevArgs := r.nativeArgs
 	c.r = r
 	r.active, r.nativeArgs = c, callbackRefs{caller: a.caller, meta: a.meta, count: len(values)}
 	defer func() { c.r = nil; r.active = nil; r.nativeArgs = prevArgs }()
-	return fn(c, values)
+	return binding.fn(c, values)
 }
 
 // Specialize common typed bindings once at registration. A mismatch goes

@@ -45,7 +45,9 @@ type genHandler struct {
 
 func (r *run) makeGenerator(f *frame) Value {
 	// Parameter validation and default values take effect at call time.
-	f.exec(0, f.fn.bodyStart)
+	if _, err := f.exec(0, f.fn.bodyStart); err != nil {
+		panic(err)
+	}
 	r.alloc(448 + 32*len(f.slots))
 	// A built-in generator has no dynamic properties. Keep its identity
 	// and cursor together, separately from the frame released on close.
@@ -66,6 +68,24 @@ func (r *run) makeGenerator(f *frame) Value {
 // pool a suspended frame or keep its slots attached to the finished object.
 func suspendFrame(f *frame) *frame {
 	n := len(f.slots)
+	vm := f.r.vm
+	// Keep a larger buffer available for an inner generator. The two
+	// frames may finish in exactly the opposite order to construction.
+	best := -1
+	for i, idle := range vm.finished {
+		if idle != nil && cap(idle.slots) >= n && (best < 0 || cap(idle.slots) < cap(vm.finished[best].slots)) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		idle := vm.finished[best]
+		vm.finished[best] = nil
+		slots := idle.slots[:n]
+		*idle = *f
+		copy(slots, f.slots)
+		idle.slots, idle.r = slots, nil
+		return idle
+	}
 	var saved *frame
 	var slots []Value
 	switch {
@@ -88,6 +108,31 @@ func suspendFrame(f *frame) *frame {
 	copy(slots, f.slots)
 	saved.slots, saved.r = slots, nil
 	return saved
+}
+
+// The generator has detached from this frame and the error path has
+// finished. Clear every live slot and all links before retaining storage.
+// Suspended or failed generators are never eligible for recycling.
+func (vm *VM) recycleGenerator(f *frame) {
+	if vm.noFast || cap(f.slots) > 32 {
+		return
+	}
+	target := -1
+	slots := f.slots
+	for i, idle := range vm.finished {
+		if idle == nil {
+			target = i
+			break
+		}
+		if cap(idle.slots) < cap(slots) && (target < 0 || cap(idle.slots) < cap(vm.finished[target].slots)) {
+			target = i
+		}
+	}
+	if target >= 0 {
+		clear(slots)
+		*f = frame{slots: slots[:0]}
+		vm.finished[target] = f
+	}
 }
 
 func (g *generator) emit(pc, dst, key, val int, private bool) {
@@ -117,7 +162,11 @@ func (g *generator) delegateTo(pc, dst int, src Value) {
 		fail("Error", "cannot yield from while closing a generator")
 	}
 	g.f.r.alloc(48)
-	d := &delegation{dst: dst}
+	d := g.delegate
+	if d == nil {
+		d = new(delegation)
+	}
+	*d = delegation{dst: dst}
 	switch {
 	case src.kind == KindArray:
 		d.array = src.share().arr()
@@ -130,6 +179,10 @@ func (g *generator) delegateTo(pc, dst int, src Value) {
 		fail("Error", "yield from requires an array or a Generator")
 	}
 	g.pc, g.recv, g.delegate = pc, -1, d
+}
+
+func (g *generator) delegating() bool {
+	return g.delegate != nil && (g.delegate.child != nil || g.delegate.array != nil)
 }
 
 // Forward each send/throw to the active child. Array delegation ignores
@@ -162,7 +215,9 @@ func (g *generator) forward(sent Value, injected *Error) bool {
 		}
 		g.f.slots[d.dst] = Null()
 	}
-	g.delegate = nil
+	// The same generator may immediately enter another yield from.
+	// Release all child references but keep the single empty cursor.
+	*d = delegation{}
 	return false
 }
 func (g *generator) push(t *tryBlock) {
@@ -192,7 +247,7 @@ func (g *generator) segment(sent Value, injected *Error) (pc int, err *Error) {
 			g.recv = -1
 		}
 	}()
-	if g.delegate != nil {
+	if g.delegating() {
 		if g.forward(sent, injected) {
 			return genSuspend, nil
 		}
@@ -209,7 +264,7 @@ func (g *generator) segment(sent Value, injected *Error) (pc int, err *Error) {
 	if n := len(g.handlers); n > 0 {
 		bounds = g.handlers[n-1].region
 	}
-	return f.execFrom(g.pc, bounds.lo, bounds.hi), nil
+	return f.execFrom(g.pc, bounds.lo, bounds.hi)
 }
 
 // Route a jump, return, or exception through outstanding catch/finally
@@ -323,6 +378,9 @@ func (r *run) resume(g *generator, sent Value, injected *Error, closing bool) {
 			}
 			panic(err)
 		}
+		if g.status == genDone {
+			r.vm.recycleGenerator(f)
+		}
 	}()
 	if closing {
 		g.closing = true
@@ -338,7 +396,7 @@ func (r *run) resume(g *generator, sent Value, injected *Error, closing bool) {
 		d := g.delegate
 		g.delegate = nil
 		var closeErr *Error
-		if d != nil {
+		if d != nil && (d.child != nil || d.array != nil) {
 			f.slots[d.dst] = Null()
 			if d.child != nil {
 				closeErr = r.closeDelegate(d.child)

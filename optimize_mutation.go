@@ -94,7 +94,7 @@ func (q *intMutation) bind(r *run, o *object, owner *class) *Value {
 	if m == nil || m.static || m.readonly || !visible(m, &scope) || m.typ != "" && lower(m.typ) != "int" {
 		return nil
 	}
-	p := o.props[m.storage]
+	p := o.slot(m.storage)
 	if p == nil || p.kind != KindInt {
 		return nil
 	}

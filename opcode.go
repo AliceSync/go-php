@@ -138,8 +138,7 @@ func decodeImage(ctx context.Context, b []byte, kind byte) (p *Program, m *Modul
 	}()
 	var g *compileGuard
 	if ctx != nil {
-		d, _ := ctx.Deadline()
-		g = &compileGuard{ctx, d}
+		g = &compileGuard{ctx, contextDeadline(ctx)}
 		g.poll()
 	}
 	requireImage(len(b) >= imageHeader+imageTrailer && len(b) <= MaxOpcodeSize, "image size")
@@ -174,6 +173,18 @@ func decodeImage(ctx context.Context, b []byte, kind byte) (p *Program, m *Modul
 		}
 	}
 	requireImage(len(d.buf) == 0, "trailing data")
+	// Optional, reconstructed metadata only uses remaining image budget.
+	// Skip the optimization if it would reject a previously valid package.
+	if maxImageHeap-d.cost >= classPlanReserve {
+		if p != nil {
+			p.prepareClasses()
+		} else if len(m.files) <= (maxImageHeap-d.cost)/classPlanReserve {
+			for _, file := range m.files {
+				g.poll()
+				file.prepareClasses()
+			}
+		}
+	}
 	g.poll()
 	return p, m, nil
 }

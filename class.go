@@ -29,8 +29,8 @@ type object struct {
 	gen     *generator
 	id      *owner
 	class   *class
-	props   map[string]*Value
-	order   []string
+	index   map[string]*Value
+	order   []objectSlot
 	message string
 	code    int64
 }
@@ -258,24 +258,32 @@ func (r *run) declareClasses(defs []*classDef) {
 	}
 }
 func (r *run) classByName(name string, f *frame) *class {
-	key := lower(strings.TrimPrefix(name, "\\"))
-	switch key {
-	case "self", "parent", "static":
+	key := strings.TrimPrefix(name, "\\")
+	if nameIs(key, "self") || nameIs(key, "parent") || nameIs(key, "static") {
 		if f == nil || f.class == nil {
-			fail("Error", "%s outside class", key)
+			fail("Error", "%s outside class", lower(key))
 		}
-		if key == "parent" {
+		if nameIs(key, "parent") {
 			if f.class.parent == nil {
 				fail("Error", "class has no parent")
 			}
 			return f.class.parent
 		}
-		if key == "static" {
+		if nameIs(key, "static") {
 			return f.called
 		}
 		return f.class
 	}
-	return r.vm.classNamed(key)
+	// The lookup cannot retain its key. Fold short names in a local
+	// buffer, even when supplied dynamically or through a namespace.
+	var buf [64]byte
+	if len(key) > len(buf) {
+		return r.vm.classNamed(lower(key))
+	}
+	for i := 0; i < len(key); i++ {
+		buf[i] = lowerByte(key[i])
+	}
+	return r.vm.classNamed(string(buf[:len(key)]))
 }
 func (r *run) resolve(v Value, f *frame) *class {
 	if v.kind == KindObject {
@@ -292,26 +300,27 @@ func (r *run) resolve(v Value, f *frame) *class {
 }
 func (r *run) instance(v Value, name string, f *frame) bool {
 	if v.kind == KindClosure {
-		return lower(name) == "closure"
+		return nameIs(name, "closure")
 	}
 	if v.kind != KindObject {
 		return false
 	}
-	if lower(name) == "throwable" {
+	if nameIs(name, "throwable") {
 		return v.obj().class.throwable
 	}
 	return v.obj().class.derives(r.classByName(name, f))
 }
 func (r *run) allocate(c *class) Value {
 	r.alloc(192 + 128*len(c.fields))
-	o := &object{id: r.vm.id, class: c, props: make(map[string]*Value, len(c.fields))}
+	o := newObject(r.vm.id, c, len(c.fields))
 	for _, fld := range c.fields {
 		r.initialize(fld)
-		p := fld.value.share()
-		if _, ok := o.props[fld.storage]; !ok {
-			o.order = append(o.order, fld.storage)
+		v := fld.value.share()
+		if existing := o.slot(fld.storage); existing != nil {
+			*existing = v
+		} else {
+			o.addSlot(fld.storage, v)
 		}
-		o.props[fld.storage] = &p
 	}
 	return Value{kind: KindObject, data: o}
 }
@@ -344,15 +353,13 @@ func (r *run) cloneObject(v Value) Value {
 	if o.class.enum != nil || o.gen != nil {
 		fail("Error", "cannot clone %s", o.class.name)
 	}
-	r.alloc(192 + 128*len(o.props))
-	copyObj := *o
-	copyObj.props = make(map[string]*Value, len(o.props))
-	copyObj.order = append([]string{}, o.order...)
-	for k, slot := range o.props {
-		p := slot.share()
-		copyObj.props[k] = &p
+	r.alloc(192 + 128*len(o.order))
+	copyObj := newObject(o.id, o.class, len(o.order))
+	copyObj.message, copyObj.code = o.message, o.code
+	for _, slot := range o.order {
+		copyObj.addSlot(slot.name, slot.cell.share())
 	}
-	dst := Value{kind: KindObject, data: &copyObj}
+	dst := Value{kind: KindObject, data: copyObj}
 	if o.class.method("__clone") != nil {
 		r.callMethod(dst, "__clone", arguments{}, r.current)
 	}
@@ -382,7 +389,7 @@ func (r *run) property(v Value, name string, f *frame, quiet bool) Value {
 	if m != nil {
 		key = m.storage
 	}
-	p := o.props[key]
+	p := o.slot(key)
 	if p == nil || m != nil && !visible(m, f) {
 		if quiet && r.hasHook(o, "__isset", name) && !r.hook(o, "__isset", name, f).Bool() {
 			return Null()
@@ -391,7 +398,7 @@ func (r *run) property(v Value, name string, f *frame, quiet bool) Value {
 			return r.hook(o, "__get", name, f)
 		}
 		// A magic __isset may have initialized the property.
-		p = o.props[key]
+		p = o.slot(key)
 	}
 	if m != nil {
 		if quiet && !visible(m, f) {
@@ -426,15 +433,14 @@ func (r *run) propertyAddress(o *object, name string, f *frame) (*Value, string)
 			fail("Error", "static property accessed on object")
 		}
 	}
-	if o.props[k] == nil {
-		if o.class.readonly {
-			fail("Error", "dynamic property on readonly class")
-		}
-		r.alloc(128)
-		o.props[k] = new(Value)
-		o.order = append(o.order, k)
+	if cell := o.slot(k); cell != nil {
+		return cell, typ
 	}
-	return o.props[k], typ
+	if o.class.readonly {
+		fail("Error", "dynamic property on readonly class")
+	}
+	r.alloc(128)
+	return o.addSlot(k, Null()), typ
 }
 func (r *run) unsetProperty(o *object, name string, f *frame) {
 	if o.class.enum != nil {
@@ -452,17 +458,11 @@ func (r *run) unsetProperty(o *object, name string, f *frame) {
 		}
 		k = m.storage
 		if m.typ != "" {
-			o.props[k] = &Value{kind: kindUndefined}
+			o.unsetSlot(k, true)
 			return
 		}
 	}
-	delete(o.props, k)
-	for i, s := range o.order {
-		if s == k {
-			o.order = append(o.order[:i], o.order[i+1:]...)
-			break
-		}
-	}
+	o.unsetSlot(k, false)
 }
 func (r *run) staticAddress(v Value, name string, f *frame) (*Value, string) {
 	c := r.resolve(v, f)
@@ -556,10 +556,11 @@ func (r *run) toArray(v Value) Value {
 		return List(v)
 	}
 	o := v.obj()
-	r.entries(len(o.props))
-	a := makeArray(len(o.props))
-	for _, k := range o.order {
-		if p := o.props[k]; p != nil && p.kind != kindUndefined {
+	r.entries(len(o.order))
+	a := makeArray(len(o.order))
+	for _, slot := range o.order {
+		k, p := slot.name, slot.cell
+		if p.kind != kindUndefined {
 			name := k
 			if field := o.class.lookup(k, false); field != nil && field.access == "protected" {
 				name = "\x00*\x00" + k
@@ -569,12 +570,22 @@ func (r *run) toArray(v Value) Value {
 	}
 	return a
 }
-func (r *run) throw(v Value) {
+
+// A PHP throw already carries its original object and source location.
+// Pass it back to the nearest PHP handler without unwinding the Go stack
+// for each nested call. Host failures and fatal limits still unwind.
+func (f *frame) thrown(v Value) *Error {
 	if v.kind != KindObject || !v.obj().class.throwable {
 		fail("Error", "only Throwable objects can be thrown")
 	}
-	panic(&Error{Kind: v.ClassName(), Message: v.obj().message, thrown: v})
+	e := &Error{Kind: v.ClassName(), Message: v.obj().message, thrown: v}
+	if f.r.vm.noFast {
+		panic(e)
+	}
+	e.File, e.Line = f.fn.file, f.line
+	return e
 }
+
 func (r *run) exception(e *Error) Value {
 	if e.thrown.kind == KindObject {
 		return e.thrown

@@ -509,10 +509,86 @@ func (p *intBlock) accumulate(reg *[blockRegisters]int64, items []Pair) (int64, 
 		}
 		data[i] = items[i].Value.n
 	}
+	// Keep independent destinations in registers across the batch. The
+	// order of each sum and each conditional assignment remains unchanged.
 	var skipped int64
+	input := uint8(p.item)
+	batch := data[:len(items)]
 	for j := range p.program {
 		u := &p.program[j]
-		for _, v := range data[:len(items)] {
+		x := reg[u.dst]
+		switch {
+		case u.src == input && u.when == always && u.op == opAdd:
+			for _, v := range batch {
+				z := x + v
+				if (x^z)&(v^z) < 0 {
+					return 0, false
+				}
+				x = z
+			}
+			reg[u.dst] = x
+			continue
+		case u.src == input && (u.op == opAdd || u.op == opSub) &&
+			(u.when == less || u.when == greater) &&
+			u.left != u.dst && u.right != u.dst && (u.left == input) != (u.right == input):
+			// Sum either side of an invariant cutoff. Do not negate or
+			// reorder the inputs: subtracting MinInt64 can be valid.
+			limit := reg[u.right]
+			if u.right == input {
+				limit = reg[u.left]
+			}
+			below := (u.left == input) == (u.when == less)
+			for _, v := range batch {
+				if below && v >= limit || !below && v <= limit {
+					skipped += u.skip
+					continue
+				}
+				z, ok := u.apply(x, v)
+				if !ok {
+					return 0, false
+				}
+				x = z
+			}
+			reg[u.dst] = x
+			continue
+		case u.src == input && u.op == opMove && u.when == less && u.left == input && u.right == u.dst:
+			for _, v := range batch {
+				if v < x {
+					x = v
+				} else {
+					skipped += u.skip
+				}
+			}
+			reg[u.dst] = x
+			continue
+		case u.src == input && u.op == opMove && u.when == less && u.right == input && u.left == u.dst:
+			for _, v := range batch {
+				if x < v {
+					x = v
+				} else {
+					skipped += u.skip
+				}
+			}
+			reg[u.dst] = x
+			continue
+		case u.op == opAdd && u.src != input && u.src != u.dst && u.when == less &&
+			u.left == input && u.right != input && u.right != u.dst && reg[u.src] == 1:
+			// Adding positive units cannot overflow and then recover.
+			var count int64
+			bound := reg[u.right]
+			for _, v := range batch {
+				if v < bound {
+					count++
+				}
+			}
+			if x+count < x {
+				return 0, false
+			}
+			reg[u.dst] = x + count
+			skipped += (int64(len(batch)) - count) * u.skip
+			continue
+		}
+		for _, v := range batch {
 			reg[p.item] = v
 			if u.when != always && !u.when.take(reg[u.left], reg[u.right]) {
 				skipped += u.skip

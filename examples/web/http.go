@@ -13,13 +13,16 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	php "github.com/AliceSync/go-php"
+	"github.com/AliceSync/go-php/examples/showcase/rules"
 	"github.com/AliceSync/go-php/pool"
 )
 
-//go:embed ui/index.html ui/app.css ui/app.js ui/logo.svg
+//go:embed ui/index.html ui/app.css ui/app.js ui/logo.svg ui/common.js
+//go:embed ui/header.html ui/examples.html ui/examples.css ui/examples.js
 //go:embed ui/keyboard.svg ui/mouse.svg ui/headphones.svg
 var ui embed.FS
 
@@ -29,8 +32,9 @@ type asset struct {
 }
 
 type app struct {
-	pricing *pool.Pool
-	assets  map[string]asset
+	pricing  *pool.Pool
+	examples *rules.Suite
+	assets   map[string]asset
 }
 
 func newApp(size, queue int) (*app, error) {
@@ -40,7 +44,7 @@ func newApp(size, queue int) (*app, error) {
 	}
 	t, err := template.New("index.html").Funcs(template.FuncMap{
 		"money": func(cents int64) string { return fmt.Sprintf("%d.%02d", cents/100, cents%100) },
-	}).ParseFS(ui, "ui/index.html")
+	}).ParseFS(ui, "ui/index.html", "ui/header.html")
 	if err != nil {
 		return nil, err
 	}
@@ -54,8 +58,24 @@ func newApp(size, queue int) (*app, error) {
 		return nil, err
 	}
 	a := &app{pricing: p, assets: map[string]asset{"/": {"text/html; charset=utf-8", page.Bytes()}}}
+	// Keep bindings, limits, waiters and counters separate from pricing.
+	a.examples, err = rules.New(size, queue)
+	if err != nil {
+		return nil, err
+	}
+	x, err := template.ParseFS(ui, "ui/examples.html", "ui/header.html")
+	if err != nil {
+		return nil, err
+	}
+	var examples bytes.Buffer
+	if err := x.Execute(&examples, a.examples); err != nil {
+		return nil, err
+	}
+	a.assets["/examples"] = asset{"text/html; charset=utf-8", examples.Bytes()}
 	for name, mime := range map[string]string{
-		"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+		"examples.css": "text/css; charset=utf-8", "examples.js": "text/javascript; charset=utf-8",
+		"common.js": "text/javascript; charset=utf-8",
+		"app.css":   "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
 		"keyboard.svg": "image/svg+xml", "mouse.svg": "image/svg+xml", "headphones.svg": "image/svg+xml",
 		"logo.svg": "image/svg+xml",
 	} {
@@ -110,8 +130,16 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := r.URL.Path
+	if r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.ForceQuery {
+		problem(w, 404, "not_found")
+		return
+	}
+	if id, ok := strings.CutPrefix(path, "/api/examples/"); ok {
+		a.example(w, r, id)
+		return
+	}
 	file, static := a.assets[path]
-	if r.URL.RawQuery != "" || !static && path != "/api/quote" && path != "/api/pool" && path != "/healthz" {
+	if !static && path != "/api/quote" && path != "/api/pool" && path != "/healthz" {
 		problem(w, 404, "not_found")
 		return
 	}
@@ -204,32 +232,70 @@ func (a *app) price(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	q, report, err := calculate(ctx, a.pricing, o)
 	if err != nil {
-		switch {
-		case errors.Is(err, errOrder):
-			problem(w, 400, "invalid_order")
-		case errors.Is(err, pool.ErrFull):
-			w.Header().Set("Retry-After", "1")
-			problem(w, 503, "pool_full")
-		case errors.Is(err, context.DeadlineExceeded):
-			problem(w, 504, "deadline_exceeded")
-		case errors.Is(err, context.Canceled):
-			problem(w, 408, "canceled")
-		default:
-			// Never log the request, exception text or callback panic payload.
-			kind := "execution"
-			if errors.Is(err, php.ErrLimit) {
-				kind = "limit"
-			}
-			if errors.Is(err, errResult) {
-				kind = "contract"
-			}
-			slog.Error("pricing failed", "category", kind, "slot", report.Slot, "steps", report.Stats.Steps)
-			problem(w, 500, "pricing_failed")
-		}
+		executionFailure(w, "pricing", report, err)
 		return
 	}
-	writeJSON(w, 200, response{Quote: q, VM: execution{
-		Slot: report.Slot, WaitNS: report.Wait.Nanoseconds(), ExecutionNS: report.Execution.Nanoseconds(),
-		Steps: report.Stats.Steps, PeakDepth: report.Stats.PeakDepth, MemoryCharged: report.Stats.MemoryCharged,
-	}, Pool: a.status()})
+	writeJSON(w, 200, response{Quote: q, VM: metrics(report), Pool: a.status()})
+}
+
+// Only a preset ID crosses the HTTP boundary. No path, body, script or
+// module name supplied by a client reaches the interpreter.
+func (a *app) example(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		problem(w, 405, "method_not_allowed")
+		return
+	}
+	if r.ContentLength != 0 || len(r.TransferEncoding) != 0 || len(r.Header.Values("Content-Encoding")) != 0 {
+		problem(w, 400, "unexpected_body")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
+	defer cancel()
+	result, report, err := a.examples.Run(ctx, id)
+	if err != nil {
+		executionFailure(w, "example", report, err)
+		return
+	}
+	writeJSON(w, 200, exampleResponse{id, result, metrics(report)})
+}
+
+type exampleResponse struct {
+	ID     string          `json:"id"`
+	Result json.RawMessage `json:"result"`
+	VM     execution       `json:"vm"`
+}
+
+func metrics(r pool.Report) execution {
+	return execution{
+		Slot: r.Slot, WaitNS: r.Wait.Nanoseconds(), ExecutionNS: r.Execution.Nanoseconds(),
+		Steps: r.Stats.Steps, PeakDepth: r.Stats.PeakDepth, MemoryCharged: r.Stats.MemoryCharged,
+	}
+}
+
+func executionFailure(w http.ResponseWriter, operation string, report pool.Report, err error) {
+	switch {
+	case errors.Is(err, rules.ErrUnknown):
+		problem(w, 404, "not_found")
+	case errors.Is(err, errOrder):
+		problem(w, 400, "invalid_order")
+	case errors.Is(err, pool.ErrFull):
+		w.Header().Set("Retry-After", "1")
+		problem(w, 503, "pool_full")
+	case errors.Is(err, context.DeadlineExceeded):
+		problem(w, 504, "deadline_exceeded")
+	case errors.Is(err, context.Canceled):
+		problem(w, 408, "canceled")
+	default:
+		// Never log the request, exception text or callback panic payload.
+		kind := "execution"
+		if errors.Is(err, php.ErrLimit) {
+			kind = "limit"
+		}
+		if errors.Is(err, errResult) {
+			kind = "contract"
+		}
+		slog.Error(operation+" failed", "category", kind, "slot", report.Slot, "steps", report.Stats.Steps)
+		problem(w, 500, operation+"_failed")
+	}
 }

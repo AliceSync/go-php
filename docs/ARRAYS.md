@@ -1,6 +1,6 @@
 # 数组顺序与 Go 传值
 
-go-php 的数组按插入顺序保存整数键和字符串键。`foreach`、`array_keys`、`array_values` 和 Go 的 `Pairs()` 按同一顺序读取。**覆盖不移位，删除后重插排在末尾。** 排序后按新的顺序遍历。
+go-php 的数组按插入顺序保存整数键和字符串键。`foreach`、`array_keys`、`array_values` 和 Go 的 `PairAt(i)`、`Pairs()` 按同一顺序读取。**覆盖不移位，删除后重插排在末尾。** 排序后按新的顺序遍历。
 
 [键转换](#keys) · [追加与重建](#append) · [遍历与引用](#iterate) · [Go 示例](#host) · [排序函数表](COMPATIBILITY.md#sort) · [复测方法](TESTING.md#array-checks)
 
@@ -117,5 +117,7 @@ string a 10
 ```
 
 - [Go 的 map 遍历顺序未指定](https://go.dev/ref/spec#For_range)。`php.FromGo` 对字符串键的 map **先按原始字符串的字节序排序，再转换键**。例如输入键为 `"2"`、`"10"`、`"08"`，得到 `["08", 10, 2]`。稳定排序遇到相等值时保留这个顺序。
+- `p, ok := v.PairAt(i)` 读取从 0 开始的**遍历位置**。非数组、负数或越界返回 `false`。可按 `i < v.Len()` 顺序读取而无需分配整个切片。单项的引用和对象语义与 `Pairs()` 相同。分次读取不构成快照。
+- 以[积分排名](SHOWCASE.md)的 `ranking/ties` 为例。脚本内部的 `$scores` 排序后前两个键是字符串 `"07"` 和整数 `7`。如果把 `$scores` 直接返回给 Go，`PairAt(1)` 取得键 `7` 和该队的胜、平场次，`Lookup(php.Int(1))` 则找不到键 `1`。示例实际返回的 `table` 是 `[队伍键, 积分]` 组成的列表，位置 1 对应 `[7,6]`。
 - `v.Pairs()` 返回当前一层的有序浅拷贝，读出引用指向的值。修改返回切片不改原数组，嵌套的对象和引用仍可能共享。`php.Array(v.Pairs()...)` 从可见键重建，无法恢复已删除键留下的追加位置。后续还要追加时，直接传原来的 `php.Value` 可保留该位置。
 - Go 的 `==` 不会逐项比较两个 PHP 数组。需要 PHP 的全等语义时在脚本中使用 `===`。跨 VM 只复用由标量和数组组成、无引用的只读数据。[类型转换](USAGE.md#values) · [输入复用](PREPARED.md) · [执行限额](OPERATIONS.md#limits)

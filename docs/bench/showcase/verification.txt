@@ -1,0 +1,164 @@
+go-php   Showcase verification   2026-12-28 UTC
+Base commit dd294ce5681986c9aa1873314203a81c1b69782a
+SHA-256 of docs/bench/source.sha256  db42e9d9764667bb55fb7a9e3e3ea311ee0630c16a431240aa4d086868bd6b64
+
+Linux 7.0.0-48-generic amd64   Intel Core Ultra 5 225H   14 logical CPUs
+Go 1.27.5   GOTOOLCHAIN=local GOPROXY=off GOWORK=off
+Module graph  github.com/AliceSync/go-php
+Normal build, benchmarks and tests  CGO_ENABLED=0
+Race detector only  CGO_ENABLED=1   GCC 15.2.0
+Reference tests and timing  PHP 8.5.4 CLI 64-bit, no php.ini
+Ubuntu archive package digests in ../tools.txt
+Verified signed repository metadata and the gcc-15-x86-64-linux-gnu,
+libgcc-15-dev, libargon2-1 and php8.5-cli package digests. No system install.
+
+go test -count=1 -shuffle=on ./...   PASS   no skips
+package Test Test_nested Fuzz Fuzz_nested Example shuffle_seed
+. 178 4845 8 133 0 1798459750919040891
+./cmd/gophp 2 0 0 0 0 1798459750918431229
+./cmd/vmprobe 1 4 0 0 0 1798459750916965373
+./examples/embed 1 0 0 0 0 1798459750964191668
+./examples/modules 1 0 0 0 0 1798459750921293654
+./examples/opcode 1 0 0 0 0 1798459750931009579
+./examples/showcase 2 0 0 0 0 1798459750919207596
+./examples/showcase/rules 4 0 1 9 0 1798459750921356106
+./examples/web 14 0 1 9 0 1798459751054721474
+./pool 9 0 0 0 1 1798459751008358590
+./scripts 2 0 0 0 0 1798459751007016460
+total 215 4849 10 151 1 packages 11
+
+bash scripts/test.sh check   PASS
+Go tags transfer,prepared,embedbench   13 packages
+go test -count=10 -shuffle=on   PASS
+go test -gcflags=all=-d=checkptr=2   PASS
+bash scripts/test.sh race   PASS
+Coverage with additional tag fetchtest
+All statements 92.5%   root 93.8%   pool 91.7%   showcase/rules 91.4%   web 86.5%
+Linux 386   go test -count=1 with the three Go tags   PASS
+Linux arm64, Darwin arm64, Windows amd64   go build only   PASS
+No runtime check on the minimum Go 1.22 toolchain.
+
+go run scripts/checks/arrays.go
+baseline: 16 cases, 1500 states, 354451 entries checked
+optimized: 16 cases, 1500 states, 354451 entries checked
+opcode: 16 cases, 1500 states, 354451 entries checked
+sealed: 16 cases, 1500 states, 354451 entries checked
+scripts/checks/inputs.go   4 paths x 64 inputs x 37 integers and ordered keys   PASS
+bash scripts/test.sh offline
+php-src e5e09d06c13e2d280a4c5066ac3d62d88dbf5b03: 24 verified, 0 downloaded
+PHP syntax check   28 project-owned sources   PASS
+bash scripts/test.sh reference   PASS
+956 expected results, 512 datasets (26831 rows x 2 sorts x 4 orders x 4 VM paths)
+512 integer update datasets x 4 VM paths, 1074 orders, 594 showcase inputs (18 fixed, 576 seeded variations)
+go test -race -tags phpref ./scripts ./examples/web ./examples/showcase/rules   PASS
+TestExamples   18 inputs x 3 representations x 2 optimization modes
+Exact ordered JSON and stats checked against a pooled run per combination   PASS
+
+Additional race detector runs   GOMAXPROCS=1,2,4,8,14
+Pool, Web, showcase/rules   3 runs each   PASS
+TestPoolIsolation   61440 requests   4 slots
+TestMixedRequests   25920 requests plus one canceled input per run   3 slots
+VM isolation, GC, reuse, method names, class plans   2 runs each   PASS
+TestVMIsolationStress   327680 stateful calls over 128 VMs per run
+Loopback   GOMAXPROCS=14   16 clients   4 slots per pool
+8 uninstrumented runs   131072 orders + 73728 examples + 4096 mixed orders   PASS
+1 race detector run   16384 orders + 9216 examples + 512 mixed orders   PASS
+
+TestShowcaseSoak   GOMAXPROCS=4   GOGC=100   8 clients   4 slots
+Counts exclude 18 initial requests. Live process heap after forced GC.
+calls=0 heap_bytes=354168 objects=1774 gc_cycles=1 goroutines=2
+calls=129600 heap_bytes=367440 objects=1830 gc_cycles=126 goroutines=2
+calls=259200 heap_bytes=373728 objects=1850 gc_cycles=251 goroutines=2
+calls=388800 heap_bytes=374912 objects=1862 gc_cycles=376 goroutines=2
+calls=518400 heap_bytes=383136 objects=1889 gc_cycles=501 goroutines=2
+calls=648000 heap_bytes=383968 objects=1898 gc_cycles=627 goroutines=2
+calls=777600 heap_bytes=391968 objects=1944 gc_cycles=753 goroutines=2
+calls=907200 heap_bytes=391936 objects=1955 gc_cycles=879 goroutines=2
+calls=1036800 heap_bytes=387456 objects=1916 gc_cycles=1005 goroutines=2
+
+TestShowcaseSoak   separate -count=10 run in one process
+Each row is the final sample from a new pool after another 1036800 calls.
+calls=1036800 heap_bytes=387408 objects=1916 gc_cycles=1008 goroutines=2
+calls=1036800 heap_bytes=399688 objects=1981 gc_cycles=2022 goroutines=2
+calls=1036800 heap_bytes=407880 objects=1969 gc_cycles=3041 goroutines=2
+calls=1036800 heap_bytes=422056 objects=2059 gc_cycles=4061 goroutines=2
+calls=1036800 heap_bytes=428968 objects=2081 gc_cycles=5080 goroutines=2
+calls=1036800 heap_bytes=429192 objects=2066 gc_cycles=6102 goroutines=2
+calls=1036800 heap_bytes=426312 objects=2044 gc_cycles=7122 goroutines=2
+calls=1036800 heap_bytes=435400 objects=2097 gc_cycles=8145 goroutines=2
+calls=1036800 heap_bytes=440504 objects=2133 gc_cycles=9167 goroutines=2
+calls=1036800 heap_bytes=443912 objects=2129 gc_cycles=10192 goroutines=2
+
+TestPricingSoak   GOMAXPROCS=4   GOGC=100   16 clients   4 slots
+completed=1000000 heap_bytes=285032 heap_objects=1225 gc=305 forced=1
+completed=2000000 heap_bytes=295704 heap_objects=1275 gc=612 forced=2
+completed=3000000 heap_bytes=294216 heap_objects=1238 gc=918 forced=3
+completed=4000000 heap_bytes=304312 heap_objects=1315 gc=1224 forced=4
+completed=5000000 heap_bytes=308328 heap_objects=1318 gc=1531 forced=5
+completed=6000000 heap_bytes=310520 heap_objects=1299 gc=1838 forced=6
+completed=7000000 heap_bytes=313896 heap_objects=1307 gc=2145 forced=7
+completed=8000000 heap_bytes=317256 heap_objects=1337 gc=2452 forced=8
+completed=9000000 heap_bytes=317688 heap_objects=1340 gc=2759 forced=9
+completed=10000000 heap_bytes=321704 heap_objects=1375 gc=3067 forced=10
+
+TestShowcaseLatency   4 slots with 4, 8 and 16 clients   GOMAXPROCS=4
+54 samples x 103680 calls = 5598720 checked results. See latency.csv.
+Additional race detector run   3 x 103680 = 311040 checked results   PASS
+
+TestContinuousHTTP   in process   -cpu=1 -race -count=8   24 clients
+Each round also verifies a new quote through all 4 slots after the burst.
+completed=1533 deadlines=3
+completed=1535 deadlines=1
+completed=1535 deadlines=1
+completed=1535 deadlines=1
+completed=1535 deadlines=1
+completed=1534 deadlines=2
+completed=1535 deadlines=1
+completed=1536 deadlines=0
+Total 12288   completed 12278   explicit HTTP 504 responses 10
+Same burst without race instrumentation   -cpu=1 -count=8
+Total 12288   completed 12288   explicit HTTP 504 responses 0
+
+go test -fuzz   240s per target   2 workers per target, up to 4 targets at once
+Includes repeated inputs and coverage-guided mutations. No failing input observed.
+FuzzCompileImage                4210646
+FuzzEval                        2830760
+FuzzGeneratorTransitions        3282773
+FuzzIntegerBlocks               1596705
+FuzzOpcode                      7424596
+FuzzOrder                       3758197
+FuzzRecordExpressions           2127503
+FuzzResultString                5983539
+FuzzSpecializations             1978846
+FuzzStatefulPlans               1011365
+Total                          34204930
+
+One interrupted paired run stopped after 4 complete rounds. No rows
+from that run are included. Paired measurements were restarted at round 1.
+
+Development diagnosis only, excluded from all published benchmark totals
+Sampled before changing periodic selection and indexed updates. Baseline
+is the same commit as above. The intermediate tree has no Git revision.
+Final six-round and 24-round results are in paired.csv and repeat.csv.
+benchmark round before_ns candidate_ns
+Mixed/dayPrices 1 870.4 1093
+Mixed/dayPrices 2 916.2 1169
+Mixed/dayPrices 3 890.1 1166
+Mixed/dayPrices 4 840.4 1164
+Mixed/dayPrices 5 1031 1336
+Mixed/dayPrices 6 867.3 1132
+Transfer/bookTotals 1 914.8 663.8
+Transfer/bookTotals 2 931.4 636.1
+Transfer/bookTotals 3 819.8 654.6
+Transfer/bookTotals 4 943.0 760.3
+Transfer/bookTotals 5 991.3 791.6
+Transfer/bookTotals 6 799.8 615.7
+Validation/adjustBins 1 683.4 740.6
+Validation/adjustBins 2 748.5 811.3
+Validation/adjustBins 3 714.7 783.2
+Validation/adjustBins 4 726.9 766.5
+Validation/adjustBins 5 714.5 718.3
+Validation/adjustBins 6 663.2 735.9
+Mixed/dayPrices 6 pairs, median ratio 0.7689
+Transfer/bookTotals 6 pairs, median ratio 1.2757
+Validation/adjustBins 6 pairs, median ratio 0.9227

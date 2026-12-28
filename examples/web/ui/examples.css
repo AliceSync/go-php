@@ -1,0 +1,76 @@
+pre, code, #files button {font-family:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+pre {margin:0;tab-size:4}
+.command,.bar,#files,#scenarios button,#variants {display:flex;align-items:center}
+.command {min-width:0;color:#4e5770;font-size:12px;padding:9px 13px;border:1px solid #dfe2ed;background:#fff;border-radius:10px;gap:16px}
+.command code {overflow-wrap:anywhere}
+.command code::before {content:"$ ";color:var(--purple)}
+.command button {flex:none;color:var(--purple);font-weight:550;font-size:12px;border-left:1px solid var(--line);padding-left:13px}
+#scenarios {display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-bottom:20px}
+#scenarios button {justify-content:center;gap:10px;border-radius:11px;background:#fff;color:#4b556c;border:1px solid var(--line);min-height:51px;font-weight:550}
+#scenarios .icon {width:20px;height:20px;color:#7c8396}
+#scenarios button:hover,#variants button:hover {color:var(--purple);border-color:#bdb5f5}
+#scenarios [aria-pressed=true] {color:var(--purple);border-color:#8b7af1;box-shadow:inset 0 0 0 .5px #8b7af1;background:#efecff}
+#scenarios [aria-pressed=true] .icon {color:inherit}
+.panes {display:grid;grid-template-columns:minmax(0,1.42fr) minmax(387px,1fr);gap:20px;margin-bottom:36px}
+.preview {display:grid;gap:18px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.preview section {padding:20px 22px}
+.preview .button {min-height:36px;font-size:13px;padding:0 14px;gap:6px}
+.preview .button svg {width:16px}
+#note {margin:12px 0 16px;color:#626b80;line-height:1.65;font-size:13px}
+#variants {gap:8px;flex-wrap:wrap}
+#variants button {flex:1 1 auto;font-size:13px;padding:7px 9px;border-radius:8px;color:#596279;border:1px solid #e1e3ed;white-space:nowrap}
+#variants [aria-pressed=true] {color:var(--purple);font-weight:550;background:var(--soft);border-color:#baaffb}
+.preview pre {font-size:13px;line-height:1.63;padding:13px 15px;white-space:pre-wrap;overflow-wrap:anywhere;color:#343c53;margin-top:15px;border-radius:10px;background:#f6f7fb}
+.preview .string {color:#067c66}
+.preview .number {color:#a14e20}
+.preview .key {color:#5c47c6}
+.preview .metrics {margin:18px 0}
+.preview .metrics dd {font-size:18px}
+.preview .badge {background:#f1f3f8}
+.preview .badge.ok {background:#e2f6ee}
+.preview .badge.error {background:#fee7e8}
+.source {position:relative;min-width:0;overflow:hidden;background:#1c1e31;color:#e7e9fa;border-radius:16px;box-shadow:0 3px 6px #19144108}
+.source .bar {height:51px;padding:0 18px 0 10px;justify-content:space-between;background:#26283d;border-bottom:1px solid #36394e;gap:8px}
+#files {height:100%;overflow-x:auto;scrollbar-width:thin}
+#files button {padding:0 14px;font-size:13px;height:100%;color:#babed7;border-bottom:2px solid transparent;flex:none}
+#files [aria-pressed=true] {background:#303249;color:white;border-bottom-color:#ac9bff}
+.source .text-button {font-size:12px;color:#bfc4de;flex:none}
+.source button:hover {color:#fff}
+.source button:focus-visible {outline-offset:-4px}
+.source pre {position:absolute;inset:51px 0 0;padding:17px 20px 19px 0;overflow:auto;font-size:13px;line-height:1.68;scrollbar-color:#545877 transparent;scrollbar-width:thin;counter-reset:line}
+.source pre:focus-visible {outline-offset:-4px}
+.source code {display:inline-block;min-width:100%}
+.source .line-text::before {counter-increment:line;content:counter(line);user-select:none;display:inline-block;width:33px;text-align:right;color:#878da8;margin-right:18px;font-size:12px}
+.source .keyword {color:#ccadff}
+.source .variable {color:#8fceff}
+.source .string {color:#9ce4c5}
+.source .number {color:#ffba84}
+.source .comment {color:#939cb6}
+.source .fn {color:#ffd99b}
+@media (max-width:1050px) {
+  .panes {gap:14px}
+  .source pre {font-size:12px}
+  .preview section {padding:18px}
+  #scenarios button {gap:7px}
+}
+@media (max-width:925px) {
+  .panes {grid-template-columns:minmax(0,1fr)}
+  .preview {grid-row:1;gap:14px}
+  .source pre {position:static;max-height:64vh}
+  #scenarios {grid-template-columns:repeat(3,1fr);gap:8px}
+  #scenarios button {min-height:44px}
+}
+@media (max-width:540px) {
+  .command {font-size:11px;gap:8px;width:100%;padding:8px 10px;justify-content:space-between}
+  .command button {padding-left:8px;font-size:11px}
+  .preview section {padding:16px}
+  .preview pre {font-size:12px;padding:11px}
+  #scenarios {gap:6px;margin-bottom:14px}
+  #scenarios button {font-size:13px;gap:5px}
+  #scenarios .icon {width:16px;height:16px}
+  #files {height:auto;flex-wrap:wrap;overflow:visible}
+  #files button {padding:0 6px;font-size:11px;min-height:38px}
+  .source .bar {min-height:46px;height:auto;padding:0 11px 0 3px}
+  .preview .metrics dd {font-size:16px}
+  .preview .metrics>div+div {padding-left:4%}
+}

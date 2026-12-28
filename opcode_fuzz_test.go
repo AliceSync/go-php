@@ -60,6 +60,7 @@ func FuzzSpecializations(f *testing.F) {
 		`$a=[];foreach($items as $key=>$v){$a[$v]=($a[$v]??0)+1;}return $a;`,
 		`$s=5;foreach($items as $key=>$v){$s+=$key%4==3?$v*2+1:$v-3;}return $s;`,
 		`function score($x){if($x<25)return 4+2*($x+1);if($x%3===0)return 30;return 29-$x*9;}$s=0;foreach($items as $v)$s+=score($v);return $s;`,
+		`$a=$items;for($i=0;$i<61;++$i)$a[$i]=($a[$i]*13+$initial)%$m;return [$a,$items,$i];`,
 		`function adjust($items){for($i=0;$i<55;$i++)$items[$i]=($items[$i]*5+3)%37;return $items[34];}return [adjust($items),adjust($items),$items];`,
 	} {
 		p, e := php.Compile(src)

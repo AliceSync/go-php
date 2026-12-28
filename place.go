@@ -129,35 +129,35 @@ func (f *frame) addressOf(l *place, unset bool) address {
 				fail("TypeError", "cannot use %s as array", typ)
 			}
 			arr := r.writable(p)
-			var k key
+			j := len(arr.items)
 			if a.key < 0 {
 				if unset {
 					fail("Error", "cannot unset []")
 				}
-				k = key{i: arr.next}
-				r.grow(arr, k)
+				r.grow(arr, key{i: arr.next})
 				arr.append(Null())
 			} else {
-				k = mustKey(f.slots[a.key])
-			}
-			if unset && last {
-				r.step(int64(len(arr.items)))
-				if arr.byRef && arr.order == nil {
-					if _, ok := arr.find(k); ok {
-						arr.startOrder(r)
+				src := f.slots[a.key]
+				k := mustKey(src)
+				if unset && last {
+					r.step(int64(len(arr.items)))
+					if arr.byRef && arr.order == nil {
+						if _, ok := arr.find(k); ok {
+							arr.startOrder(r)
+						}
 					}
-				}
-				arr.remove(k)
-				return address{}
-			}
-			j, ok := arr.find(k)
-			if !ok {
-				if unset {
+					arr.remove(k)
 					return address{}
 				}
-				r.grow(arr, k)
-				arr.put(k, Null())
-				j = len(arr.items) - 1
+				if found, ok := arr.find(k); ok {
+					j = found
+				} else {
+					if unset {
+						return address{}
+					}
+					r.newEntry(arr)
+					arr.insertKey(k, src, Null())
+				}
 			}
 			arr.id = r.vm.id
 			p = &arr.items[j].Value
@@ -188,7 +188,7 @@ func (f *frame) addressOf(l *place, unset bool) address {
 				return address{setter: o, name: name}
 			}
 			if m := propertyField(o, name, f); m != nil && m.readonly {
-				prev := o.props[m.storage]
+				prev := o.slot(m.storage)
 				throughObject := !last && prev != nil && prev.read().kind == KindObject && l.path[i+1].op == "->"
 				if !throughObject && (!last || prev == nil || prev.kind != kindUndefined || f.class == nil || !f.class.derives(m.owner)) {
 					fail("Error", "cannot modify readonly property %s", name)

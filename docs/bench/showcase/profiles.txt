@@ -1,0 +1,146 @@
+go-php   Profiles of warm calls
+Linux amd64   Go 1.27.5   1P, CPU 2, GOGC=100, 4 s target per group
+One additional process per group, outside the timing series.
+Top five nodes by flat percentage from go tool pprof -top.
+Types abbreviated for generic functions. Percentages are sample estimates.
+
+ranking cpu
+Showing nodes accounting for 2510ms, 54.57% of 4600ms total
+  9.35%   (*frame).execFrom
+  8.70%   runtime.tryDeferToSpanScan
+  3.48%   (*frame).addressOf
+  3.26%   (*frame).arguments
+  3.04%   (*frame).write
+
+ranking alloc_space
+Showing nodes accounting for 2313.80MB, 100% of 2313.80MB total
+ 69.06%   makeArray
+ 12.73%   (*frame).makeClosure
+ 10.81%   slices.Grow[...] (inline)
+  5.06%   (*array).reserveList
+  2.20%   sortArray
+
+stream cpu
+Showing nodes accounting for 5.28s, 62.04% of 8.51s total
+ 13.87%   (*frame).execFrom
+  9.40%   runtime.tryDeferToSpanScan
+  8.23%   (*frame).call
+  3.88%   runtime.typePointers.next
+  3.41%   runtime.scanObject
+
+stream alloc_space
+Showing nodes accounting for 3764.72MB, 100% of 3764.72MB total
+ 54.36%   (*run).makeGenerator
+ 25.39%   makeArray
+  9.34%   (*array).appendPair
+  4.72%   (*array).reserveList
+  4.12%   slices.Grow[...] (inline)
+
+review cpu
+Showing nodes accounting for 4700ms, 60.96% of 7710ms total
+ 11.02%   (*frame).execFrom
+  6.49%   runtime.tryDeferToSpanScan
+  5.32%   runtime.typePointers.next
+  4.54%   runtime.memclrNoHeapPointers
+  4.28%   internal/runtime/maps.memHashAES
+
+review alloc_space
+Showing nodes accounting for 2182.21MB, 100% of 2182.21MB total
+ 45.10%   makeArray
+ 32.91%   (*array).reserveList
+  9.12%   (*frame).thrown
+  6.53%   newObject (inline)
+  4.01%   String (inline)
+
+freight cpu
+Showing nodes accounting for 5.44s, 65.86% of 8.26s total
+ 14.41%   (*frame).execFrom
+  8.23%   (*run).invokePHP
+  7.26%   runtime.tryDeferToSpanScan
+  6.42%   (*frame).call
+  5.45%   (*frame).arguments
+
+freight alloc_space
+Showing nodes accounting for 1440.56MB, 100% of 1440.56MB total
+ 45.86%   makeArray
+ 22.18%   (*array).reserveList
+ 14.34%   (*frame).makeClosure
+ 11.63%   newObject (inline)
+  2.85%   (*run).allocate
+
+build cpu
+Showing nodes accounting for 4160ms, 53.33% of 7800ms total
+ 12.44%   (*frame).execFrom
+  8.21%   runtime.tryDeferToSpanScan
+  3.08%   runtime.scanObject
+  2.95%   (*run).invokePHP
+  2.95%   runtime.typePointers.next
+
+build alloc_space
+Showing nodes accounting for 3968.75MB, 100% of 3968.75MB total
+ 56.12%   makeArray
+ 24.18%   slices.Grow[...] (inline)
+  6.97%   (*frame).arguments
+  4.65%   (*frame).thrown
+  3.30%   reference
+
+stock cpu
+Showing nodes accounting for 4140ms, 56.10% of 7380ms total
+ 13.82%   (*frame).execFrom
+  9.08%   runtime.tryDeferToSpanScan
+  4.07%   runtime.typePointers.next
+  3.66%   runtime.scanObject
+  3.39%   (*frame).call
+
+stock alloc_space
+Showing nodes accounting for 4927.78MB, 100% of 4927.78MB total
+ 66.41%   makeArray
+ 18.29%   (*array).appendPair
+  8.21%   (*frame).thrown
+  5.87%   newObject
+  1.13%   String
+
+Concurrent mix   GOGC=100   One separate 5 s CPU profile per worker count
+Selected cumulative percentages, overlapping call trees. No durations used for timing.
+
+P=4
+Duration: 8.93s, Total samples = 32.68s (366.09%)
+  flat%    cum%   function
+  0.12%   1.01%   github.com/AliceSync/go-php/pool.(*Pool).acquire
+  3.79%   5.02%   runtime.tryDeferToSpanScan
+     0%   6.52%   runtime.gcBgMarkWorker
+     0%   2.14%   runtime.gcAssistAlloc
+  0.55%  13.53%   runtime.mallocgc
+  0.34%   1.01%   runtime.chansend
+ 0.061%   0.89%   runtime.chanrecv
+   0.8%   2.26%   runtime.lock2
+     0%   1.81%   runtime.findRunnable
+ 11.32%  68.15%   (*frame).execFrom
+
+P=8
+Duration: 18.90s, Total samples = 121.82s (644.58%)
+  flat%    cum%   function
+  0.15%   1.44%   github.com/AliceSync/go-php/pool.(*Pool).acquire
+  4.69%   5.92%   runtime.tryDeferToSpanScan
+     0%   7.11%   runtime.gcBgMarkWorker
+ 0.016%   3.60%   runtime.gcAssistAlloc
+  0.48%  16.23%   runtime.mallocgc
+  0.19%   1.33%   runtime.chansend
+  0.24%   1.29%   runtime.chanrecv
+  1.12%   4.74%   runtime.lock2
+ 0.016%   3.59%   runtime.findRunnable
+  8.50%  63.10%   (*frame).execFrom
+
+P=14
+Duration: 13.57s, Total samples = 106.58s (785.49%)
+  flat%    cum%   function
+  0.17%   1.37%   github.com/AliceSync/go-php/pool.(*Pool).acquire
+  8.05%   9.41%   runtime.tryDeferToSpanScan
+0.0094%   3.57%   runtime.gcBgMarkWorker
+     0%   1.27%   runtime.gcAssistAlloc
+  0.47%  12.40%   runtime.mallocgc
+  0.28%   1.52%   runtime.chansend
+  0.13%   1.18%   runtime.chanrecv
+  1.05%   3.37%   runtime.lock2
+ 0.056%   2.11%   runtime.findRunnable
+  7.80%  64.27%   (*frame).execFrom

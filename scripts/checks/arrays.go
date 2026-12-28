@@ -103,11 +103,17 @@ func verify(result php.Value, want []php.Pair) {
 	}
 	list := true
 	for i, p := range want {
+		if got, ok := out[0].Value.PairAt(i); !ok || got != p {
+			log.Fatalf("PairAt differs at entry %d", i)
+		}
 		v, ok := out[0].Value.Lookup(p.Key)
 		if !ok || v != p.Value {
 			log.Fatalf("Lookup differs at entry %d", i)
 		}
 		list = list && p.Key == php.Int(int64(i))
+	}
+	if _, ok := out[0].Value.PairAt(len(want)); ok {
+		log.Fatal("PairAt read past end")
 	}
 	if out[5].Value != php.Bool(list) {
 		log.Fatal("array_is_list differs")

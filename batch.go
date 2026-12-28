@@ -39,7 +39,7 @@ func (vm *VM) MapInts(ctx context.Context, name string, input []int64) ([]int64,
 				r.poll()
 			}
 			arg[0] = Int(input[i])
-			v := r.named(n, arguments{values: arg[:]}, nil)
+			v := mustResult(r.named(n, arguments{values: arg[:]}, nil))
 			if v.kind != KindInt {
 				fail("TypeError", "%s() returned %s at index %d, expected int", n, v.kind, i)
 			}

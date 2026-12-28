@@ -182,3 +182,209 @@ func TestStringIntBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestReuseTablesAndSlotBounds(t *testing.T) {
+	m, err := CompileModules(map[string]string{"a.php": `<?php
+		const FRESH = 4;
+		function tick() {static $x = 0; return ++$x;}
+		$a = 1; $b = 2;
+		return tick();`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := New(WithModules(m))
+	p, err := Compile(`return require_once "a.php";`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if v, err := vm.Run(nil, p); err != nil || v != Int(1) {
+			t.Fatal(i, v, err)
+		}
+		if v, err := vm.Run(nil, p); err != nil || v != Bool(true) {
+			t.Fatal(i, v, err)
+		}
+		if err := vm.ResetForReuse(); err != nil {
+			t.Fatal(err)
+		}
+		if vm.globals.more == nil || vm.consts == nil || vm.statics == nil || vm.included == nil || vm.funcs == nil ||
+			len(vm.globals.more)+len(vm.consts)+len(vm.statics)+len(vm.included)+len(vm.funcs) != 0 {
+			t.Fatal("expected small empty tables")
+		}
+	}
+	for i := 0; i < 17; i++ {
+		k := string(rune('a' + i))
+		vm.globals.more[k] = Int(3)
+		vm.consts[k] = Int(3)
+		vm.statics[staticKey{slot: i}] = new(Value)
+		vm.included[k] = true
+		vm.funcs[k] = new(function)
+	}
+	vm.scratch = make([]*frame, 8)
+	for i := range vm.scratch {
+		vm.scratch[i] = &frame{slots: make([]Value, 0, 220), charged: 220}
+	}
+	if err := vm.ResetForReuse(); err != nil {
+		t.Fatal(err)
+	}
+	if vm.globals.more != nil || vm.consts != nil || vm.statics != nil || vm.included != nil || vm.funcs != nil {
+		t.Fatal("retained a large session table")
+	}
+	total := 0
+	for _, f := range vm.cleared {
+		if f != nil {
+			total += cap(f.slots)
+			if f.charged != 0 || cap(f.slots) > 256 {
+				t.Fatal(f)
+			}
+		}
+	}
+	if total > 1024 {
+		t.Fatal(total)
+	}
+}
+
+func TestGeneratorFrameReuse(t *testing.T) {
+	vm := New()
+	_, err := vm.Eval(nil, `function seq($tag){$a=["data"=>$tag];yield $a;yield $tag;return $a;}
+	function bad(){yield 1;throw new Exception("bad");}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(tag string) Value {
+		g, e := vm.Call(nil, "seq", String(tag))
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, v, ok, e := vm.Next(nil, g)
+		data, found := v.Lookup(String("data"))
+		if e != nil || !ok || !found || data != String(tag) {
+			t.Fatal(tag, v, ok, e)
+		}
+		return g
+	}
+	a, b := start("A"), start("B")
+	af, bf := a.obj().gen.f, b.obj().gen.f
+	if af == bf || vm.finished != ([2]*frame{}) {
+		t.Fatal("reused suspended frame")
+	}
+	for _, g := range []Value{a, b} {
+		if _, _, ok, e := vm.Next(nil, g); e != nil || !ok {
+			t.Fatal(e)
+		}
+		if _, _, ok, e := vm.Next(nil, g); e != nil || ok {
+			t.Fatal(e)
+		}
+		if g.obj().gen.f != nil {
+			t.Fatal("closed generator retained its frame")
+		}
+	}
+	check := func() {
+		t.Helper()
+		if vm.finished != ([2]*frame{af, bf}) {
+			t.Fatal("expected two finished frames")
+		}
+		for _, f := range vm.finished {
+			if !reflect.DeepEqual(*f, frame{slots: f.slots}) || len(f.slots) != 0 || cap(f.slots) > 32 {
+				t.Fatal("uncleared frame")
+			}
+			for _, v := range f.slots[:cap(f.slots)] {
+				if v != Null() {
+					t.Fatal("retained local", v)
+				}
+			}
+		}
+	}
+	check()
+	c := start("C")
+	if c.obj().gen.f != af {
+		t.Fatal("frame not reused")
+	}
+	for i, g := range []Value{a, b} {
+		x, e := vm.CallMethod(nil, g, "getReturn")
+		v, ok := x.Lookup(String("data"))
+		if e != nil || !ok || v != String([]string{"A", "B"}[i]) {
+			t.Fatal("stale return value", v, e)
+		}
+	}
+	if e := vm.CloseGenerator(nil, c); e != nil {
+		t.Fatal(e)
+	}
+	check()
+	g, e := vm.Call(nil, "bad")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, _, ok, e := vm.Next(nil, g); !ok || e != nil {
+		t.Fatal(e)
+	}
+	if _, _, _, e := vm.Next(nil, g); e == nil || vm.finished[0] != nil {
+		t.Fatal("retained failed generation", e)
+	}
+	if e := vm.ResetForReuse(); e != nil {
+		t.Fatal(e)
+	}
+	if _, _, _, e := vm.Next(nil, c); e == nil {
+		t.Fatal("stale generator")
+	}
+	if e := vm.Reset(); e != nil || vm.finished != ([2]*frame{}) {
+		t.Fatal("reset storage", e)
+	}
+	vm.recycleGenerator(&frame{slots: make([]Value, 33)})
+	if vm.finished != ([2]*frame{}) {
+		t.Fatal("oversized frame")
+	}
+}
+
+func TestNestedGeneratorStorage(t *testing.T) {
+	vm := New()
+	small := &frame{slots: make([]Value, 0, 8)}
+	large := &frame{slots: make([]Value, 0, 24)}
+	vm.finished = [2]*frame{large, small}
+	r := &run{vm: vm}
+	a := suspendFrame(&frame{r: r, slots: make([]Value, 7)})
+	b := suspendFrame(&frame{r: r, slots: make([]Value, 19)})
+	if a != small || b != large || a.r != nil || b.r != nil {
+		t.Fatal("wrong generator frame")
+	}
+	vm.recycleGenerator(b)
+	vm.recycleGenerator(a)
+	bigger := &frame{slots: make([]Value, 26)}
+	bigger.slots[25] = String("discard")
+	vm.recycleGenerator(bigger)
+	if vm.finished != ([2]*frame{large, bigger}) || bigger.slots[:26][25] != Null() {
+		t.Fatal("unexpected frame retention")
+	}
+
+	g, err := vm.Eval(nil, `function seq(){yield from [7,8];$sent=yield 9;yield from [$sent,11];return 12;}return seq();`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := g.obj().gen
+	next := func(want int64) {
+		t.Helper()
+		_, v, ok, e := vm.Next(nil, g)
+		if e != nil || !ok || v != Int(want) {
+			t.Fatal(v, e)
+		}
+	}
+	next(7)
+	cur := h.delegate
+	next(8)
+	next(9)
+	if h.delegating() || cur == nil || *cur != (delegation{}) {
+		t.Fatal("retained delegate")
+	}
+	v, err := vm.CallMethod(nil, g, "send", Int(10))
+	if err != nil || v != Int(10) || h.delegate != cur || !h.delegating() {
+		t.Fatal(v, err)
+	}
+	next(11)
+	if _, _, ok, e := vm.Next(nil, g); ok || e != nil || h.delegate != nil || h.f != nil {
+		t.Fatal("unfinished generator", e)
+	}
+	v, err = vm.CallMethod(nil, g, "getReturn")
+	if err != nil || v != Int(12) {
+		t.Fatal(v, err)
+	}
+}

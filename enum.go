@@ -21,7 +21,7 @@ func (r *run) linkEnum(c *class, d *classDef) {
 	if d.backing != "" {
 		c.interfaces[r.vm.classNamed("backedenum")] = true
 	}
-	e := &enumInfo{backing: d.backing}
+	e := &enumInfo{backing: d.backing, cases: make([]*field, 0, len(c.consts))}
 	c.enum = e
 	for _, m := range c.members {
 		switch {
@@ -58,11 +58,20 @@ func (r *run) ensureEnum(c *class) {
 	byValue := make(map[Value]Value, len(e.cases))
 	for _, m := range e.cases {
 		r.step(1)
-		obj := r.allocate(c)
-		o := obj.obj()
-		name := String(m.name)
-		o.props["name"] = &name
-		o.order = []string{"name"}
+		// Immutable case properties live exactly as long as their own
+		// instance. Keep the cells and ordered names in one allocation.
+		r.alloc(192)
+		inst := new(struct {
+			object
+			names [2]objectSlot
+			cells [2]Value
+		})
+		o := &inst.object
+		o.id, o.class = r.vm.id, c
+		obj := Value{kind: KindObject, data: o}
+		inst.cells[0] = String(m.name)
+		inst.names[0] = objectSlot{"name", &inst.cells[0]}
+		o.order = inst.names[:1]
 		if e.backing != "" {
 			v := r.invoke(m.init, scope{class: c, called: c}, arguments{}, nil, false)
 			if e.backing == "string" && v.kind != KindString || e.backing == "int" && v.kind != KindInt {
@@ -71,8 +80,9 @@ func (r *run) ensureEnum(c *class) {
 			if _, exists := byValue[v]; exists {
 				fail("Error", "duplicate enum backing value for %s::%s", c.name, m.name)
 			}
-			o.props["value"] = &v
-			o.order = append(o.order, "value")
+			inst.cells[1] = v
+			inst.names[1] = objectSlot{"value", &inst.cells[1]}
+			o.order = inst.names[:]
 			byValue[v] = obj
 		}
 		list.arr().append(obj)

@@ -200,7 +200,7 @@ func (a *array) mayHaveRefs() bool { return a.id != nil && a.shape.Load() == 0 }
 
 func (a *array) packed() bool { return a.index == nil && a.dense == nil && !a.small }
 
-const inlinePairs = 4
+const inlinePairs = 8
 
 func makeArray(capacity int) Value {
 	// A short literal, tuple or record usually keeps its original size.
@@ -225,6 +225,34 @@ func makeArray(capacity int) Value {
 		t := new(struct {
 			array
 			buf [3]Pair
+		})
+		a = &t.array
+		a.items = t.buf[:0]
+	case 4:
+		t := new(struct {
+			array
+			buf [4]Pair
+		})
+		a = &t.array
+		a.items = t.buf[:0]
+	case 5:
+		t := new(struct {
+			array
+			buf [5]Pair
+		})
+		a = &t.array
+		a.items = t.buf[:0]
+	case 6:
+		t := new(struct {
+			array
+			buf [6]Pair
+		})
+		a = &t.array
+		a.items = t.buf[:0]
+	case 7:
+		t := new(struct {
+			array
+			buf [7]Pair
 		})
 		a = &t.array
 		a.items = t.buf[:0]
@@ -254,6 +282,22 @@ func (a *array) reserve(n int) {
 	}
 }
 
+// Reserve at most eight slots for short projections. All elements still
+// go through the usual append checks. No keys or values are written here.
+func (a *array) reserveList(r *run, it *Value) {
+	if it.kind != kindIterator || it.n != 1 || a.next != 0 || !a.packed() {
+		return
+	}
+	rows, ok := it.data.(*array)
+	if !ok {
+		return
+	}
+	n := len(rows.items)
+	if n > 2 && n <= inlinePairs && n <= r.vm.limits.MaxArray && int64((n-1)*128) <= r.memory {
+		a.items = make([]Pair, 0, n)
+	}
+}
+
 // Store fields directly in their final slot. A whole Pair temporary is
 // large, and copying it on every append dominates short integer loops.
 func (p *Pair) setInts(k, v int64) {
@@ -264,7 +308,13 @@ func (p *Pair) setInts(k, v int64) {
 func (a *array) appendPair(k, v Value) {
 	n := len(a.items)
 	if n == cap(a.items) {
-		a.reserve(1)
+		// Only grow [] after the first append. Skip the one-item
+		// growth for lists without inflating empty or associative arrays.
+		if n == 0 && k.kind == KindInt && k.n == 0 {
+			a.items = make([]Pair, 0, 2)
+		} else {
+			a.reserve(1)
+		}
 	}
 	a.items = a.items[:n+1]
 	a.items[n].Key = k
@@ -360,7 +410,9 @@ func (a *array) reindex() {
 // A sort immediately invalidates the offset index. Copy the entries and
 // preserve child snapshots, but build the index only after the final order.
 func (a *array) copyItems() *array {
-	b := &array{id: a.id, small: a.small, items: make([]Pair, len(a.items)), next: a.next, hasInt: a.hasInt}
+	b := makeArray(len(a.items)).arr()
+	b.items = b.items[:len(a.items)]
+	b.id, b.small, b.next, b.hasInt = a.id, a.small, a.next, a.hasInt
 	copy(b.items, a.items)
 	if !a.sharedChildren {
 		for i := range b.items {
@@ -392,22 +444,34 @@ func (a *array) putKey(k key, source, v Value) {
 		a.items[i].Value = v
 		return
 	}
+	a.insertKey(k, source, v)
+}
+
+func (a *array) insertKey(k key, source, v Value) {
 	if !k.text || source.kind != KindString {
 		source = k.value()
 	}
 	a.insert(k, source, v)
 }
 
+// Account for a newly inserted integer key, including when the first is
+// negative or MaxInt64 itself has been used.
+func (a *array) trackInt(i int64) {
+	if i >= a.next || !a.hasInt {
+		a.hasInt = true
+		a.next = i
+		if i < math.MaxInt64 {
+			a.next++
+		}
+	}
+}
+
 // insert appends a missing key. normalized must equal k.value(). Passing
 // an existing string Value avoids a second interface box on indexed writes.
 func (a *array) insert(k key, normalized, v Value) {
 	n := len(a.items)
-	if !k.text && (k.i >= a.next || !a.hasInt) {
-		a.hasInt = true
-		a.next = k.i
-		if k.i < math.MaxInt64 {
-			a.next++
-		}
+	if !k.text {
+		a.trackInt(k.i)
 	}
 	a.addOrdinal()
 	a.appendPair(normalized, v)
@@ -538,6 +602,18 @@ func (v Value) Lookup(k Value) (Value, bool) {
 	}
 	val, ok := v.arr().lookup(normalized)
 	return val.share(), ok
+}
+
+// PairAt reads one element by its zero-based iteration position, not by
+// its PHP key. Non-arrays and out-of-range positions return false. Like
+// Pairs it dereferences the value and shares nested arrays on write.
+// Each call observes one position. Use Pairs for a single snapshot.
+func (v Value) PairAt(position int) (Pair, bool) {
+	if v.kind != KindArray || uint(position) >= uint(len(v.arr().items)) {
+		return Pair{}, false
+	}
+	p := &v.arr().items[position]
+	return Pair{p.Key, p.Value.read().share()}, true
 }
 
 // Pairs returns a shallow snapshot. Mutating the returned slice does not

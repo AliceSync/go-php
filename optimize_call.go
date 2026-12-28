@@ -83,7 +83,7 @@ func (q *intLeaf) bind(o *object, owner *class) (transform, bool) {
 		if field == nil || field.static || !visible(field, &scope) {
 			return transform{}, false
 		}
-		p := o.props[field.storage]
+		p := o.slot(field.storage)
 		if p == nil || p.kind != KindInt {
 			return transform{}, false
 		}
@@ -97,7 +97,7 @@ func (r *run) warmFrame(fn *function) bool {
 		return false
 	}
 	f := r.vm.scratch[r.depth]
-	return f != nil && cap(f.slots) >= fn.size
+	return f != nil && int(f.charged) >= fn.size
 }
 
 // The first invocation allocates its normal frame. Later successful calls
@@ -307,28 +307,60 @@ func (q *eachLoop) mapHost(f *frame, site *iterSite, it, dst, val, key *Value, a
 	return it.n == int64(len(a.items))
 }
 
-// Fuse just the moves and the load preceding one generic Go call.
-// Never cache a destination across a callback. It may reenter PHP,
-// change the loop variables, or replace the array being appended to.
-// The caller resumes at the original UPDATE or APPEND instruction.
-func (q *eachLoop) callHost(f *frame, site *iterSite, it *Value, exit int, host *nativeBinding) bool {
+// Only a directly registered name can reach this path. The VM cannot
+// replace it while busy, even from reentrant PHP. All variables (including
+// the destination) can change at each callback, so reload their targets.
+// Return -1 before a call or exit-2 after it. Fallback never replays a call.
+func (q *eachLoop) callHost(f *frame, site *iterSite, it *Value, exit int, host *nativeBinding) int {
 	r, s := f.r, f.slots
 	items, ok := it.data.(*array)
-	if !ok || it.n >= int64(len(items.items)) || r.steps&255 <= q.cost {
-		return false
+	if !ok {
+		return -1
 	}
-	if !f.next(site, it) {
-		return false
-	}
-	if q.key >= 0 {
-		*s[q.key].target() = s[site.key]
-	}
-	*s[q.val].target() = s[site.val].share()
 	ins := &f.fn.code[exit-3]
 	target := ins.aux.(*callSite)
-	s[target.args[0].src] = s[q.val].read().share()
-	r.steps -= q.cost - 3
-	f.line = ins.line
-	s[ins.a] = r.native(host, f.arguments(target))
-	return true
+	src := target.args[0].src
+	args := arguments{caller: f, meta: target.args, values: s[src : src+1 : src+1]}
+	for it.n < int64(len(items.items)) {
+		if r.steps&255 <= q.cost {
+			return -1
+		}
+		pair := &items.items[it.n]
+		it.n++
+		s[site.val] = pair.Value.read().share()
+		if q.key >= 0 {
+			s[site.key] = pair.Key
+			*s[q.key].target() = pair.Key
+		}
+		*s[q.val].target() = s[site.val]
+		s[src] = s[q.val].read().share()
+		r.steps -= q.cost - 3
+		f.line = ins.line
+		r.alloc(32)
+		s[ins.a] = r.native(host, args)
+		// User code may have consumed the remaining budget, changed a
+		// value's type, or taken a copy of a previously private array.
+		if r.steps&255 <= 3 {
+			return exit - 2
+		}
+		dst := s[q.dst].target()
+		if q.append {
+			if dst.kind != KindArray {
+				return exit - 2
+			}
+			out := dst.arr()
+			if out.shared.Load() || !out.packed() || out.next != int64(len(out.items)) ||
+				len(out.items) >= r.vm.limits.MaxArray || r.memory < 128 {
+				return exit - 2
+			}
+			r.memory -= 128
+			out.append(s[ins.a])
+		} else if dst.kind == KindInt && s[ins.a].kind == KindInt {
+			*dst = addInt(dst.n, s[ins.a].n)
+		} else {
+			return exit - 2
+		}
+		r.steps -= 3 // update, jump, and the next iterator check
+	}
+	return exit
 }

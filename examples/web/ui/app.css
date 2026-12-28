@@ -28,7 +28,10 @@ button:disabled {cursor:default;opacity:.5}
 .top-inner {height:68px;gap:20px}
 .brand {gap:10px;font:750 23px/1 Inter,"Segoe UI",sans-serif;letter-spacing:-1.1px}
 .brand img {width:35px;height:35px}
-.brand-caption {color:#5f687d;font-weight:500}
+.pages {display:flex;gap:24px;align-self:stretch;color:#5f687d;font-weight:550}
+.pages a {display:flex;align-items:center;position:relative;white-space:nowrap}
+.pages a:hover,.pages [aria-current] {color:var(--purple)}
+.pages [aria-current]::after {content:"";position:absolute;left:0;right:0;bottom:-1px;height:3px;background:var(--purple);border-radius:4px 4px 0 0}
 .divider {height:18px;width:1px;background:#dfe2e9}
 .right {margin-left:auto;gap:21px;font-size:13px}
 .repo {gap:4px;font-weight:550}
@@ -174,7 +177,8 @@ dialog pre {background:#191a30;color:#e5e2ff;border-radius:12px;padding:20px;ove
   .top-inner {height:58px;gap:12px}
   .brand {font-size:20px;gap:7px}
   .brand img {width:31px;height:31px}
-  .brand-caption,.top-inner>.divider {display:none}
+  .top-inner>.divider,.right>.divider,.right>.repo {display:none}
+  .pages {gap:15px;font-size:13px;margin-left:6px}
   .right {gap:13px;font-size:12px}
   .heading {gap:15px}
   .heading p {font-size:13px}
@@ -204,6 +208,14 @@ dialog pre {background:#191a30;color:#e5e2ff;border-radius:12px;padding:20px;ove
   .slot {gap:5px;font-size:11px}
   .batch-row {grid-template-columns:26px 1fr 1.2fr 1.2fr .85fr;font-size:11px}
   .dialog-foot {font-size:12px}
+}
+@media(max-width:390px) {
+  .top-inner {gap:9px}
+  .pages {margin:0;gap:12px}
+  .brand {font-size:18px;gap:5px}
+  .brand img {width:27px;height:27px}
+  .right .connection span {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .right {padding-right:4px}
 }
 @media(max-width:370px) {
   .right>.divider {display:none}

@@ -97,15 +97,10 @@ func (r *run) load(caller *frame, name string, once bool) Value {
 	}
 	// Logical root names win for bare paths, including __DIR__ expansions.
 	// Explicit ./ and ../ are always relative to the requesting module.
-	direct := path.Clean(name)
-	local := direct
-	if caller != nil && validFile(caller.fn.file) {
-		local = path.Join(path.Dir(caller.fn.file), name)
-	}
+	resolved := path.Clean(name)
 	explicit := strings.HasPrefix(name, "./") || strings.HasPrefix(name, "../")
-	resolved := direct
-	if explicit || mods.files[direct] == nil {
-		resolved = local
+	if (explicit || mods.files[resolved] == nil) && caller != nil && validFile(caller.fn.file) {
+		resolved = path.Join(path.Dir(caller.fn.file), name)
 	}
 	if !validFile(resolved) {
 		fail("Error", "require path outside the module set")

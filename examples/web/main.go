@@ -1,5 +1,5 @@
-// Command web serves a local order calculator. Go owns HTTP and product
-// data; a pool of embedded PHP VMs runs the trusted pricing rule.
+// Command web serves the order calculator and the PHP showcase on loopback.
+// Each uses a separate bounded VM pool with a fixed set of bindings.
 package main
 
 import (
@@ -18,8 +18,8 @@ import (
 
 func main() {
 	port := flag.Int("port", 8080, "loopback TCP port (0 selects a free port)")
-	size := flag.Int("pool", 4, "number of VM slots (1..64)")
-	queue := flag.Int("queue", 16, "maximum waiting requests (0..1024)")
+	size := flag.Int("pool", 4, "VM slots per pool (1..64)")
+	queue := flag.Int("queue", 16, "maximum waiting requests per pool (0..1024)")
 	flag.Parse()
 	if *port < 0 || *port > 65535 || *size < 1 || *size > 64 || *queue < 0 || *queue > 1024 || flag.NArg() != 0 {
 		flag.Usage()

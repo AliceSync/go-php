@@ -1,7 +1,5 @@
 package php
 
-import "context"
-
 // Only cache a recursive call within the same outer invocation. Every
 // observable dependency must be its one integer argument. In particular,
 // do not allow other functions, objects, references, arrays, strings,
@@ -74,7 +72,7 @@ func (r *run) recursive(fn *function, a arguments, f *frame) Value {
 		// A cached subtree is a single operation. Custom/cancellable contexts
 		// still receive the same number of periodic cancellation checks.
 		remaining := slot.steps
-		if r.ctx != context.Background() && r.ctx != context.TODO() {
+		if r.mustPoll() {
 			for remaining > 256 {
 				r.step(256)
 				remaining -= 256
