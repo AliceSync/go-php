@@ -52,7 +52,7 @@ func (m *Modules) Disassemble(w io.Writer) error {
 // Disassemble writes the baseline bytecode. PC is relative to the current
 // function, A/B/C are the raw operands, and line is the PHP source line.
 func (p *Program) Disassemble(w io.Writer) error {
-	if p == nil || p.main == nil || w == nil {
+	if p.IsZero() || w == nil {
 		return fmt.Errorf("nil program or writer")
 	}
 	d := listing{w: w}

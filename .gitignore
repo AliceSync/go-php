@@ -11,6 +11,8 @@
 # Local binaries, benchmarks and profiles
 /gophp
 /vmprobe
+/web
+/examples/web/web
 /large-verify
 /.bench/
 /pgo-check/

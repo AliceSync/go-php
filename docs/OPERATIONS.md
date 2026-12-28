@@ -43,7 +43,7 @@ func newSession(w io.Writer) *php.VM {
 
 ## 统计与错误
 
-执行结束后调用 `stats, err := vm.LastStats()`。运行失败也有统计。`Steps`、`PeakDepth`、`MemoryCharged`、`OutputBytes` 和 `ModulesLoaded` 分别记录逻辑步数、峰值深度、累计分配计费、输出字节和模块执行数。`Reset` 后清零。`MemoryCharged` 与 Go 的 `B/op` 和进程 RSS 口径不同。
+执行结束后调用 `stats, err := vm.LastStats()`。运行失败也有统计。`Steps`、`PeakDepth`、`MemoryCharged`、`OutputBytes` 和 `ModulesLoaded` 分别记录逻辑步数、峰值深度、累计分配计费、输出字节和模块执行数。`Reset` 或 `ResetForReuse` 后清零。[池](WEB.md#pool)在重置前读取计量，保存在 `Report.Stats`。`MemoryCharged` 与 Go 的 `B/op` 和进程 RSS 口径不同。
 
 用 `errors.Is` 检查错误链。`var pe *php.Error` 配合 `errors.As(err, &pe)` 可取 `Kind`、`File`、`Line` 和 `Column`。运行时通常只有行号，配置或参数错误也可能直接返回普通 Go 错误。
 
@@ -63,6 +63,6 @@ func newSession(w io.Writer) *php.VM {
 ## 并发与换版
 
 1. 启动时编译或打开只读程序。在独立 VM 加载入口并校验业务样例，捕获重名、类依赖、模块路径和绑定错误。
-2. 每个独立请求使用一个 VM。设定最大并行数和队列长度。用[完整请求](SERVICE.md)测吞吐，并用[尾延迟数据](PERFORMANCE.md#gc)评估并发度。
+2. 每个独立请求独占一个 VM。[池](WEB.md#pool)用 `Size` 限制并行度，用 `MaxWaiting` 限制等待者数量。给每次 `Run` 传入带截止时间的上下文，处理 `pool.ErrFull`。用[完整请求](SERVICE.md)测吞吐，并用[尾延迟数据](PERFORMANCE.md#gc)评估并发度。
 3. 升级时用新模块集创建新 VM。每个请求固定使用一个版本，旧请求结束后释放旧模块。新包验证失败时保留当前版本。[在线换版示例](RELOAD.md)
 4. 记录版本、错误类别、耗时和资源统计。对脚本正文、输出、路径及错误内容做脱敏。

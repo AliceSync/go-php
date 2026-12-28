@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1"><stop stop-color="#e3f0f1"/><stop offset="1" stop-color="#d1e3e4"/></linearGradient>
+    <linearGradient id="band" x2=".1" y2="1"><stop stop-color="#484e58"/><stop offset=".2" stop-color="#242936"/><stop offset=".7" stop-color="#161923"/><stop offset="1" stop-color="#555866"/></linearGradient>
+    <linearGradient id="pad" x2="1" y2=".3"><stop stop-color="#171a21"/><stop offset=".45" stop-color="#4d525d"/><stop offset=".92" stop-color="#12141a"/></linearGradient>
+    <radialGradient id="cup" cx=".35" cy=".18" r=".87"><stop stop-color="#5e6570"/><stop offset=".54" stop-color="#363944"/><stop offset="1" stop-color="#1a1e27"/></radialGradient>
+    <filter id="blur" x="-.4" y="-.5" width="1.8" height="2"><feGaussianBlur stdDeviation="4"/></filter>
+  </defs>
+  <rect width="120" height="120" fill="url(#bg)"/>
+  <g transform="rotate(18 60 60)">
+    <ellipse cx="64" cy="91" rx="38" ry="9" fill="#263944" opacity=".25" filter="url(#blur)"/>
+    <path d="M22 77C1 5 112-6 98 76" fill="none" stroke="#111723" stroke-width="10"/>
+    <path d="M19 70C8-2 111 2 98 71" fill="none" stroke="url(#band)" stroke-width="11"/>
+    <path d="M22 37C37 5 82 5 95 38" fill="none" stroke="#626a75" stroke-width="2" opacity=".85"/>
+    <path d="M17 55h9m68 0h9" stroke="#85858c" stroke-width="2"/>
+    <g transform="rotate(-15 30 80)">
+      <rect x="14" y="57" width="25" height="43" rx="12" fill="url(#cup)"/>
+      <rect x="24" y="58" width="21" height="43" rx="10" fill="url(#pad)"/>
+      <ellipse cx="38" cy="79" rx="7" ry="18" fill="#242632"/>
+      <ellipse cx="40" cy="80" rx="5" ry="14" fill="#11151c"/>
+    </g>
+    <g transform="rotate(12 84 80)">
+      <rect x="64" y="54" width="25" height="49" rx="12" fill="url(#pad)" stroke="#1f242b"/>
+      <rect x="73" y="54" width="29" height="48" rx="14" fill="url(#cup)"/>
+      <ellipse cx="90" cy="77" rx="14" ry="20" fill="#252935" stroke="#777d84" stroke-width=".9"/>
+      <ellipse cx="91" cy="77" rx="12.5" ry="18.5" fill="url(#cup)"/>
+      <path d="M88 80v-7m3 8V71m3 8v-6" stroke="#a7aeb7" stroke-linecap="round" stroke-width="1.6"/>
+    </g>
+  </g>
+</svg>

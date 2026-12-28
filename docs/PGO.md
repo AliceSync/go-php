@@ -1,5 +1,7 @@
 # 用 Go PGO 评估构建
 
+这里的测量来自首版 `40ca659`。[Web 示例与虚拟机池实测](WEB_BENCH.md)单独列出。
+
 [Go PGO](https://go.dev/doc/pgo)用 CPU 采样数据指导编译器优化。默认构建未附带采样文件。这组实验只改变 Go 构建选项，PHP 执行优化保持开启，数据与[标准构建](PERFORMANCE.md)分开。
 
 ## 结果

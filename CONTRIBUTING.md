@@ -17,6 +17,8 @@ bash scripts/test.sh race
 
 `race` 需要已安装的可信 C 编译器。首次核对外部用例时运行 `bash scripts/test.sh upstream`，随后可用 `bash scripts/test.sh offline` 复测。上游 PHPT 正文只进本地缓存。详见[数据边界、清单审核与原生对照](docs/TESTING.md)。
 
+修改[Web 示例](docs/WEB.md)时，用 `go test ./pool ./examples/web` 核对并发与计价。更改 `pricing.php` 后，审核差异和预期金额，再更新[原生对照](examples/web/native_test.go)中固定的 SHA-256。`go test -tags loopback -run '^TestLoopback$' -count=1 -v ./examples/web` 只在回环地址临时监听。
+
 ## 提交修改
 
 1. 对改动的 Go 文件运行 `gofmt`。为 bug 提交可独立重现的回归用例。新增或改变语言行为时同步更新[兼容表](docs/COMPATIBILITY.md)。

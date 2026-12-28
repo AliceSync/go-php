@@ -28,17 +28,29 @@ func (r *run) invoke(fn *function, sc scope, a arguments, caller *frame, main bo
 		vm.scratch = append(vm.scratch, nil)
 	}
 	f := vm.scratch[index]
+	var storage []Value
 	if f == nil {
 		r.alloc(192)
 		r.frameBytes += 192
-		f = new(frame)
+		if vm.cleared != nil && index < len(vm.cleared) && vm.cleared[index] != nil {
+			f, vm.cleared[index] = vm.cleared[index], nil
+			storage, f.slots = f.slots, nil
+		} else {
+			f = new(frame)
+		}
 		vm.scratch[index] = f
 	}
 	slots := f.slots
 	if cap(slots) < fn.size {
 		r.alloc(32 * fn.size)
 		r.frameBytes += int64(32 * fn.size)
-		slots = make([]Value, fn.size)
+		// A larger physical cache must never grant a warm frame or a
+		// smaller allocation charge to a different program or request.
+		if cap(storage) >= fn.size {
+			slots = storage[:fn.size:fn.size]
+		} else {
+			slots = make([]Value, fn.size)
+		}
 	} else {
 		slots = slots[:fn.size]
 	}

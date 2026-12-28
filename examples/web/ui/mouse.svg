@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <defs>
+    <linearGradient id="bg" x2=".65" y2="1"><stop stop-color="#f6f0e8"/><stop offset="1" stop-color="#e9dfd4"/></linearGradient>
+    <radialGradient id="shell" cx=".3" cy=".26" r=".75"><stop stop-color="#fff"/><stop offset=".5" stop-color="#f7f5f0"/><stop offset=".8" stop-color="#e8e5dc"/><stop offset="1" stop-color="#b9b5aa"/></radialGradient>
+    <linearGradient id="rim" x2=".9" y2=".4"><stop stop-color="#ccc8c1"/><stop offset=".6" stop-color="#c1bdb5"/><stop offset="1" stop-color="#8a8883"/></linearGradient>
+    <linearGradient id="wheel"><stop stop-color="#323439"/><stop offset=".4" stop-color="#807f7b"/><stop offset=".85" stop-color="#434344"/></linearGradient>
+    <filter id="blur" x="-.4" y="-.5" width="1.8" height="2"><feGaussianBlur stdDeviation="5"/></filter>
+  </defs>
+  <path d="M0 0h120v120H0z" fill="url(#bg)"/>
+  <g transform="translate(57 59) rotate(32)">
+    <ellipse cx="8" cy="5" rx="29" ry="41" fill="#6c5c4b" opacity=".35" filter="url(#blur)"/>
+    <path fill="url(#rim)" d="M2-41c21-1 30 15 31 43 1 26-10 42-29 43-19 2-31-16-31-39 0-27 8-47 29-47z"/>
+    <path fill="url(#shell)" stroke="#c4c1b9" d="M0-43c20 0 28 17 28 42 1 24-9 42-28 42S-29 25-29 2c0-25 7-45 29-45z"/>
+    <path d="M0-43v37M-28 0Q-9-9 0-7q13-2 28 6" fill="none" stroke="#a6a399" stroke-width="1.4"/>
+    <path d="M-27 1Q-9-7 0-6q12-1 27 6" fill="none" stroke="white" opacity=".9"/>
+    <rect x="-4.2" y="-35" width="8.4" height="21" rx="4.2" fill="#262629"/>
+    <rect x="-3.2" y="-34" width="6.4" height="18" rx="3.2" fill="url(#wheel)"/>
+    <path stroke="#b9b8b3" opacity=".48" d="M-3-30h6m-6 3h6m-6 3h6m-6 3h6"/>
+    <rect x="-2.4" y="-1" width="4.8" height="7" rx="2.4" fill="#908d87"/>
+    <path fill="none" stroke="#b5b2ac" stroke-width="2.7" stroke-linecap="round" d="M-4 26v-4m4 4v-6m4 6v-4"/>
+  </g>
+</svg>

@@ -13,6 +13,10 @@ type Program struct {
 	funcs   []*function
 	classes []*classDef
 }
+
+// IsZero reports whether p is nil or has no compiled entry point.
+func (p *Program) IsZero() bool { return p == nil || p.main == nil }
+
 type opcode uint8
 
 const (

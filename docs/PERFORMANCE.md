@@ -1,5 +1,7 @@
 # 性能与资源消耗
 
+下文的计时与“当前”列对应首版 `40ca659`，见[该版源码摘要](bench/v1-source.sha256)。新增的虚拟机池、Web 实测与首版回归对照见[订单试算测试](WEB_BENCH.md)。
+
 [逐项耗时](TIMINGS.md) · [订单请求](SERVICE.md) · [Go 数据转换](PREPARED.md) · [复测方法](BENCHMARKING.md) · [原始样本](bench/)
 
 Linux amd64，Intel Core Ultra 5 225H，Go 1.27.5，PHP 8.5.4。执行优化默认开启，未使用 PGO。吞吐为同一进程内全部工作者的合计。P 表示 `GOMAXPROCS`，不保证独占物理核心。

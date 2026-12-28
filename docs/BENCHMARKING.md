@@ -1,13 +1,13 @@
 # 复测与读数
 
-先从仓库根目录校验[本次报告](PERFORMANCE.md)。以下命令不执行 PHP 或测试程序。
+先从仓库根目录校验[Web 试算](WEB_BENCH.md)与[首版报告](PERFORMANCE.md)。以下命令不执行 PHP 或测试程序。
 
 ```sh
 sha256sum -c docs/bench/source.sha256
 python3 -I scripts/report.py
 ```
 
-[源码清单](bench/source.sha256)覆盖模块声明和根包的运行时代码。修改解释器后校验不通过是正常现象。[统计脚本](../scripts/report.py)检查样本数量、进程顺序、PHP 模式、迭代次数、大包加载及在线换版记录，再列出各项中位数。结果中的 `lower` 是当前版中位耗时较低的项数。另两列分别要求三轮都低至少 10% 或都高至少 10%。`median_ratio` 对每项以对照耗时除以当前耗时，再取中位数，各项权重相同。
+[源码清单](bench/source.sha256)覆盖模块声明、根包运行时代码、池和 Web 示例，以及相关测试、计时工具和 4 份 Web 测量 CSV。[首版清单](bench/v1-source.sha256)对应 `40ca659`，仅含模块声明和根包运行时代码。修改解释器后校验不通过是正常现象。[统计脚本](../scripts/report.py)检查样本数量、进程顺序、PHP 模式、迭代次数、大包加载及在线换版记录，再列出各项中位数。结果中的 `lower` 是当前版中位耗时较低的项数。另两列分别要求三轮都低至少 10% 或都高至少 10%。`median_ratio` 对每项以对照耗时除以当前耗时，再取中位数，各项权重相同。
 
 ## 在本机运行
 
@@ -39,7 +39,11 @@ python3 -I scripts/bench.py --core 2 --php /usr/bin/php8.5
 python3 -I scripts/bench.py --core 2 --before /绝对路径 --pair-cores 0,1,2,3
 ```
 
-## 本次测量
+## Web 与池
+
+`python3 -I scripts/bench.py --web --core 2` 测量新建 VM、池的两种重置方式和 HTTP 处理函数。加 `--smoke` 仅检查结果。真实 TCP 回环测试需要单独运行。各档并发度、复测命令与本版对首版的 64 项回归见[Web 测试](WEB_BENCH.md)。
+
+## 首版测量
 
 - Linux 7.0.0-48-generic amd64，Intel Core Ultra 5 225H，14 个逻辑 CPU。Go 1.27.5，`CGO_ENABLED=0`，`GOGC=100`，未使用 PGO。单核脚本固定 CPU 2。并发测试默认由操作系统调度。配对测试另行限制可用核心。
 - PHP 8.5.4 CLI，`-n`，关闭 URL 文件读取与包含，限制脚本目录。CLI 关闭 OPcache。另两种配置打开 CLI 缓存并设置 `file_update_protection=0`，分别禁用 JIT 和启用 64 MiB tracing JIT。逐进程核对[缓存与 JIT 状态](bench/php.csv)，不代表每个函数都被 JIT 编译。

@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | 一次性脚本 | `vm.Eval(ctx, src)` | 每次编译。无显式 `return` 时得到 `null` |
 | 重复调用 | `php.Compile(src)` → `vm.Run(ctx, p)` → `vm.Call(ctx, name, args...)` | `Run` 执行顶层代码并注册声明。无显式 `return` 时得到 `null` |
+| 并发处理独立请求 | [`pool.New` → `p.Run(ctx, input, read)`](WEB.md#pool) | 共享只读程序，每次独占一个 VM，返回前重置或丢弃。输入变量为 `$input` |
 | 指定逻辑文件名 | `php.CompileFile(name, src)` | `name` 用于报错、魔术常量和相对路径解析。源码由调用方提供 |
 | 模板 | `php.CompileTemplate(name, src)` | 保留起始标签前的普通文本。用 `php.WithOutput(w)` 收集输出 |
 | 多文件 | `php.CompileModules(files)` 或 `php.CompileFS(fsys, names...)` → `vm.RunFile(ctx, name)` | 只加载已登记模块。无显式 `return` 时得到整数 `1` |
@@ -130,9 +131,11 @@ func first(ctx context.Context) (err error) {
 
 ## 会话和输出
 
-`*php.Program` 与 `*php.Modules` 可跨 goroutine 共享。每个并发请求创建独立的 `php.New(...)`。同一 VM 保留全局变量、声明、静态成员和模块加载记录，不能并发调用或复制。
+`*php.Program` 与 `*php.Modules` 可跨 goroutine 共享。并发请求可各建一个 VM，也可以从[有界池](WEB.md#pool)独占一个槽位。同一 VM 保留全局变量、声明、静态成员和模块加载记录，不能并发调用或复制。
 
 `vm.Reset()` 清空 PHP 状态、缓存和执行统计，保留 Go 绑定、模块集、限制与输出对象。旧的对象、枚举、闭包和生成器失效。保留的 Go 闭包、缓冲区可能仍含上次请求的数据。
+
+`vm.ResetForReuse()` 也清除 PHP 状态和统计。区别在于它允许保留[已清空的帧缓冲和小函数表](ARCHITECTURE.md#pool)，新会话的首轮计费与冷启动相同。两种重置均不可在 VM 执行中调用。
 
 `echo`、`print` 和模板文本默认丢弃，仍计入输出预算。需要接收时给 `php.New` 传入 `php.WithOutput(w)`，其中 `w` 实现 `io.Writer`。使用模板时按目标格式转义数据。
 

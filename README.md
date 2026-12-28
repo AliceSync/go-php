@@ -2,7 +2,7 @@
 
 在 Go 进程内执行 **PHP 8 语法子集**。Go 提供函数和数据，PHP 编写规则、操作对象、排序并返回结果。只依赖 Go 标准库，无需安装 PHP 或启用 cgo。[MIT 许可](LICENSE)
 
-[使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/PERFORMANCE.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
+[Web 示例与虚拟机池](docs/WEB.md) · [使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/PERFORMANCE.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
 
 **适用范围**　适合经过审核的规则脚本。没有完整的 PHP 标准库、Composer 自动加载或 Web 请求环境。`require` 只能访问宿主预先登记的模块。运行不可信代码需要[进程隔离](SECURITY.md)。
 
@@ -23,9 +23,19 @@ go run ./examples/embed
 小余 / 53
 ```
 
+## 运行 Web 示例
+
+```sh
+go run ./examples/web
+```
+
+打开 `http://127.0.0.1:8080/`。Go 管理 HTTP 请求和商品价格，[PHP](examples/web/pricing.php)计算折扣与运费。默认订单应付 **¥735.65**。可以修改数量，查看实际执行的脚本，或并发试算 12 次。仅监听本机，无需其他服务。
+
+[示例源码](examples/web/) · [启动参数与接口](docs/WEB.md) · [可复用的池](pool/example_test.go) · [并发与延迟实测](docs/WEB_BENCH.md)
+
 ## 在 Go 项目中调用
 
-模块路径为 [`github.com/AliceSync/go-php`](https://github.com/AliceSync/go-php)，包名为 `php`。在已有的 Go 模块中，远程发布后可用 `go get github.com/AliceSync/go-php` 安装。
+模块路径为 [`github.com/AliceSync/go-php`](https://github.com/AliceSync/go-php)，包名为 `php`。在已有 Go 模块中可用 `go get github.com/AliceSync/go-php` 获取已发布的版本。使用新增的 `pool` 包前确认所选版本包含该目录。
 
 本地联调时，假设调用方与 `go-php/` 同级，在调用方的 `go.mod` 中加入以下两行。
 
@@ -76,7 +86,9 @@ bash scripts/test.sh offline     # 严格使用本地缓存
 
 ## 性能
 
-Linux amd64 单核，Go 1.27.5 对比 PHP 8.5.4。表中是 **go-php 中位耗时更低的项数**。每项每种配置测 15 个样本，含调用和结果检查，不含进程启动与编译。
+在[订单试算](docs/WEB_BENCH.md)中，4 个并行工作者共享只读程序。每次新建 VM 为 1,534.5 ns/次、4,177 B/次，使用默认池为 1,114.5 ns/次、1,241 B/次。并行耗时按总时间除以完成数计算，包含输入转换和结果校验，不含 HTTP。
+
+以下跨引擎数据来自[首版](https://github.com/AliceSync/go-php/commit/40ca6596517e8b1b076db0aa205b5445c6fc97dd)。Linux amd64 单核，Go 1.27.5 对比 PHP 8.5.4。表中是 **go-php 中位耗时更低的项数**。每项每种配置测 15 个样本，含调用和结果检查，不含进程启动与编译。
 
 | 场景 | 对比调整前 | PHP CLI | OPcache | tracing JIT |
 | --- | ---: | ---: | ---: | ---: |

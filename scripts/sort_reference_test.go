@@ -3,20 +3,16 @@
 package scripts_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"math"
 	"math/rand/v2"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	php "github.com/AliceSync/go-php"
+	"github.com/AliceSync/go-php/internal/phpref"
 )
 
 // One deterministic corpus for all paths. A column contains only integers
@@ -59,43 +55,14 @@ func sortInputs(t *testing.T) ([][]map[string]any, []php.Value, int) {
 // as JSON on stdin. The CLI never receives downloaded files or user code.
 func nativeOrder(t *testing.T, body string, data []byte) *json.Decoder {
 	t.Helper()
-	exe := os.Getenv("PHP_CLI")
-	info, err := os.Stat(exe)
-	if err != nil || !filepath.IsAbs(exe) || !info.Mode().IsRegular() {
-		t.Fatal("set PHP_CLI to a reviewed PHP 8.5 CLI using an absolute path")
-	}
-	env := []string{"LC_ALL=C"}
-	if lib := os.Getenv("PHP_LIBRARY_DIR"); lib != "" {
-		fi, e := os.Stat(lib)
-		if !filepath.IsAbs(lib) || strings.Contains(lib, ":") || e != nil || !fi.IsDir() {
-			t.Fatal("expected one absolute library directory")
-		}
-		env = append(env, "LD_LIBRARY_PATH="+lib)
-	}
-	dir := t.TempDir()
-	if !filepath.IsAbs(dir) || strings.Contains(dir, ":") {
-		t.Fatal("expected one absolute temporary directory")
-	}
 	code := `
-if (PHP_VERSION_ID < 80500 || PHP_VERSION_ID >= 80600 || PHP_INT_SIZE !== 8 || PHP_SAPI !== 'cli') exit(1);
 $groups = json_decode(stream_get_contents(STDIN), true, 512, JSON_THROW_ON_ERROR);
 foreach ($groups as $rows) {
     ` + body + `
     echo json_encode([array_keys($rows), array_column($rows, 'id')], JSON_THROW_ON_ERROR), "\n";
 }
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-n", "-d", "allow_url_fopen=0", "-d", "allow_url_include=0",
-		"-d", "memory_limit=128M", "-d", "max_execution_time=10", "-d", "open_basedir="+dir, "-r", code)
-	cmd.Dir, cmd.Env, cmd.Stdin = dir, env, bytes.NewReader(data)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	result, err := cmd.Output()
-	if err != nil || stderr.Len() != 0 {
-		t.Fatalf("PHP 8.5 CLI: %v %s", err, stderr.String())
-	}
-	return json.NewDecoder(bytes.NewReader(result))
+	return phpref.Run(t, code, nil, data)
 }
 
 func verifyOrder(t *testing.T, result php.Value, original []map[string]any, want [2][]int, set, path int) {

@@ -154,30 +154,34 @@ def check_go(folder, published):
     print('Go samples', sum(groups.values()), 'GC operations', operations)
 
 
-def paired(folder, names=None):
+def paired(folder, names=None, filename='paired.csv'):
+    repeat = filename == 'web-repeat.csv'
+    count, rounds = (2, 24) if repeat else (64, 6)
     pairs = defaultdict(dict)
     seen = []
-    for r in read(folder / 'paired.csv'):
+    for r in read(folder / filename):
         block, pos = int(r['round']), int(r['position'])
         job = r['benchmark'], int(r['procs'])
         versions = ('current', 'before') if block % 2 else ('before', 'current')
-        require(1 <= block <= 6 and pos in (1, 2) and r['version'] == versions[pos-1] and
+        require(1 <= block <= rounds and pos in (1, 2) and r['version'] == versions[pos-1] and
                 r['version'] not in pairs[block, job] and int(r['n']) > 0 and
                 int(r['bytes_op']) >= 0 and int(r['allocs_op']) >= 0 and
                 0 < float(r['ns_op']) < math.inf, r)
         pairs[block, job][r['version']] = float(r['ns_op'])
         seen.append((block, job, pos))
     jobs = [job for block, job in pairs if block == 1]
-    require(len(jobs) == 64 and seen == [(b, j, p) for b in range(1, 7)
+    require(len(jobs) == count and seen == [(b, j, p) for b in range(1, rounds+1)
                                         for j in jobs for p in (1, 2)], 'incomplete pairs')
-    if names:
+    if repeat:
+        require(jobs == [('Request/Session', 4), ('Mixed/stockTags', 1)], 'unexpected repeat jobs')
+    elif names:
         expected = {(g.capitalize() + '/' + n, 1) for n, g in names.items()}
         expected.update(('Embedding/' + n, 1) for n in ['Integers', 'Rows', 'Reuse', 'PairCall'])
         for p in (1, 4):
             expected.update((n, p) for n in ['Request/SharedNew', 'Request/Session',
                             'Scale/FreshSession', 'Scale/Rules', 'Scale/Bound'])
         require(set(jobs) == expected, 'unexpected paired jobs')
-    return {job: [pairs[b, job]['before'] / pairs[b, job]['current'] for b in range(1, 7)]
+    return {job: [pairs[b, job]['before'] / pairs[b, job]['current'] for b in range(1, rounds+1)]
             for job in jobs}
 
 
@@ -231,6 +235,42 @@ def capacity(folder):
         print(name, 'updates', updates, 'requests', updates * workers * 2)
 
 
+def web(folder):
+    variants = ('Quote/Fresh', 'Quote/PoolReset', 'Quote/Pool', 'HTTPQuote')
+    procs = (1, 2, 4, 8, 14)
+    expected, seen, samples = [], [], defaultdict(list)
+    for i in range(8):
+        names = variants[i % 4:] + variants[:i % 4]
+        for p in (procs if i % 2 == 0 else procs[::-1]):
+            for pos, name in enumerate(names if i < 4 else names[::-1], 1):
+                expected.append((i+1, p, pos, name))
+    for row in read(folder / 'web.csv'):
+        name, p = row['benchmark'], int(row['procs'])
+        ns, size, allocs = float(row['ns_op']), int(row['bytes_op']), int(row['allocs_op'])
+        require(int(row['n']) > 0 and 0 < ns < math.inf and size > 0 and allocs > 0, row)
+        seen.append((int(row['round']), p, int(row['position']), name))
+        samples[p, name].append((ns, size, allocs))
+    require(seen == expected, 'unexpected web samples or run order')
+    print('Web samples', len(seen))
+    print('procs benchmark median_ns median_bytes median_allocs')
+    for p in procs:
+        for name in variants:
+            print(p, name, *(median(column) for column in zip(*samples[p, name])))
+
+
+def loopback(folder):
+    samples = []
+    for row in read(folder / 'web-loopback.csv'):
+        turns, elapsed = int(row['calls']), int(row['elapsed_ns'])
+        ns = [int(row[field + '_ns']) for field in ['p50', 'p95', 'p99', 'max']]
+        require(int(row['round']) == len(samples)+1 and int(row['clients']) == 16 and
+                turns == 16384 and 0 < ns[0] and ns == sorted(ns) and ns[-1] <= elapsed, row)
+        samples.append([turns * 1e9 / elapsed, *ns])
+    require(len(samples) == 8, 'incomplete loopback samples')
+    print('Loopback: medians of 8 runs, rps p50_ns p95_ns p99_ns max_ns')
+    print(*(round(median(column), 1) for column in zip(*samples)))
+
+
 def main():
     if len(sys.argv) > 2:
         raise SystemExit('Usage: python3 -I scripts/report.py [RESULT_FOLDER]')
@@ -252,7 +292,8 @@ def main():
             for mode in engines[1:]:
                 wins, fast, slow, ratio = compare(jobs, times, mode)
                 print(category, mode, f'{wins}/{len(jobs)}', fast, slow, f'{ratio:.3f}')
-    elif not any((root / f).exists() for f in ('go.csv', 'paired.csv', 'pgo.csv', 'initial-timings.csv')):
+    elif not any((root / f).exists() for f in ('go.csv', 'paired.csv', 'pgo.csv', 'initial-timings.csv',
+                                                               'web.csv', 'web-paired.csv', 'web-loopback.csv', 'web-repeat.csv')):
         raise SystemExit('No supported benchmark CSV file found.')
     if published or (root / 'initial-timings.csv').exists():
         earlier, trials, options = timings(root, initial=True)
@@ -274,6 +315,23 @@ def main():
         print('PGO samples', len(results) * 12)
         for job, (base, opt) in results.items():
             print(job, base, opt, f'{base / opt:.3f}')
+    if published or (root / 'web.csv').exists():
+        web(root)
+    if published or (root / 'web-loopback.csv').exists():
+        loopback(root)
+    if published or (root / 'web-paired.csv').exists():
+        ratios = paired(root, names, 'web-paired.csv')
+        print('Web revision vs 40ca659, paired samples', len(ratios) * 12)
+        print('job procs median_before_over_current faster_pairs')
+        for (n, p), values in ratios.items():
+            print(n, p, f'{median(values):.3f}', sum(x > 1 for x in values))
+        medians = [median(v) for v in ratios.values()]
+        print('faster jobs', sum(r > 1 for r in medians), 'median', round(median(medians), 4))
+    if published or (root / 'web-repeat.csv').exists():
+        checks = paired(root, filename='web-repeat.csv')
+        print('Follow-up job procs median_before_over_current faster_pairs')
+        for (n, p), values in checks.items():
+            print(n, p, f'{median(values):.4f}', sum(x > 1 for x in values))
     if published:
         capacity(root)
     print('PASS')

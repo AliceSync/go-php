@@ -93,6 +93,7 @@ type VM struct {
 	classes     map[string]*class
 	statics     map[staticKey]*Value
 	scratch     []*frame
+	cleared     *[4]*frame // opt-in, outside the current session and its high-water marks
 	sortBuf     []int64
 	spare       *array
 }
@@ -326,7 +327,7 @@ func (r *run) eval(src string) Value {
 
 // Run executes a precompiled program with a fresh per-call budget.
 func (vm *VM) Run(ctx context.Context, p *Program) (Value, error) {
-	if p == nil || p.main == nil {
+	if p.IsZero() {
 		return Null(), fmt.Errorf("uninitialized PHP program")
 	}
 	return vm.execute(ctx, func(r *run) Value { r.link(p); return r.invoke(p.main, scope{}, arguments{}, nil, true) })
@@ -548,7 +549,15 @@ func (r *run) output(s string) {
 // Reset discards all PHP declarations, globals, constants and cached frames.
 // Go function bindings, limits and output configuration are preserved. Old
 // object and closure handles must not be passed to the reset VM.
-func (vm *VM) Reset() error {
+func (vm *VM) Reset() error { return vm.reset(false) }
+
+// ResetForReuse starts a new PHP session just like Reset. It may retain
+// cleared storage for four ordinary frames of at most 256 slots each and
+// a small function table. The next execution is charged as a cold session.
+// Use Reset to release this storage. Neither method resets Go callbacks.
+func (vm *VM) ResetForReuse() error { return vm.reset(true) }
+
+func (vm *VM) reset(reuse bool) error {
 	if !vm.acquire() {
 		return ErrBusy
 	}
@@ -558,10 +567,19 @@ func (vm *VM) Reset() error {
 	vm.id = &owner{}
 	vm.globals = globalTable{}
 	vm.consts = nil
-	vm.funcs = nil
 	vm.classes = nil
 	vm.statics = nil
-	vm.scratch = nil
+	if reuse && len(vm.funcs) <= 16 {
+		clear(vm.funcs)
+	} else {
+		vm.funcs = nil
+	}
+	if reuse && len(vm.scratch) != 0 {
+		vm.keepFrames()
+	} else {
+		vm.scratch = nil
+		vm.cleared = nil
+	}
 	vm.sortBuf = nil
 	vm.spare = nil
 	vm.memoBuf = nil
@@ -569,6 +587,30 @@ func (vm *VM) Reset() error {
 	vm.orderBuf = nil
 	vm.lastFn = nil
 	return nil
+}
+
+// Keep only inert allocation buffers. Generators own separate suspended
+// frames. Neither an active frame nor a pointer to session data is cached.
+func (vm *VM) keepFrames() {
+	if vm.cleared == nil {
+		vm.cleared = new([4]*frame)
+	}
+	clear(vm.cleared[:])
+	for i, f := range vm.scratch[:min(len(vm.scratch), len(vm.cleared))] {
+		if f == nil || f.r != nil || f.fn != nil || len(f.slots) != 0 || cap(f.slots) > 256 {
+			continue
+		}
+		slots := f.slots
+		clear(slots[:cap(slots)])
+		*f = frame{slots: slots}
+		vm.cleared[i] = f
+	}
+	if cap(vm.scratch) <= 8 {
+		clear(vm.scratch)
+		vm.scratch = vm.scratch[:0]
+	} else {
+		vm.scratch = nil
+	}
 }
 
 // Stats describes the most recent top-level execution, including failed runs.

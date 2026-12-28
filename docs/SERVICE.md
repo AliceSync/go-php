@@ -1,5 +1,7 @@
 # 订单服务的七种加载与会话策略
 
+这里的测量来自首版 `40ca659`。[Web 示例与虚拟机池实测](WEB_BENCH.md)单独列出。
+
 [入口](../benchmarks/service/entry.php)通过两个等价的 `require_once` 路径加载同一份[订单规则](../benchmarks/service/rules.php)。PHP 对 16 条订单分别调用 Go 的 `go_amount`，再用枚举划分优先级。生成器逐项返回记录，`usort` 先按优先级降序，再按金额升序排列。每次核对前四个 ID 的顺序和整数类型，同分必须保留输入顺序。四组输入轮流使用，ID 不重复，包含同分项。
 
 下表包含宿主回调与结果校验。仅对比不同 PHP 引擎的函数耗时，见[单核测试](TIMINGS.md)。

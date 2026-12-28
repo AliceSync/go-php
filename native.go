@@ -271,6 +271,13 @@ func directBinding(fn any) func([]Value) (Value, bool) {
 			}
 			return Null(), false
 		}
+	case func(string) int64:
+		return func(a []Value) (Value, bool) {
+			if len(a) == 1 && a[0].kind == KindString {
+				return Int(f(a[0].str())), true
+			}
+			return Null(), false
+		}
 	case func(string) string:
 		return func(a []Value) (Value, bool) {
 			if len(a) == 1 && a[0].kind == KindString {

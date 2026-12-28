@@ -92,7 +92,7 @@ func marshalImage(kind byte, p *Program, m *Modules) (out []byte, err error) {
 	}()
 	w := imageWriter{buf: make([]byte, imageHeader, 512)}
 	if kind == kindProgram {
-		requireImage(p != nil && p.main != nil && !p.main.module, "missing program")
+		requireImage(!p.IsZero() && !p.main.module, "missing program")
 		w.program(p)
 	} else {
 		requireImage(m != nil, "missing modules")

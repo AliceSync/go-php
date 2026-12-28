@@ -1,0 +1,83 @@
+go-php    Web example and VM pool    2026-12-28 UTC
+Base revision    40ca6596517e8b1b076db0aa205b5445c6fc97dd
+Go 1.27.5 linux/amd64    GOTOOLCHAIN=local    GOPROXY=off    GOWORK=off    GOENV=off
+go list -m all    github.com/AliceSync/go-php only
+sha256    ebe5d0238a4773e06a126c0c0a845a4d326c2515821ab63d8fbb4ddbcf6a0d48    docs/bench/source.sha256    93 files
+
+go test -count=1 -shuffle=on -json ./...    PASS    skips 0
+package Test Test_nested Fuzz Fuzz_nested Example shuffle_seed
+. 142 4704 8 122 0 1798448774353772002
+./cmd/gophp 2 0 0 0 0 1798448774359156354
+./cmd/vmprobe 1 4 0 0 0 1798448774354762238
+./examples/embed 1 0 0 0 0 1798448774353739783
+./examples/modules 1 0 0 0 0 1798448774353986174
+./examples/opcode 1 0 0 0 0 1798448774358898778
+./examples/web 12 0 1 9 0 1798448774465109235
+./pool 9 0 0 0 1 1798448774468276085
+./scripts 2 0 0 0 0 1798448774464344695
+total 171 4708 9 131 1 packages 9
+
+bash scripts/test.sh check    PASS    go vet and shuffled tests
+bash scripts/test.sh race    PASS    11 packages
+go test -race -count=1 -shuffle=on -tags transfer,prepared,embedbench,phpt ./...    PASS
+go test -count=10 -shuffle=on -tags transfer,prepared,embedbench ./...    PASS
+go test -count=1 -gcflags=all=-d=checkptr=2 -tags transfer,prepared,embedbench ./...    PASS
+go test -count=1 -shuffle=on -tags transfer,prepared,embedbench,fetchtest -coverprofile=coverage.out ./...    PASS
+statement coverage    root 93.4%    pool 91.7%    examples/web 85.9%    all measured packages 92.2%
+GOARCH=386 go test -count=1 ./...    PASS    linux/386
+go build ./...    linux/arm64 darwin/arm64 windows/amd64    PASS    build only
+Minimum Go 1.22 toolchain not tested.
+
+Local reference, data and integration
+bash scripts/test.sh offline    24 PHPT files verified, 0 downloaded, both optimization modes    PASS
+bash scripts/test.sh reference    reviewed PHP 8.5.4 CLI, no downloaded scripts    PASS
+PHP 8.5.4    956/956 vectors, 512 stable sort datasets, 1074 pricing orders    PASS
+go test -race -count=1 -tags phpref -shuffle=on ./scripts ./examples/web    PASS
+php -n -l    19 repository PHP files    PASS
+Array model    16 cases and 1500 states, 354451 entries x 4 modes    PASS
+Variable inputs    64 x 37 integers, ordered keys and counters x 4 modes    PASS
+CLI pack and disassembly, isolated Go consumer, 33 PHP snippets x 4 modes    PASS
+Pricing    1074 valid orders, 6 empty carts, 96 threshold and rounding cases    PASS
+HTTP handler    64 waves x 24 clients, malformed inputs, overload, timeout, shutdown    PASS
+go test -race -count=3 -cpu=1,2,4,8,14 -shuffle=on ./pool ./examples/web    PASS
+Pool isolation    32 clients x 128 requests x 15 runs = 61440 checked calls
+VM isolation and GC    -race -count=2 -cpu=1,2,4,8,14    PASS
+TestVMIsolationStress    128 VMs x 2 epochs x 128 turns x 10 runs = 327680 checked calls
+Retired handles, suspended generators, request context finalization, cold-frame accounting    PASS
+Loopback HTTP    16 clients x 1024 requests x 8 runs = 131072 checked responses, zero retries
+Loopback HTTP with -race and GOMAXPROCS=4    16384 checked responses    PASS
+TestContinuousHTTP, 1P, 24 uninterrupted simulated clients x 64 requests, 8 runs
+deadline responses by run, without -race    0 0 0 0 0 0 0 0
+deadline responses by run, with -race       1 1 2 1 1 0 1 1
+All other responses matched. Timeout counts and full recovery checked after each run.
+The instrumented continuous run includes 8 HTTP 504 responses.
+
+TestPricingSoak    4P, 4 slots, 16 clients, no HTTP, GOGC=100    PASS
+One live pool across all samples. Heap measured after runtime.GC. NumGC includes forced cycles.
+completed heap_bytes heap_objects num_gc num_forced_gc
+1000000 280088 1183 386 1
+2000000 295576 1272 773 2
+3000000 305896 1328 1162 3
+4000000 310456 1357 1551 4
+5000000 311176 1362 1940 5
+6000000 315656 1370 2329 6
+7000000 310168 1321 2718 7
+8000000 312600 1341 3108 8
+9000000 313864 1322 3498 9
+10000000 311144 1291 3887 10
+
+Fuzz targets    120 seconds each, -parallel=2, cached corpus included    PASS
+FuzzCompileImage    2352650
+FuzzEval    525789
+FuzzGeneratorTransitions    1859724
+FuzzIntegerBlocks    1027342
+FuzzOpcode    4270877
+FuzzOrder    848183
+FuzzRecordExpressions    1133895
+FuzzSpecializations    1050616
+FuzzStatefulPlans    487784
+total    13556860    executions, not unique inputs
+
+Web samples    160 in-process, 8 loopback runs, 768 paired against 40ca659, 96 follow-up
+Web benchmark, paired comparison, selected reruns and Go workload smoke checks    PASS
+Web report negative cases    56 invalid sample sets rejected

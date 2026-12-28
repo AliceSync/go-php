@@ -8,7 +8,10 @@
 | 静态检查、乱序测试、业务样例、缓存策略和变化输入 | `bash scripts/test.sh check` | 否 |
 | [逐步核对数组顺序](#array-checks) | `go run scripts/checks/arrays.go` | 否 |
 | 检测数据竞争，需本地受信的 C 编译器 | `bash scripts/test.sh race` | 否 |
-| 对照 956 组预期值和 512 组排序输入，需显式提供本地 64 位 PHP 8.5 CLI | `PHP_CLI=/usr/bin/php8.5 bash scripts/test.sh reference` | 否 |
+| 对照 956 组预期值、512 组排序输入和 1,074 笔试算订单，需显式提供本地 64 位 PHP 8.5 CLI | `PHP_CLI=/usr/bin/php8.5 bash scripts/test.sh reference` | 否 |
+| 池隔离、故障、HTTP 输入与停机 | `go test -count=1 ./pool ./examples/web` | 否 |
+| [千万次试算与 GC](WEB_BENCH.md) | `go test -count=1 -v -tags soak -run '^TestPricingSoak$' ./examples/web` | 否 |
+| [真实 HTTP 回环](WEB_BENCH.md) | `go test -count=1 -v -tags loopback -run '^TestLoopback$' ./examples/web` | 仅本机回环 |
 | 只补齐并校验上游数据 | `bash scripts/test.sh fetch` | 缺文件时 |
 | 补齐、校验并测试上游数据 | `bash scripts/test.sh upstream` | 缺文件时 |
 | 严格使用现有缓存，缺文件就失败 | `bash scripts/test.sh offline` | 否 |
@@ -19,7 +22,7 @@
 
 | 位置 | 内容 | 原因 |
 | --- | --- | --- |
-| [examples](../examples/) | 3 份示例脚本 | Go 示例通过 `go:embed` 使用真实模块 |
+| [examples](../examples/) | 4 份示例脚本 | Go 示例通过 `go:embed` 使用真实模块 |
 | [testdata](../testdata/) | 6 份工作负载、1 个共用计时驱动、[956 组输入和预期值](../testdata/php85.json) | Go 与 PHP 使用同一份业务逻辑。断网仍能发现类型、排序、返回值或输出变化 |
 | [benchmarks](../benchmarks/) | 2 份轮换输入脚本、订单服务的 2 个模块和 1 个参考入口 | 供完整请求及不同输入复测 |
 | [scripts/checks](../scripts/checks/) | 3 份原生对照脚本、变化输入预期值、数组顺序模型及校验工具 | 用原生结果或独立的 Go 模型检查 VM 输出 |
@@ -27,7 +30,7 @@
 | [docs/bench](bench/) | 本次报告使用的样本、运行配置与验证记录 | 无需重跑数千次计时即可复核结果 |
 | `.phpt-cache/`、`.bench/` | 上游原文、本机基准、临时构建和历史中间数据 | [Git 忽略](../.gitignore)，不随源码分发 |
 
-项目内的 18 份 PHP 文件是本项目编写的脚本。不要全局忽略 `*.php`，否则新克隆的仓库会缺少编译输入。Git 的[忽略规则](https://git-scm.com/docs/gitignore)只影响未跟踪文件。发布前用 `git ls-files -- .phpt-cache .bench` 检查，预期无输出。用文件管理器压缩整个工作目录时，忽略规则不会生效。发布源码包时仅纳入已审核的项目文件。
+项目内的 19 份 PHP 文件是本项目编写的脚本。不要全局忽略 `*.php`，否则新克隆的仓库会缺少编译输入。Git 的[忽略规则](https://git-scm.com/docs/gitignore)只影响未跟踪文件。发布前用 `git ls-files -- .phpt-cache .bench` 检查，预期无输出。用文件管理器压缩整个工作目录时，忽略规则不会生效。发布源码包时仅纳入已审核的项目文件。
 
 <a id="array-checks"></a>
 
@@ -71,6 +74,8 @@ go run scripts/checks/arrays.go
 
 接着，[排序对照](../scripts/sort_reference_test.go)用固定种子生成 512 组记录。每组含 0 至 257 行，覆盖整数边界、相等的数字字符串、长字符串、NUL 和 Unicode。仅通过标准输入把 JSON 数据传给固定的 PHP 比较器，取回键和原始行号。两列分别升降序，以 `usort`、`uasort` 的结果核对四条 VM 执行路径的稳定性、键序、类型和值。每一列都为整数或都为字符串，不覆盖任意混合类型的比较器。
 
+[计价对照](../examples/web/native_test.go)先核对内嵌脚本的 SHA-256，然后在临时目录用 PHP 8.5 执行 1,074 笔订单，逐笔与 Go 虚拟机池返回的五个金额字段比较。Go 和 PHP 分别维护测试用的商品单价。与排序测试共用[受限 CLI 启动器](../internal/phpref/cli.go)，不读取上游缓存。
+
 [Go 对照](../compat_test.go)区分标量类型、浮点位模式、字节串、键序、对象类名和异常类型，输出按字节比较。对象属性需由脚本显式返回。未逐字比较警告和异常消息。变化输入由[独立驱动](../scripts/checks/inputs.go)验证，覆盖关闭优化、默认优化、加载明文指令和加载加密指令四条路径。
 
 在 Linux 下还可用同一份 PHP 运行时核对 64 组变化输入和 4 组订单结果。以下命令假定项目绝对路径不含冒号，且本地 PHP 可直接运行。
@@ -90,11 +95,26 @@ cmp scripts/checks/variations.csv "$out/variations.csv"
   -d "open_basedir=$PWD/benchmarks/service" benchmarks/service/check.php
 ```
 
-## 验证结果
+## 当前验证结果
 
-[验证记录](bench/verification.txt) · [源码摘要](bench/source.sha256) · [脚本覆盖范围](COMPATIBILITY.md) · [速度测试](PERFORMANCE.md) · [复测命令](BENCHMARKING.md)
+[本版验证记录](bench/web-verification.txt) · [源码和试算样本摘要](bench/source.sha256) · [试算、回环与性能回归](WEB_BENCH.md)
 
-此次在 Linux amd64 使用 Go 1.27.5 和 PHP 8.5.4。默认测试包含 146 个顶层测试、4,708 个子测试和 8 个模糊测试入口。带扩展标签的 9 个包通过了竞态检测，解释器根包的语句覆盖率为 93.4%。
+Linux amd64，Go 1.27.5。默认测试包含 171 个顶层测试、4,708 个子测试、9 个模糊测试入口和 1 个可执行示例。11 个包通过带扩展标签的竞态检测。语句覆盖率为解释器根包 93.4%、池 91.7%、Web 示例 85.9%。默认测试不开监听端口。
+
+| 验证项 | 结果 |
+| --- | --- |
+| 原生对照 | PHP 8.5.4 重跑 956 组固定用例、512 组排序输入和 1,074 笔试算订单，全部通过。另测 96 种舍入与门槛组合 |
+| 会话隔离 | 在 1、2、4、8、14 个 P 下用竞态检测重复验证。池核对 61,440 次独立调用，底层 VM 核对 327,680 次有状态调用 |
+| 回收 | [会话重置](../reuse_test.go)、[池内上下文回收](../pool/pool_test.go)、挂起生成器与 1,000 万次试算均通过 |
+| HTTP | 回环测试 131,072 次请求全部成功。另一次开启竞态检测的回环测试通过 16,384 次。单 P 连续模拟压力下的 8 次超时和恢复过程见[过载与内存](WEB_BENCH.md#load) |
+| 模糊测试 | 9 个入口各 120 秒，共 13,556,860 次执行，其中订单解码 848,183 次。计数包含重复输入 |
+| 平台 | Linux amd64 和 386 实测，Linux arm64、macOS arm64、Windows amd64 仅交叉编译。未用最低版本 Go 1.22 工具链实测 |
+
+## 首版验证记录
+
+[首版验证记录](bench/verification.txt) · [首版摘要](bench/v1-source.sha256) · [脚本覆盖范围](COMPATIBILITY.md) · [速度测试](PERFORMANCE.md) · [复测命令](BENCHMARKING.md)
+
+首版 `40ca659` 在 Linux amd64 使用 Go 1.27.5 和 PHP 8.5.4。默认测试包含 146 个顶层测试、4,708 个子测试和 8 个模糊测试入口。带扩展标签的 9 个包通过了竞态检测，解释器根包的语句覆盖率为 93.4%。
 
 | 验证项 | 实测范围 |
 | --- | --- |

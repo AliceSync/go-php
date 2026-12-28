@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>订单试算台 · go-php</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="icon-cart" viewBox="0 0 24 24"><path d="M2 4h3l3.2 12H19l2.1-8H6.2M10 20a1 1 0 1 1-2 0 1 1 0 1 1 2 0m10 0a1 1 0 1 1-2 0 1 1 0 1 1 2 0"/></symbol>
+    <symbol id="icon-reset" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2.7 8.2"/></symbol>
+    <symbol id="icon-code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5M17 7l5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="icon-layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="icon-chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+    <symbol id="icon-history" viewBox="0 0 24 24"><path d="M3 5v5h5M3 10a9 9 0 1 1 2 8M12 7v5l3 2"/></symbol>
+    <symbol id="icon-receipt" viewBox="0 0 24 24"><path d="M5 3h14v18l-3.5-2-3.5 2-3.5-2L5 21zM9 8h6m-6 4h4"/></symbol>
+    <symbol id="icon-play" viewBox="0 0 24 24"><path d="M6 4.7c0-.9 1-1.5 1.8-1l12 7.3c.7.4.7 1.6 0 2l-12 7.3c-.8.5-1.8-.1-1.8-1z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+    <symbol id="icon-truck" viewBox="0 0 24 24"><path d="M3 17H2V6h13v11H8m7-8h4l3 4v4h-2"/><circle cx="6" cy="17" r="2"/><circle cx="18" cy="17" r="2"/></symbol>
+    <symbol id="icon-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 10-13h-8z"/></symbol>
+  </svg>
+
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="/" aria-label="go-php 首页"><img src="/logo.svg" alt="">go-php</a>
+      <span class="divider"></span><span class="brand-caption">虚拟机池示例</span>
+      <div class="right">
+        <span class="connection" id="connection" role="status"><i></i><span>连接中</span></span>
+        <span class="divider"></span>
+        <a class="repo" href="https://github.com/AliceSync/go-php" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon"><use href="#icon-arrow"/></svg></a>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="heading">
+      <div>
+        <h1>订单试算台</h1>
+        <p>Go 管理商品和请求，PHP 虚拟机池执行计价规则。</p>
+      </div>
+      <div class="actions">
+        <button class="button" id="view-rule"><svg class="icon"><use href="#icon-code"/></svg>查看 PHP 规则</button>
+        <button class="button" id="batch"><svg class="icon"><use href="#icon-layers"/></svg>并发试算</button>
+      </div>
+    </div>
+
+    <noscript>请启用 JavaScript 以发送试算请求。</noscript>
+    <div class="message" role="alert" id="message" hidden></div>
+
+    <div class="workspace">
+      <form class="panel editor" id="order">
+        <div class="panel-title">
+          <h2><svg class="icon"><use href="#icon-cart"/></svg>订单配置</h2>
+          <button class="text-button" type="button" id="reset-order"><svg class="icon"><use href="#icon-reset"/></svg>重置</button>
+        </div>
+        <div class="items">
+          <div class="line labels" aria-hidden="true"><span>商品</span><span>单价</span><span>数量</span><span>小计</span></div>
+          {{range .Products}}
+          <div class="line item" data-sku="{{.SKU}}" data-price="{{.Price}}">
+            <div class="product"><img src="/{{.Art}}.svg" width="60" height="60" alt="">
+              <div><b>{{.Name}}</b><small>{{.SKU}}</small></div>
+            </div>
+            <span class="price">¥{{money .Price}}</span>
+            <div class="stepper">
+              <button type="button" data-step="-1" aria-label="减少{{.Name}}数量">−</button>
+              <input type="number" inputmode="numeric" min="0" max="{{$.Max}}" required value="1" aria-label="{{.Name}}数量">
+              <button type="button" data-step="1" aria-label="增加{{.Name}}数量">+</button>
+            </div>
+            <output class="amount">¥{{money .Price}}</output>
+          </div>
+          {{end}}
+        </div>
+        <fieldset>
+          <legend>会员等级</legend>
+          <div class="choices">
+            <label><input type="radio" name="tier" value="regular"><span>普通顾客</span></label>
+            <label><input type="radio" name="tier" value="silver" checked><span>银卡会员 <small>9.5 折</small></span></label>
+            <label><input type="radio" name="tier" value="gold"><span>金卡会员 <small>9 折</small></span></label>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>配送方式</legend>
+          <div class="choices">
+            <label><input type="radio" name="delivery" value="standard" checked><span><svg class="icon"><use href="#icon-truck"/></svg>标准配送</span></label>
+            <label><input type="radio" name="delivery" value="express"><span><svg class="icon"><use href="#icon-bolt"/></svg>加急配送</span></label>
+          </div>
+        </fieldset>
+        <button class="button primary" type="submit" id="run"><svg class="icon"><use href="#icon-play"/></svg><span>运行试算</span></button>
+      </form>
+
+      <div class="summary">
+        <section class="panel result" aria-labelledby="result-title">
+          <div class="hero">
+            <svg class="weave" viewBox="0 0 360 180" aria-hidden="true">
+              <defs><path id="strand" d="M-18 177C130 177 91 26 220 72S324 40 377-2"/></defs>
+              <g id="strands"></g>
+            </svg>
+            <div class="panel-title">
+              <h2 id="result-title"><svg class="icon"><use href="#icon-receipt"/></svg>试算结果</h2>
+              <span class="badge" id="badge" role="status">等待试算</span>
+            </div>
+            <div class="total-row">
+              <div>
+                <span class="muted">应付金额</span>
+                <div class="total" aria-live="polite"><span>¥</span><strong id="total">—</strong></div>
+              </div>
+              <span id="saved" hidden></span>
+            </div>
+          </div>
+          <dl class="breakdown">
+            <div><dt>商品合计</dt><dd id="subtotal">—</dd></div>
+            <div><dt>会员优惠</dt><dd class="discount" id="member">—</dd></div>
+            <div><dt>订单满减</dt><dd class="discount" id="promotion">—</dd></div>
+            <div><dt>配送费用</dt><dd id="shipping">—</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel engine" aria-labelledby="engine-title">
+          <div class="panel-title">
+            <h2 id="engine-title"><svg class="icon"><use href="#icon-chip"/></svg>虚拟机池</h2>
+            <span id="idle">正在连接</span>
+          </div>
+          <div class="slots" id="slots" aria-label="本次执行的槽位"></div>
+          <dl class="metrics">
+            <div><dt>PHP 耗时</dt><dd id="duration">—</dd></div>
+            <div><dt>执行步数</dt><dd id="steps">—</dd></div>
+            <div><dt>等待时间</dt><dd id="wait">—</dd></div>
+          </dl>
+          <div class="engine-note"><span id="last-slot">尚未执行</span><span id="queue">—</span></div>
+        </section>
+      </div>
+    </div>
+
+    <section class="panel history" aria-labelledby="history-title">
+      <div class="panel-title">
+        <h2 id="history-title"><svg class="icon"><use href="#icon-history"/></svg>执行记录</h2>
+        <button class="text-button" id="clear">清空记录</button>
+      </div>
+      <div class="scroll" tabindex="0" role="region" aria-label="最近 30 条执行记录，可横向滚动">
+        <table>
+          <thead><tr><th>时间</th><th>槽位</th><th>应付金额</th><th>状态</th><th>会员等级</th><th>商品数量</th><th>PHP 耗时</th><th>执行步数</th></tr></thead>
+          <tbody id="history"></tbody>
+        </table>
+      </div>
+      <p id="empty">还没有执行记录</p>
+    </section>
+    <footer>仅供本地试算，不会创建订单或发起支付。当前页面保留最近 30 次请求。</footer>
+  </main>
+
+  <dialog id="rules" aria-labelledby="rules-title">
+    <div class="panel-title">
+      <h2 id="rules-title"><svg class="icon"><use href="#icon-code"/></svg>计价规则</h2>
+      <button class="text-button" data-close aria-label="关闭规则"><svg class="icon"><use href="#icon-close"/></svg></button>
+    </div>
+    <p>金额统一按分计算。会员优惠和满减都基于商品原价，标准配送满 299 元免运费。</p>
+    <pre tabindex="0"><code>{{.Rule}}</code></pre>
+    <div class="dialog-foot"><span>pricing.php · 只读</span><button class="button" id="copy">复制代码</button></div>
+  </dialog>
+
+  <dialog id="parallel" aria-labelledby="batch-title">
+    <div class="panel-title">
+      <h2 id="batch-title"><svg class="icon"><use href="#icon-layers"/></svg>并发试算</h2>
+      <button class="text-button" data-close aria-label="关闭并发试算"><svg class="icon"><use href="#icon-close"/></svg></button>
+    </div>
+    <p>用当前订单同时发出 12 次请求，检查返回金额是否一致。浏览器会限制实际并行连接数。</p>
+    <div id="batch-summary" role="status">等待执行</div>
+    <div id="batch-rows"></div>
+    <div class="dialog-foot"><span id="batch-time"></span><button class="button primary" id="again">再试一次</button></div>
+  </dialog>
+</body>
+</html>

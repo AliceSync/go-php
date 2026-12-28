@@ -129,10 +129,15 @@ def pairs(args, folder, names):
         jobs.extend(('Request', name, p) for name in ('SharedNew', 'Session'))
         jobs.extend(('Scale', name, p) for name in ('FreshSession', 'Rules', 'Bound'))
     require(len(jobs) == 64, 'unexpected paired benchmark count')
-    with (folder / 'paired.csv').open('x', encoding='utf-8', newline='') as f:
+    filename, rounds, duration = 'paired.csv', 6, '185ms'
+    if args.recheck:
+        # The two lowest ratios in the Web revision's 64-job comparison.
+        jobs = [('Request', 'Session', 4), ('Mixed', 'stockTags', 1)]
+        filename, rounds, duration = 'web-repeat.csv', 24, '850ms'
+    with (folder / filename).open('x', encoding='utf-8', newline='') as f:
         writer = csv.writer(f, lineterminator='\n')
         writer.writerow('round,benchmark,procs,position,version,n,ns_op,bytes_op,allocs_op'.split(','))
-        for block in range(1, 2 if args.smoke else 7):
+        for block in range(1, 2 if args.smoke else rounds+1):
             versions = ('current', 'before') if block % 2 else ('before', 'current')
             for group, name, p in jobs:
                 target = 'transfer' if group in ('Transfer', 'Scenarios') else 'root'
@@ -147,7 +152,7 @@ def pairs(args, folder, names):
                     cmd = ['taskset', '-c', cpus, folder / f'{version}-{target}.test',
                            '-test.run=^$', f'-test.cpu={p}', '-test.benchmem',
                            f'-test.bench=^Benchmark{group}$/^{name}$', '-test.count=1',
-                           '-test.benchtime=1x' if args.smoke else '-test.benchtime=185ms']
+                           '-test.benchtime=1x' if args.smoke else f'-test.benchtime={duration}']
                     proc = subprocess.run(cmd, env={'GOMAXPROCS': str(p), 'GOGC': '100', 'LC_ALL': 'C'},
                                           cwd=ROOT, check=True, stdin=subprocess.DEVNULL,
                                           text=True, capture_output=True, timeout=60)
@@ -159,8 +164,47 @@ def pairs(args, folder, names):
             print('paired round', block, flush=True)
 
 
+def web(args, folder):
+    """Alternate all four variants. Include the HTTP handler, without a socket."""
+    binary = folder / 'web.test'
+    subprocess.run(['go', 'test', '-c', '-o', binary, './examples/web'],
+                   cwd=ROOT, env={**os.environ, **GO}, check=True, timeout=300)
+    names = ('Quote/Fresh', 'Quote/PoolReset', 'Quote/Pool', 'HTTPQuote')
+    procs = (1, 2, 4, 8, 14)
+    results = []
+    for i in range(1 if args.smoke else 8):
+        order = names[i % 4:] + names[:i % 4]
+        if i >= 4:
+            order = order[::-1]
+        for p in (procs if i % 2 == 0 else procs[::-1]):
+            pin = ['taskset', '-c', str(args.core)] if p == 1 else []
+            suffix = '' if p == 1 else f'-{p}'
+            for position, name in enumerate(order, 1):
+                pattern = (rf'^Benchmark{name}{suffix}\s+(\d+)\s+([\d.]+) ns/op'
+                           r'\s+(\d+) B/op\s+(\d+) allocs/op$')
+                benchmark = '^Benchmark' + name.replace('/', '$/^') + '$'
+                command = [*pin, binary, '-test.run=^$', f'-test.cpu={p}', '-test.benchmem',
+                           '-test.bench=' + benchmark, '-test.count=1',
+                           '-test.benchtime=1x' if args.smoke else '-test.benchtime=420ms']
+                proc = subprocess.run(command, cwd=ROOT, check=True, text=True, capture_output=True,
+                                      env={'GOMAXPROCS': str(p), 'GOGC': '100', 'LC_ALL': 'C'},
+                                      stdin=subprocess.DEVNULL, timeout=60)
+                rows = re.findall(pattern, proc.stdout, re.MULTILINE)
+                require(not proc.stderr and proc.stdout.endswith('PASS\n') and len(rows) == 1,
+                        f'failed web run {i+1} {name} {p}')
+                results.append([i+1, p, position, name, *rows[0]])
+        print('web round', i+1, flush=True)
+    if not args.smoke:
+        with (folder / 'web.csv').open('x', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f, lineterminator='\n')
+            writer.writerow('round,procs,position,benchmark,n,ns_op,bytes_op,allocs_op'.split(','))
+            writer.writerows(results)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--recheck', action='store_true', help='repeat the two Web regression checks with --pair-cores')
+    ap.add_argument('--web', action='store_true', help='benchmark the Web example in-process')
     ap.add_argument('--core', type=int, default=min(os.sched_getaffinity(0)))
     ap.add_argument('--php', type=Path, help='absolute path to trusted PHP 8.5 CLI')
     ap.add_argument('--library-dir', type=Path, help='optional trusted Linux library directory')
@@ -168,6 +212,10 @@ def main():
     ap.add_argument('--pair-cores', help='four comma-separated CPU numbers for a paired Go comparison')
     ap.add_argument('--smoke', action='store_true', help='check all results without collecting timings')
     args = ap.parse_args()
+    if args.recheck and not args.pair_cores:
+        ap.error('--recheck requires --pair-cores and --before')
+    if args.web and (args.before or args.php or args.pair_cores or args.library_dir):
+        ap.error('--web accepts only --core and --smoke')
     if args.core not in os.sched_getaffinity(0):
         ap.error('core not in the permitted affinity set')
     if args.php and (not args.php.is_absolute() or not args.php.is_file() or ':' in str(ROOT)):
@@ -186,6 +234,10 @@ def main():
     output.mkdir(mode=0o700, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='timing-', dir=output))
     print(folder, flush=True)
+    if args.web:
+        web(args, folder)
+        print('PASS', folder)
+        return
     build(folder, 'current', ROOT, bool(args.pair_cores))
     if args.before:
         build(folder, 'before', args.before, bool(args.pair_cores))

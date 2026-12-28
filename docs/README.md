@@ -3,6 +3,7 @@
 | 目标 | 文档 |
 | --- | --- |
 | 把 PHP 嵌入 Go | [最小可运行程序](../README.md) · [函数绑定、值转换、对象与生成器](USAGE.md) |
+| 运行 Web 服务 | [订单试算与 HTTP 接口](WEB.md) · [池的使用约定](WEB.md#pool) · [并发实测与复测](WEB_BENCH.md) |
 | 评估现有脚本 | [不兼容点与迁移写法](COMPATIBILITY.md#gaps) · [语言与对象](COMPATIBILITY.md#language) · [内建函数](COMPATIBILITY.md#builtins) |
 | 保留数组顺序 | [键转换、追加与引用](ARRAYS.md) · [Go 传值示例](ARRAYS.md#host) · [排序函数表](COMPATIBILITY.md#sort) · [顺序测试](TESTING.md#array-checks) |
 | 控制执行 | [运行限制与错误处理](OPERATIONS.md) · [安全边界](../SECURITY.md) |
