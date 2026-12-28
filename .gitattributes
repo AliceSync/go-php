@@ -1,0 +1,4 @@
+# Keep sources, embedded PHP and fixture digests stable across checkouts.
+* text=auto eol=lf
+# Preserve the original line endings of measurement data.
+*.csv -text whitespace=cr-at-eol

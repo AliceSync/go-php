@@ -1,0 +1,334 @@
+package php
+
+// An intLeaf describes a single, side-effect-free PHP return expression.
+// Only one positional integer, literal integer operands and direct reads of
+// initialized integer properties are eligible. No callbacks, getters or
+// default parameters can run on this path.
+type intLeaf struct {
+	expr     linearExpr
+	fields   [3]string
+	constant transform
+	self     bool
+}
+
+func (fn *function) planLeaf() *intLeaf {
+	if len(fn.params) != 1 || fn.generator || len(fn.captures) != 0 || (fn.ret != "" && lower(fn.ret) != "int") || len(fn.code) < 2 {
+		return nil
+	}
+	p := fn.params[0]
+	if p.ref || p.optional || p.variadic || (p.typ != "" && lower(p.typ) != "int") {
+		return nil
+	}
+	code := fn.code
+	if p.typ != "" {
+		check := code[0]
+		if check.op != opCheck || check.a != p.slot || check.b != 0 || check.aux != p.typ {
+			return nil
+		}
+		code = code[1:]
+	}
+	ret := code[len(code)-1]
+	if ret.op != opReturn || len(code) > 8 || len(code)%2 != 0 {
+		return nil
+	}
+	var tmp [7]instruction
+	expr := tmp[:len(code)-1]
+	copy(expr, code)
+	var q intLeaf
+	this, method := fn.vars["this"]
+	for i := 1; i < len(expr); i += 2 {
+		a := &expr[i]
+		if a.op == opConst {
+			continue
+		}
+		if a.op != opReadPlace || a.b != 0 || !method {
+			return nil
+		}
+		at := a.aux.(*place)
+		if at.base != this || len(at.path) != 1 || at.path[0].op != "->" || at.path[0].key != -1 {
+			return nil
+		}
+		q.self = true
+		q.fields[i/2] = at.path[0].name
+		// Use a synthetic, read-only operand bank, never a real frame slot.
+		a.op, a.b = opLoad, i/2
+	}
+	if !q.expr.match(expr, p.slot, ret.a) {
+		return nil
+	}
+	if !q.self {
+		var ok bool
+		q.constant, ok = q.expr.bind(nil)
+		if !ok {
+			return nil
+		}
+	}
+	return &q
+}
+
+func (q *intLeaf) bind(o *object, owner *class) (transform, bool) {
+	if !q.self {
+		return q.constant, true
+	}
+	if o == nil || owner == nil {
+		return transform{}, false
+	}
+	scope := frame{scope: scope{class: owner}}
+	var bank [3]Value
+	for i, name := range q.fields {
+		if name == "" {
+			continue
+		}
+		field := propertyField(o, name, &scope)
+		if field == nil || field.static || !visible(field, &scope) {
+			return transform{}, false
+		}
+		p := o.props[field.storage]
+		if p == nil || p.kind != KindInt {
+			return transform{}, false
+		}
+		bank[i] = *p
+	}
+	return q.expr.bind(bank[:])
+}
+
+func (r *run) warmFrame(fn *function) bool {
+	if r.depth >= r.vm.limits.MaxDepth || r.depth >= len(r.vm.scratch) {
+		return false
+	}
+	f := r.vm.scratch[r.depth]
+	return f != nil && cap(f.slots) >= fn.size
+}
+
+// The first invocation allocates its normal frame. Later successful calls
+// preserve the frame high-water mark, depth and the exact instruction bill.
+func (r *run) fastLeaf(fn *function, a arguments) (Value, bool) {
+	if len(a.values) != len(fn.params) || !r.warmFrame(fn) {
+		return Null(), false
+	}
+	for i := range a.meta {
+		if a.meta[i].name != "" {
+			return Null(), false
+		}
+	}
+	y, cost, ok := fn.scalarResult(a.values, r.steps)
+	if !ok {
+		return Null(), false
+	}
+	r.peak = max(r.peak, r.depth+1)
+	r.step(cost)
+	return Int(y), true
+}
+
+// intFormula uses only positional integer parameters and integer literals.
+// The compiler's register numbers must agree with the argument slice.
+// Reject any register write that could change a later argument read.
+type intFormula struct {
+	input int
+	expr  linearExpr
+}
+
+func (fn *function) planFormula() *intFormula {
+	arity := len(fn.params)
+	if arity < 2 || arity > 3 || !fn.positional || fn.generator || fn.module || len(fn.captures) != 0 ||
+		(fn.ret != "" && lower(fn.ret) != "int") {
+		return nil
+	}
+	code := fn.code
+	for i, p := range fn.params {
+		if p.slot != i {
+			return nil
+		}
+		if p.typ != "" {
+			if lower(p.typ) != "int" || len(code) == 0 || code[0].op != opCheck || code[0].a != i || code[0].b != 0 || code[0].aux != p.typ {
+				return nil
+			}
+			code = code[1:]
+		}
+	}
+	if len(code) < 2 || len(code) > 8 || code[len(code)-1].op != opReturn {
+		return nil
+	}
+	expr := code[:len(code)-1]
+	for _, x := range expr {
+		if x.a < arity || x.op == opLoad && (x.b < 0 || x.b >= arity) {
+			return nil
+		}
+	}
+	q := intFormula{input: expr[0].b}
+	if !q.expr.match(expr, q.input, code[len(code)-1].a) {
+		return nil
+	}
+	return &q
+}
+
+func (fn *function) scalarResult(args []Value, remaining int64) (int64, int64, bool) {
+	if len(args) == 1 && args[0].kind == KindInt {
+		return fn.intResult(args[0].n, remaining)
+	}
+	q := fn.formula
+	cost := int64(len(fn.code) + 1)
+	if q == nil || len(args) != len(fn.params) || cost > remaining {
+		return 0, 0, false
+	}
+	for i := range args {
+		if args[i].kind != KindInt {
+			return 0, 0, false
+		}
+	}
+	x := args[q.input].n
+	t, ok := q.expr.bind(args)
+	if !ok || !t.safeAt(x) {
+		return 0, 0, false
+	}
+	return t.eval(x), cost, true
+}
+
+type eachCall struct {
+	name, fallback string
+	receiver       int
+	line           int
+	dynamic        bool
+}
+
+func planEachCall(body []instruction, val int) *eachCall {
+	if len(body) != 3 && len(body) != 4 {
+		return nil
+	}
+	call, end := body[len(body)-2], body[len(body)-1]
+	if call.op != opCall || end.b != call.a {
+		return nil
+	}
+	if end.op == opUpdate {
+		u := end.aux.(*updateSite)
+		if u.op != "+" || len(u.target.path) != 0 || u.target.base != end.a {
+			return nil
+		}
+	} else if end.op != opAppend {
+		return nil
+	}
+	site := call.aux.(*callSite)
+	if site.firstClass || site.dynamic != -1 || len(site.args) != 1 || site.args[0].spread || site.args[0].name != "" {
+		return nil
+	}
+	arg := body[len(body)-3]
+	if arg.op != opLoad || arg.b != val || arg.a != site.args[0].src {
+		return nil
+	}
+	if len(body) == 3 && site.op == "call" {
+		return &eachCall{name: site.name, fallback: site.fallback, receiver: -1, line: call.line}
+	}
+	if len(body) == 4 && (site.op == "->" || site.op == "dynamic") && body[0].op == opLoad && body[0].a == site.target && site.target != arg.a {
+		return &eachCall{name: lower(site.name), receiver: body[0].b, line: call.line, dynamic: site.op == "dynamic"}
+	}
+	return nil
+}
+
+func (q *eachCall) resolve(f *frame, dst, val, key *Value) (*function, *object, *class) {
+	r := f.r
+	var fn *function
+	var o *object
+	var owner *class
+	if q.receiver < 0 {
+		fn = r.vm.funcs[q.name]
+		if fn == nil && q.fallback != "" && r.vm.native[q.name] == nil {
+			fn = r.vm.funcs[q.fallback]
+		}
+	} else {
+		cell := f.slots[q.receiver].target()
+		if cell == dst || cell == val || cell == key || cell.kind != KindObject {
+			return nil, nil, nil
+		}
+		o = cell.obj()
+		if o.gen != nil || o.class.enum != nil {
+			return nil, nil, nil
+		}
+		m := instanceMethod(o.class, q.name, f)
+		if m == nil || m.static || !visible(m, f) {
+			return nil, nil, nil
+		}
+		fn = m.method
+		owner = m.owner
+	}
+	if fn == nil || !r.warmFrame(fn) {
+		return nil, nil, nil
+	}
+	return fn, o, owner
+}
+
+// A typed integer binding cannot inspect the VM or mutate its argument.
+// It may still have arbitrary Go side effects. Invoke it exactly once, in
+// order, through the same native boundary as a normal PHP call. Never
+// speculate or replay across a host call, including on cancellation.
+func (q *eachLoop) mapHost(f *frame, site *iterSite, it, dst, val, key *Value, a *array, b *nativeBinding) bool {
+	r := f.r
+	if r.depth >= r.vm.limits.MaxDepth {
+		return false
+	}
+	unit := int64(32)
+	if q.append {
+		unit += 128
+	}
+	cost := q.cost + 1
+	n := min(int64(len(a.items))-it.n, r.memory/unit, r.steps/cost)
+	if n < 4 || r.steps&255 <= cost {
+		return false
+	}
+	var out *array
+	if q.append {
+		out, n = r.reservePacked(dst, n)
+		if n == 0 || out == a {
+			return false
+		}
+	}
+	for n > 0 {
+		pair := &a.items[it.n]
+		if pair.Value.kind != KindInt || r.steps&255 <= cost {
+			return false
+		}
+		commitEach(f, site, it, val, key, pair, 1)
+		// Moves, argument load, and CALL. The native entry charges itself.
+		r.steps -= q.cost - 3
+		r.alloc(32)
+		f.line = q.call.line
+		v := r.nativeInt(b.intUnary, pair.Value.n)
+		if out != nil {
+			r.alloc(128)
+			out.append(v)
+		} else {
+			*dst = addInt(dst.n, v.n)
+		}
+		r.steps -= 3 // update, jump, and the next iterator check
+		n--
+		if !q.append && dst.kind != KindInt {
+			return false
+		}
+	}
+	return it.n == int64(len(a.items))
+}
+
+// Fuse just the moves and the load preceding one generic Go call.
+// Never cache a destination across a callback. It may reenter PHP,
+// change the loop variables, or replace the array being appended to.
+// The caller resumes at the original UPDATE or APPEND instruction.
+func (q *eachLoop) callHost(f *frame, site *iterSite, it *Value, exit int, host *nativeBinding) bool {
+	r, s := f.r, f.slots
+	items, ok := it.data.(*array)
+	if !ok || it.n >= int64(len(items.items)) || r.steps&255 <= q.cost {
+		return false
+	}
+	if !f.next(site, it) {
+		return false
+	}
+	if q.key >= 0 {
+		*s[q.key].target() = s[site.key]
+	}
+	*s[q.val].target() = s[site.val].share()
+	ins := &f.fn.code[exit-3]
+	target := ins.aux.(*callSite)
+	s[target.args[0].src] = s[q.val].read().share()
+	r.steps -= q.cost - 3
+	f.line = ins.line
+	s[ins.a] = r.native(host, f.arguments(target))
+	return true
+}

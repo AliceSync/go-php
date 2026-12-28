@@ -1,0 +1,6 @@
+SHA-256  Ubuntu archive
+1649aa71c45b047feda5b9ca303c94799bdba5befa5c9de9735cbfc59c3ef93f  https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-15/cpp-15-x86-64-linux-gnu_15.2.0-16ubuntu1_amd64.deb
+df0e5375c9e981b18e396c2e9ec1e359f226576a9b94a311bf07603f3ca6023a  https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-15/gcc-15-x86-64-linux-gnu_15.2.0-16ubuntu1_amd64.deb
+292eafc54c6cb528263d7f3600c5d6f3df7314440c13b1fa8ab7e0c7401f026a  https://archive.ubuntu.com/ubuntu/pool/main/a/argon2/libargon2-1_0~20190702+dfsg-5_amd64.deb
+32fa5bde1891f46fd4f422e466c863fb78e834b634e1aa08211c8eea68870af5  https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-15/libgcc-15-dev_15.2.0-16ubuntu1_amd64.deb
+54e76ddde902ab8813250aeca599e2b757abee94d9a6d3e3805490e103137e2a  https://security.ubuntu.com/ubuntu/pool/main/p/php8.5/php8.5-cli_8.5.4-0ubuntu1.9_amd64.deb

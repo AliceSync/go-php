@@ -1,0 +1,606 @@
+package php
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// Limits apply per top-level execution, including module and generator APIs. Zero selects
+// the default for that field. MaxMemory is a cumulative allocation budget,
+// not an OS-enforced heap cap. Native Go functions must impose their own limits.
+type Limits struct {
+	// Timeout bounds a top-level execution, including nested calls. Zero uses only the supplied context.
+	Timeout   time.Duration
+	MaxSteps  int64
+	MaxDepth  int
+	MaxMemory int64
+	MaxOutput int64
+	MaxArray  int
+}
+
+func DefaultLimits() Limits {
+	return Limits{
+		MaxSteps: 10_000_000, MaxDepth: 256, MaxMemory: 64 << 20, MaxOutput: 1 << 20, MaxArray: 250000,
+	}
+}
+
+type Option func(*VM)
+
+func WithLimits(l Limits) Option {
+	return func(v *VM) {
+		if l.Timeout > 0 {
+			v.limits.Timeout = l.Timeout
+		}
+		if l.MaxSteps > 0 {
+			v.limits.MaxSteps = l.MaxSteps
+		}
+		if l.MaxDepth > 0 {
+			v.limits.MaxDepth = min(1024, l.MaxDepth)
+		}
+		if l.MaxMemory > 0 {
+			v.limits.MaxMemory = l.MaxMemory
+		}
+		if l.MaxOutput > 0 {
+			v.limits.MaxOutput = l.MaxOutput
+		}
+		if l.MaxArray > 0 {
+			v.limits.MaxArray = l.MaxArray
+		}
+	}
+}
+
+// WithOutput receives echo and print output. By default it is discarded.
+func WithOutput(w io.Writer) Option {
+	return func(v *VM) {
+		if w != nil {
+			v.out = w
+		}
+	}
+}
+
+type owner struct{ marker byte }
+type staticKey struct {
+	fn         *function
+	slot       int
+	ownerClass *class
+}
+
+// VM is a persistent, single-session interpreter. Use New to construct it.
+// Do not copy it or access it from multiple goroutines. A busy VM rejects
+// reentrant calls. Use the Call passed to a native function for reentry.
+type VM struct {
+	lastFn      *function // most recently resolved PHP function, never a caller-provided string
+	projections []projection
+	orderBuf    []fieldPair
+	memoBuf     *recursionCache
+	modules     *Modules
+	included    map[string]bool
+	last        Stats
+	state       run
+	busy        atomic.Bool
+	noFast      bool
+	id          *owner
+	limits      Limits
+	out         io.Writer
+	globals     globalTable
+	consts      map[string]Value
+	funcs       map[string]*function
+	native      map[string]*nativeBinding
+	classes     map[string]*class
+	statics     map[staticKey]*Value
+	scratch     []*frame
+	sortBuf     []int64
+	spare       *array
+}
+
+func New(options ...Option) *VM {
+	vm := &VM{id: &owner{}, limits: DefaultLimits(), out: io.Discard}
+	for _, opt := range options {
+		opt(vm)
+	}
+	return vm
+}
+
+// Delay empty table allocation until the first declaration of each kind.
+func table[K comparable, V any](p *map[K]V) map[K]V {
+	if *p == nil {
+		*p = make(map[K]V)
+	}
+	return *p
+}
+
+// Many embedded programs need only one global (the host-supplied input).
+// Keep that binding inline, but never put the referenced cell in the VM:
+// closures, arrays and objects can retain the cell after a session ends.
+type globalTable struct {
+	first   string
+	binding Value
+	more    map[string]Value
+}
+
+func (g *globalTable) lookup(name string) Value {
+	if name == g.first {
+		return g.binding
+	}
+	return g.more[name]
+}
+func (g *globalTable) bind(name string, ref Value) {
+	if g.binding.kind != kindRef || name == g.first {
+		g.first, g.binding = name, ref
+		return
+	}
+	table(&g.more)[name] = ref
+}
+func (vm *VM) global(name string) Value {
+	p := vm.globals.lookup(name)
+	if p.kind != kindRef {
+		p = Value{kind: kindRef, data: &Value{kind: kindUndefined}}
+		vm.globals.bind(name, p)
+	}
+	return p
+}
+func (vm *VM) define(name string, v Value) {
+	if _, ok := builtinConstants[name]; ok {
+		fail("Error", "constant %s already defined", name)
+	}
+	if _, ok := vm.consts[name]; ok {
+		fail("Error", "constant %s already defined", name)
+	}
+	table(&vm.consts)[name] = v.share()
+}
+func (vm *VM) function(f *function) {
+	n := lower(f.name)
+	if vm.native[n] != nil || vm.funcs[n] != nil || builtins[n] != nil {
+		fail("Error", "function %s already defined", f.name)
+	}
+	table(&vm.funcs)[n] = f
+}
+func (vm *VM) acquire() bool { return vm.busy.CompareAndSwap(false, true) }
+func (vm *VM) release()      { vm.busy.Store(false) }
+
+// Set stores a Go or PHP value as a global. The leading $ is optional.
+func (vm *VM) Set(name string, x any) error {
+	if !vm.acquire() {
+		return ErrBusy
+	}
+	defer vm.release()
+	return vm.set(name, x)
+}
+func (vm *VM) set(name string, x any) error {
+	name = strings.TrimPrefix(name, "$")
+	if !validName(name) || name == "this" {
+		return fmt.Errorf("invalid PHP variable name %q", name)
+	}
+	v, err := FromGo(x)
+	if err != nil {
+		return err
+	}
+	if err = vm.accept(v); err != nil {
+		return err
+	}
+	binding := vm.global(name)
+	*binding.target() = v.share()
+	return nil
+}
+func (vm *VM) Get(name string) (Value, bool) {
+	if !vm.acquire() {
+		return Null(), false
+	}
+	defer vm.release()
+	return vm.get(name)
+}
+func (vm *VM) get(name string) (Value, bool) {
+	binding := vm.globals.lookup(strings.TrimPrefix(name, "$"))
+	p := binding.target()
+	if binding.kind != kindRef || p.kind == kindUndefined {
+		return Null(), false
+	}
+	return p.read().share(), true
+}
+
+// Define installs a case-sensitive scalar or array constant.
+func (vm *VM) Define(name string, x any) error {
+	if !vm.acquire() {
+		return ErrBusy
+	}
+	defer vm.release()
+	if !qualifiedName(name) {
+		return fmt.Errorf("invalid constant name")
+	}
+	if _, ok := builtinConstants[name]; ok {
+		return fmt.Errorf("reserved constant %s", name)
+	}
+	if _, ok := vm.consts[name]; ok {
+		return fmt.Errorf("duplicate constant %s", name)
+	}
+	v, err := FromGo(x)
+	if err != nil {
+		return err
+	}
+	if err = vm.accept(v); err != nil {
+		return err
+	}
+	table(&vm.consts)[name] = v.share()
+	return nil
+}
+
+// accept rejects foreign object handles, including nested ones.
+func (vm *VM) accept(v Value) error {
+	if v.kind < KindArray {
+		return nil
+	}
+	// Most calls pass a previously validated, immutable data tree.
+	if v.kind == KindArray && v.arr().fits(0, vm.limits.MaxArray) {
+		return nil
+	}
+	_, err := vm.checkValue(v, 0, make(map[*array]dataShape))
+	return err
+}
+
+func (a *array) fits(depth, limit int) bool {
+	return len(a.items) <= limit && dataShape(a.shape.Load()).fits(depth, limit)
+}
+
+// A reference cell, object, closure or back edge invalidates the proof for
+// every ancestor. Such values are rechecked on every host boundary. Store
+// only a shape, never VM/owner pointers, and only on copy-on-write arrays.
+func (vm *VM) checkValue(x Value, d int, seen map[*array]dataShape) (dataShape, error) {
+	if d > 256 {
+		return 0, fmt.Errorf("host value too deep")
+	}
+	switch x.kind {
+	case KindObject:
+		if x.obj().id != vm.id {
+			return 0, fmt.Errorf("object belongs to another VM")
+		}
+	case KindClosure:
+		if x.data.(*closure).id != vm.id {
+			return 0, fmt.Errorf("closure belongs to another VM")
+		}
+	case KindArray:
+		a := x.arr()
+		if len(a.items) > vm.limits.MaxArray {
+			return 0, fmt.Errorf("host array too large")
+		}
+		if shape := dataShape(a.shape.Load()); shape.fits(d, vm.limits.MaxArray) {
+			return shape, nil
+		}
+		if s, ok := seen[a]; ok {
+			if s != 0 && !s.fits(d, vm.limits.MaxArray) {
+				return 0, fmt.Errorf("host value too deep")
+			}
+			return s, nil
+		}
+		seen[a] = 0
+		shape := dataShape(1)
+		// A live reference traversal can attach new cells after suspension.
+		if a.byRef {
+			shape = 0
+		}
+		for i := range a.items {
+			v := a.items[i].Value
+			if v.kind < KindArray {
+				continue
+			}
+			if v.kind == kindRef && a.id != vm.id {
+				return 0, fmt.Errorf("reference belongs to another VM")
+			}
+			child, err := vm.checkValue(v.read(), d+1, seen)
+			if err != nil {
+				return 0, err
+			}
+			if v.kind == KindArray {
+				shape = shape.nested(child, len(v.arr().items))
+			} else {
+				shape = 0
+			}
+		}
+		if shape != 0 {
+			seen[a] = shape
+			if a.shared.Load() {
+				a.shape.Store(uint64(shape))
+			}
+		}
+		return shape, nil
+	}
+	return 0, nil
+}
+
+// Eval compiles and runs a snippet under one cooperative deadline.
+func (vm *VM) Eval(ctx context.Context, src string) (Value, error) {
+	return vm.execute(ctx, func(r *run) Value { return r.eval(src) })
+}
+func (r *run) eval(src string) Value {
+	p, err := CompileContext(r.ctx, src)
+	if err != nil {
+		panic(err)
+	}
+	r.poll()
+	r.link(p)
+	return r.invoke(p.main, scope{}, arguments{}, nil, true)
+}
+
+// Run executes a precompiled program with a fresh per-call budget.
+func (vm *VM) Run(ctx context.Context, p *Program) (Value, error) {
+	if p == nil || p.main == nil {
+		return Null(), fmt.Errorf("uninitialized PHP program")
+	}
+	return vm.execute(ctx, func(r *run) Value { r.link(p); return r.invoke(p.main, scope{}, arguments{}, nil, true) })
+}
+func (r *run) link(p *Program) {
+	vm := r.vm
+	// Link all declarations before running any user code. A conflict
+	// during linking must not partially register a batch in the VM.
+	if n := len(p.funcs); n != 0 {
+		r.step(int64(n))
+		r.alloc(96 * n)
+	}
+	for i, fn := range p.funcs {
+		if i&255 == 255 {
+			r.poll()
+		}
+		n := lower(fn.name)
+		if vm.native[n] != nil || vm.funcs[n] != nil || builtins[n] != nil {
+			panic(&Error{Kind: "Error", File: fn.file, Line: fn.line, Message: "function " + fn.name + " already defined"})
+		}
+	}
+	r.declareClasses(p.classes)
+	for _, fn := range p.funcs {
+		table(&vm.funcs)[lower(fn.name)] = fn
+	}
+
+}
+
+// Call invokes a registered Go function or a PHP function in this VM.
+func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, error) {
+	if !vm.acquire() {
+		return Null(), ErrBusy
+	}
+	defer vm.release()
+	// A proven integer leaf on a warmed VM cannot observe execution
+	// state, make calls, allocate PHP values, or block. Custom contexts,
+	// deadlines, coercions and insufficient budgets use full execution.
+	if len(args) > 0 && len(args) <= 3 && args[0].kind == KindInt && !vm.noFast && vm.limits.Timeout == 0 &&
+		(ctx == nil || ctx == context.Background() || ctx == context.TODO()) && len(vm.scratch) > 0 {
+		fn := vm.lastFn
+		if fn != nil && fn.name == name && (fn.leaf != nil || fn.paths != nil || fn.formula != nil) &&
+			vm.scratch[0] != nil && cap(vm.scratch[0].slots) >= fn.size && vm.limits.MaxDepth > 0 {
+			if y, cost, ok := fn.scalarResult(args, vm.limits.MaxSteps); ok {
+				vm.last = Stats{Steps: cost, PeakDepth: 1}
+				return Int(y), nil
+			}
+		}
+	}
+	return vm.executeOwned(ctx, func(r *run) Value {
+		// Keep variadic call sites on the Go stack. Native callbacks are
+		// given their own argument snapshot by invokeHost.
+		var local []Value
+		if len(args) <= len(r.argv) {
+			local = r.argv[:len(args)]
+			copy(local, args)
+		} else {
+			local = append([]Value(nil), args...)
+		}
+		a := r.hostArgs(local)
+		// Declarations cannot be replaced in a session. Only an exact
+		// spelling can reuse this pointer. Other spellings use PHP name
+		// resolution as usual. Reset discards the entry with the table.
+		if fn := vm.lastFn; fn != nil && fn.name == name && !vm.noFast {
+			return r.invokeNamed(fn, a, nil)
+		}
+		n := lower(strings.TrimPrefix(name, "\\"))
+		if c, m, ok := strings.Cut(n, "::"); ok {
+			return r.callStatic(String(c), m, a, nil)
+		}
+		if fn := vm.funcs[n]; fn != nil {
+			if !vm.noFast {
+				vm.lastFn = fn
+			}
+			return r.invokeNamed(fn, a, nil)
+		}
+		return r.builtinOrHost(n, a)
+	})
+}
+func (vm *VM) Invoke(ctx context.Context, callable Value, args ...Value) (Value, error) {
+	return vm.execute(ctx, func(r *run) Value {
+		r.validate(callable)
+		return r.callValue(callable, r.hostArgs(args), nil)
+	})
+}
+func (vm *VM) CallMethod(ctx context.Context, obj Value, name string, args ...Value) (Value, error) {
+	return vm.execute(ctx, func(r *run) Value {
+		r.validate(obj)
+		return r.callMethod(obj, name, r.hostArgs(args), nil)
+	})
+}
+
+// NewObject instantiates a loaded PHP class and runs its constructor.
+func (vm *VM) NewObject(ctx context.Context, name string, args ...Value) (Value, error) {
+	return vm.execute(ctx, func(r *run) Value { return r.newObject(r.resolve(String(name), nil), r.hostArgs(args), nil) })
+}
+func (vm *VM) execute(ctx context.Context, fn func(*run) Value) (v Value, err error) {
+	if !vm.acquire() {
+		return Null(), ErrBusy
+	}
+	defer vm.release()
+	return vm.executeOwned(ctx, fn)
+}
+
+// The caller holds the single-session guard for the whole invocation.
+func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value) (v Value, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d := vm.limits.Timeout; d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	r := &vm.state
+	deadline, _ := ctx.Deadline()
+	*r = run{vm: vm, ctx: ctx, deadline: deadline, steps: vm.limits.MaxSteps, memory: vm.limits.MaxMemory, remaining: vm.limits.MaxOutput}
+	defer func() {
+		vm.last = Stats{Steps: vm.limits.MaxSteps - max(0, r.steps), PeakDepth: r.peak, MemoryCharged: vm.limits.MaxMemory - r.memory, OutputBytes: vm.limits.MaxOutput - r.remaining, ModulesLoaded: r.loaded}
+		*r = run{}
+		if x := recover(); x != nil {
+			v = Null()
+			err = caught(x)
+		}
+	}()
+	r.poll()
+	v = fn(r).share()
+	r.poll()
+	return v, nil
+}
+
+type run struct {
+	concatBuf                strings.Builder
+	columns                  [16]uint8
+	fixed                    [5]constantEntry
+	argv                     [3]Value
+	memo                     *function
+	frameBytes               int64
+	deadline                 time.Time
+	active                   *Call
+	nativeArgs               callbackRefs
+	peak, loaded             int
+	hooks                    map[magicKey]bool
+	vm                       *VM
+	ctx                      context.Context
+	steps, memory, remaining int64
+	depth                    int
+	regions                  int
+	current                  *frame
+	aborted                  *Error
+}
+
+func (r *run) poll() {
+	if r.aborted != nil {
+		panic(r.aborted)
+	}
+	checkContext(r.ctx, r.deadline)
+}
+
+// Checking the absolute deadline also works if a CPU-bound execution has
+// not yielded a processor to the goroutine responsible for the context timer.
+func checkContext(ctx context.Context, deadline time.Time) {
+	err := ctx.Err()
+	if err == nil && !deadline.IsZero() && !time.Now().Before(deadline) {
+		err = context.DeadlineExceeded
+	}
+	if err != nil {
+		panic(&Error{Kind: "Cancelled", Message: err.Error(), Cause: err})
+	}
+}
+func (r *run) step(n int64) {
+	old := r.steps
+	r.steps -= n
+	if r.steps < 0 {
+		limit("instruction budget exceeded")
+	}
+	if old>>8 != r.steps>>8 {
+		r.poll()
+	}
+}
+func (r *run) alloc(n int) {
+	if n < 0 || int64(n) > r.memory {
+		limit("allocation budget exceeded")
+	}
+	r.memory -= int64(n)
+}
+func (r *run) entries(n int) {
+	if n > r.vm.limits.MaxArray {
+		limit("array size exceeded")
+	}
+	r.alloc(128*n + 64)
+}
+func (r *run) grow(a *array, k key) {
+	if _, exists := a.find(k); !exists {
+		if len(a.items) >= r.vm.limits.MaxArray {
+			limit("array size exceeded")
+		}
+		r.alloc(128)
+	}
+}
+func (r *run) validate(v Value) {
+	if err := r.vm.accept(v); err != nil {
+		fail("TypeError", "%v", err)
+	}
+}
+func (r *run) output(s string) {
+	if int64(len(s)) > r.remaining {
+		limit("output limit exceeded")
+	}
+	r.remaining -= int64(len(s))
+	n, err := io.WriteString(r.vm.out, s)
+	if err == nil && n != len(s) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		panic(&Error{Kind: "OutputError", Message: err.Error(), Cause: err})
+	}
+}
+
+// Reset discards all PHP declarations, globals, constants and cached frames.
+// Go function bindings, limits and output configuration are preserved. Old
+// object and closure handles must not be passed to the reset VM.
+func (vm *VM) Reset() error {
+	if !vm.acquire() {
+		return ErrBusy
+	}
+	defer vm.release()
+	vm.included = nil
+	vm.last = Stats{}
+	vm.id = &owner{}
+	vm.globals = globalTable{}
+	vm.consts = nil
+	vm.funcs = nil
+	vm.classes = nil
+	vm.statics = nil
+	vm.scratch = nil
+	vm.sortBuf = nil
+	vm.spare = nil
+	vm.memoBuf = nil
+	vm.projections = nil
+	vm.orderBuf = nil
+	vm.lastFn = nil
+	return nil
+}
+
+// Stats describes the most recent top-level execution, including failed runs.
+// Steps includes estimated work for bulk operations. MemoryCharged measures
+// interpreter budget usage, not Go heap bytes.
+type Stats struct {
+	Steps         int64
+	PeakDepth     int
+	MemoryCharged int64
+	OutputBytes   int64
+	ModulesLoaded int
+}
+
+// LastStats returns counters when no call is in progress.
+func (vm *VM) LastStats() (Stats, error) {
+	if !vm.acquire() {
+		return Stats{}, ErrBusy
+	}
+	defer vm.release()
+	return vm.last, nil
+}
+
+// WithTimeout sets a cooperative wall-clock deadline for each execution.
+func WithTimeout(d time.Duration) Option { return WithLimits(Limits{Timeout: d}) }
+func (r *run) checkDepth() {
+	if r.depth >= r.vm.limits.MaxDepth {
+		limit("maximum call depth exceeded")
+	}
+}
+func (r *run) enter() {
+	r.depth++
+	if r.depth > r.peak {
+		r.peak = r.depth
+	}
+}

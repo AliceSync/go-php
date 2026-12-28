@@ -1,0 +1,542 @@
+package php
+
+import (
+	"fmt"
+	"strings"
+)
+
+type arguments struct {
+	values []Value
+	meta   []callArg
+	caller *frame
+}
+
+func (r *run) hostArgs(args []Value) arguments {
+	a := arguments{values: args}
+	for _, v := range args {
+		r.validate(v)
+		v.share()
+	}
+	return a
+}
+func (f *frame) arguments(site *callSite) arguments {
+	a := arguments{caller: f, meta: site.args}
+	if len(site.args) == 0 {
+		return a
+	}
+	r := f.r
+	r.alloc(len(site.args) * 32)
+	// Non-spread arguments commonly occupy adjacent temporaries. They
+	// are read-only for the duration of the call. Host callbacks receive
+	// their own copy and cannot modify or retain a VM register.
+	base := site.args[0].src
+	contiguous := true
+	for i, arg := range site.args {
+		if arg.spread || arg.src != base+i {
+			contiguous = false
+			break
+		}
+	}
+	if contiguous {
+		end := base + len(site.args)
+		a.values = f.slots[base:end:end]
+		return a
+	}
+	a.values = make([]Value, 0, len(site.args))
+	expanded := false
+	for i, arg := range site.args {
+		v := f.slots[arg.src]
+		if !arg.spread {
+			a.values = append(a.values, v)
+			if expanded {
+				a.meta = append(a.meta, arg)
+			}
+			continue
+		}
+		if v.kind != KindArray {
+			fail("TypeError", "argument unpack requires array")
+		}
+		if !expanded {
+			a.meta = append([]callArg{}, site.args[:i]...)
+			expanded = true
+		}
+		r.alloc((v.Len() + 1) * 112)
+		for _, p := range v.arr().items {
+			m := callArg{}
+			if p.Key.kind == KindString {
+				m.name = p.Key.str()
+			}
+			a.meta = append(a.meta, m)
+			a.values = append(a.values, p.Value.read().share())
+		}
+	}
+	return a
+}
+func (a arguments) ref(i int) *place {
+	if a.caller == nil || i >= len(a.meta) || a.meta[i].ref == nil {
+		fail("Error", "argument %d must be passed by reference", i+1)
+	}
+	return a.meta[i].ref
+}
+func (a arguments) name(i int) string {
+	if i < len(a.meta) {
+		return a.meta[i].name
+	}
+	return ""
+}
+
+// Two expressions often leave their results in nonadjacent registers.
+// A typed, fixed-arity callback can take copies of the two integers
+// without materializing an argument slice. Preserve callback accounting
+// and cancellation on both sides of the Go call.
+func (f *frame) integerPair(site *callSite) (Value, bool) {
+	a, b := site.args[0], site.args[1]
+	if a.spread || b.spread || a.name != "" || b.name != "" || site.dynamic >= 0 || site.firstClass {
+		return Null(), false
+	}
+	r := f.r
+	fn := r.vm.native[site.name]
+	if fn == nil || fn.intPair == nil || r.vm.funcs[site.name] != nil {
+		return Null(), false
+	}
+	x, y := f.slots[a.src], f.slots[b.src]
+	if x.kind != KindInt || y.kind != KindInt {
+		return Null(), false
+	}
+	r.alloc(64)
+	prev := r.beginNative()
+	defer r.endNative(prev)
+	z := protectedPair(fn.intPair, x.n, y.n)
+	r.poll()
+	return Int(z), true
+}
+func (f *frame) call(site *callSite) Value {
+	r := f.r
+	if len(site.args) == 2 && site.op == "call" && r.vm.native != nil && !r.vm.noFast {
+		if v, ok := f.integerPair(site); ok {
+			return v
+		}
+	}
+	a := f.arguments(site)
+	name := site.name
+	if site.dynamic >= 0 {
+		name = r.text(f.slots[site.dynamic])
+	}
+	if site.firstClass {
+		return f.firstClass(site, name)
+	}
+	switch site.op {
+	case "call":
+		if site.fallback != "" && r.vm.funcs[name] == nil && r.vm.native[name] == nil {
+			name = site.fallback
+		}
+		return r.named(name, a, f)
+	case "dynamic":
+		return r.callValue(f.slots[site.target], a, f)
+	case "new":
+		return r.newObject(r.resolve(f.slots[site.target], f), a, f)
+	case "::":
+		return r.callStatic(f.slots[site.target], name, a, f)
+	default:
+		return r.callMethod(f.slots[site.target], name, a, f)
+	}
+}
+func (r *run) invokeNamed(fn *function, a arguments, f *frame) Value {
+	if !r.vm.noFast {
+		if fn.recursive {
+			return r.recursive(fn, a, f)
+		}
+		if fn.leaf != nil || fn.paths != nil || fn.formula != nil {
+			if v, ok := r.fastLeaf(fn, a); ok {
+				return v
+			}
+		}
+	}
+	return r.invoke(fn, scope{}, a, f, false)
+}
+
+func (r *run) named(name string, a arguments, f *frame) Value {
+	if fn := r.vm.funcs[name]; fn != nil {
+		return r.invokeNamed(fn, a, f)
+	}
+	return r.builtinOrHost(name, a)
+}
+func (r *run) builtinOrHost(name string, a arguments) Value {
+	for _, m := range a.meta {
+		if m.name != "" {
+			fail("Error", "named arguments require a PHP function")
+		}
+	}
+	if fn := r.vm.native[name]; fn != nil {
+		return r.native(fn, a)
+	}
+	if fn := builtins[name]; fn != nil {
+		return fn(r, name, a)
+	}
+	fail("Error", "undefined function %s()", name)
+	return Null()
+}
+func instanceMethod(c *class, name string, f *frame) *field {
+	if caller := parentScope(f); caller != nil && c.derives(caller) {
+		if private := caller.methods[name]; private != nil && private.access == "private" {
+			return private
+		}
+	}
+	return c.method(name)
+}
+func (r *run) callMethod(v Value, name string, a arguments, f *frame) Value {
+	if v.kind != KindObject {
+		fail("Error", "method %s on %s", name, v.kind)
+	}
+	raw := name
+	name = lower(name)
+	o := v.obj()
+	c := o.class
+	if o.gen != nil {
+		return r.generatorMethod(o.gen, name, a)
+	}
+	if c.enumMethod(name) {
+		return r.enumCall(c, name, a, f)
+	}
+	m := instanceMethod(c, name, f)
+	if (m == nil || !visible(m, f)) && name != "__call" {
+		if hook := c.method("__call"); hook != nil {
+			return r.overload(hook, scope{self: v, class: hook.owner, called: c}, raw, a, f)
+		}
+	}
+	if m == nil && c.throwable {
+		switch name {
+		case "getmessage":
+			return String(o.message)
+		case "getcode":
+			return Int(o.code)
+		}
+	}
+	if m == nil {
+		fail("Error", "undefined method %s::%s", c.name, name)
+	}
+	checkAccess(m, f)
+	if m.static {
+		v = Null()
+	} else if !r.vm.noFast && m.method != nil && m.method.mutation != nil {
+		if result, ok := r.mutate(m, o, a); ok {
+			return result
+		}
+	}
+	return r.invoke(m.method, scope{self: v, class: m.owner, called: c}, a, f, false)
+}
+func (r *run) callStatic(v Value, name string, a arguments, f *frame) Value {
+	c := r.resolve(v, f)
+	raw := name
+	name = lower(name)
+	if c.enumMethod(name) {
+		return r.enumCall(c, name, a, f)
+	}
+	m := c.method(name)
+	if (m == nil || !visible(m, f)) && name != "__callstatic" {
+		if hook := c.method("__callstatic"); hook != nil {
+			return r.overload(hook, scope{class: hook.owner, called: c}, raw, a, f)
+		}
+	}
+	if m == nil && c.throwable && f != nil && f.self.kind == KindObject && name == "__construct" {
+		if len(a.values) > 0 {
+			f.self.obj().message = r.text(a.values[0])
+		}
+		if len(a.values) > 1 {
+			f.self.obj().code = a.values[1].Int()
+		}
+		return Null()
+	}
+	if m == nil {
+		fail("Error", "undefined method %s::%s", c.name, name)
+	}
+	checkAccess(m, f)
+	sc := scope{class: m.owner, called: c}
+	if f != nil && v.kind == KindString && (lower(v.str()) == "self" || lower(v.str()) == "parent") {
+		sc.called = f.called
+	}
+	if !m.static {
+		if f == nil || f.self.kind != KindObject || !f.self.obj().class.derives(c) {
+			fail("Error", "non-static method %s::%s", c.name, name)
+		}
+		sc.self = f.self
+	}
+	return r.invoke(m.method, sc, a, f, false)
+}
+func (r *run) callable(v Value) bool {
+	switch v.kind {
+	case KindClosure:
+		return true
+	case KindObject:
+		return v.obj().class.method("__invoke") != nil
+	case KindString:
+		n := lower(strings.TrimPrefix(v.str(), "\\"))
+		if c, m, ok := strings.Cut(n, "::"); ok {
+			cl := r.vm.classNamed(c)
+			if cl == nil {
+				return false
+			}
+			if cl.enumMethod(m) {
+				return true
+			}
+			fn := cl.method(m)
+			return fn != nil && fn.static && fn.access == "public"
+		}
+		return r.vm.funcs[n] != nil || r.vm.native[n] != nil || builtins[n] != nil
+	case KindArray:
+		if v.Len() != 2 {
+			return false
+		}
+		x, _ := v.Lookup(Int(0))
+		m, _ := v.Lookup(Int(1))
+		if m.kind != KindString {
+			return false
+		}
+		if x.kind == KindObject {
+			if x.obj().gen != nil {
+				return generatorMethodName(lower(m.str()))
+			}
+			return x.obj().class.method(lower(m.str())) != nil
+		}
+		if x.kind == KindString {
+			return r.callable(String(x.str() + "::" + m.str()))
+		}
+	}
+	return false
+}
+func (r *run) callValue(v Value, a arguments, f *frame) Value {
+	switch v.kind {
+	case KindString:
+		n := lower(strings.TrimPrefix(v.str(), "\\"))
+		if c, m, ok := strings.Cut(n, "::"); ok {
+			return r.callStatic(String(c), m, a, f)
+		}
+		return r.named(n, a, f)
+	case KindClosure:
+		cl := v.data.(*closure)
+		if !cl.target.IsNull() {
+			bound := &frame{fn: cl.fn, r: r, scope: cl.scope}
+			return r.callValue(cl.target, a, bound)
+		}
+		sc := cl.scope
+		sc.closure = cl
+		return r.invoke(cl.fn, sc, a, f, false)
+	case KindObject:
+		return r.callMethod(v, "__invoke", a, f)
+	case KindArray:
+		if v.Len() == 2 {
+			x, _ := v.Lookup(Int(0))
+			m, _ := v.Lookup(Int(1))
+			if m.kind == KindString {
+				if x.kind == KindObject {
+					return r.callMethod(x, m.str(), a, f)
+				}
+				if x.kind == KindString {
+					return r.callStatic(x, m.str(), a, f)
+				}
+			}
+		}
+	}
+	fail("TypeError", "value is not callable")
+	return Null()
+}
+
+func (f *frame) bindArgs(a arguments) {
+	params := f.fn.params
+	if len(params) > 8 || len(a.values) > 8 {
+		f.r.step(int64(len(params) + len(a.values)))
+	}
+	if len(params) == 0 && len(a.meta) == 0 {
+		return
+	}
+	if f.fn.positional && len(params) == len(a.values) && !f.r.vm.noFast {
+		plain := true
+		for i := range a.meta {
+			if a.meta[i].name != "" {
+				plain = false
+				break
+			}
+		}
+		if plain {
+			for i, p := range params {
+				f.slots[p.slot] = a.values[i].share()
+			}
+			return
+		}
+	}
+	for _, p := range params {
+		f.slots[p.slot] = Value{kind: kindUndefined}
+	}
+	var variadic *array
+	n := len(params)
+	if n > 0 && params[n-1].variadic {
+		n--
+		f.r.entries(max(0, len(a.values)-n))
+		arr := makeArray(max(0, len(a.values)-n))
+		variadic = arr.arr()
+		f.slots[params[n].slot] = arr
+	}
+	named := false
+	for i, v := range a.values {
+		idx := i
+		name := a.name(i)
+		if name != "" {
+			named = true
+			idx = n
+			if f.fn.paramIndex != nil {
+				if j, ok := f.fn.paramIndex[name]; ok {
+					idx = j
+				}
+			} else {
+				for j := 0; j < n; j++ {
+					if params[j].name == name {
+						idx = j
+						break
+					}
+				}
+			}
+		} else if named {
+			fail("Error", "positional argument after named argument")
+		}
+		if idx >= n {
+			if variadic != nil {
+				if len(variadic.items) >= f.r.vm.limits.MaxArray {
+					limit("variadic arguments exceed array size")
+				}
+				if name != "" {
+					k := key{text: true, s: name}
+					if _, ok := variadic.find(k); ok {
+						fail("Error", "duplicate named argument")
+					}
+					variadic.put(k, v.share())
+				} else {
+					variadic.append(v.share())
+				}
+			} else if name != "" {
+				fail("Error", "unknown named argument $%s", name)
+			}
+			continue
+		}
+		p := params[idx]
+		if f.slots[p.slot].kind != kindUndefined {
+			fail("Error", "duplicate argument $%s", p.name)
+		}
+		if p.ref {
+			l := a.ref(i)
+			f.slots[p.slot] = a.caller.ref(l)
+		} else {
+			f.slots[p.slot] = v.share()
+		}
+	}
+	for _, p := range params {
+		if !p.optional && f.slots[p.slot].kind == kindUndefined {
+			fail("ArgumentCountError", "missing argument $%s for %s()", p.name, f.fn.name)
+		}
+	}
+}
+
+func (f *frame) makeClosure(site *closureSite) Value {
+	f.r.alloc(160 + len(site.slots)*32)
+	cl := &closure{id: f.r.vm.id, fn: site.fn, scope: f.scope, captured: make([]Value, len(site.slots))}
+	cl.scope.closure = nil
+	if site.static {
+		cl.scope.self = Null()
+	}
+	for i, slot := range site.slots {
+		if site.fn.captures[i].ref {
+			cl.captured[i] = reference(&f.slots[slot])
+		} else {
+			cl.captured[i] = f.slots[slot].read().share()
+		}
+	}
+	return Value{kind: KindClosure, data: cl}
+}
+func (f *frame) constant(n string) Value {
+	switch lower(n) {
+	case "__function__":
+		if f.fn.name == "{main}" {
+			return String("")
+		}
+		if f.fn.name == "" {
+			return String("{closure}")
+		}
+		return String(f.fn.name)
+	case "__class__":
+		if f.class != nil {
+			return String(f.class.name)
+		}
+		return String("")
+	case "__method__":
+		if f.class != nil {
+			return String(f.class.name + "::" + f.fn.name)
+		}
+		return f.constant("__FUNCTION__")
+	case "__file__":
+		return String(f.fn.file)
+	case "__dir__":
+		if i := strings.LastIndexByte(f.fn.file, '/'); i >= 0 {
+			return String(f.fn.file[:i])
+		}
+		return String(".")
+	}
+	if v, ok := f.r.vm.consts[n]; ok {
+		return v.share()
+	}
+	if v, ok := builtinConstants[n]; ok {
+		return v
+	}
+	fail("Error", "undefined constant %s", n)
+	return Null()
+}
+func (r *run) debugName(f *frame) string {
+	if f.class != nil {
+		return fmt.Sprintf("%s::%s", f.class.name, f.fn.name)
+	}
+	return f.fn.name
+}
+
+func (f *frame) firstClass(site *callSite, name string) Value {
+	name = lower(name)
+	r := f.r
+	var target Value
+	switch site.op {
+	case "call":
+		if site.fallback != "" && r.vm.funcs[name] == nil && r.vm.native[name] == nil {
+			name = site.fallback
+		}
+		target = String(name)
+	case "dynamic":
+		target = f.slots[site.target]
+		if target.kind == KindClosure {
+			return target
+		}
+	case "::":
+		c := r.resolve(f.slots[site.target], f)
+		m := c.method(name)
+		if !c.enumMethod(name) {
+			if m == nil || !m.static {
+				fail("Error", "invalid static callable %s", name)
+			}
+			checkAccess(m, f)
+		}
+		target = List(String(c.name), String(name))
+	case "->":
+		obj := f.slots[site.target]
+		if obj.kind != KindObject {
+			fail("Error", "callable requires object")
+		}
+		m := obj.obj().class.method(name)
+		if m == nil {
+			fail("Error", "undefined method %s", name)
+		}
+		checkAccess(m, f)
+		target = List(obj, String(name))
+	default:
+		fail("Error", "invalid first-class callable")
+	}
+	if (site.op == "call" || site.op == "dynamic") && !r.callable(target) {
+		fail("Error", "invalid callable")
+	}
+	r.alloc(320)
+	return Value{kind: KindClosure, data: &closure{target: target.share(), id: r.vm.id, fn: f.fn, scope: f.scope}}
+}

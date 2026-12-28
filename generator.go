@@ -1,0 +1,473 @@
+package php
+
+import (
+	"context"
+	"strings"
+)
+
+// A suspended generator owns a frame, but never a Go stack, goroutine, or
+// execution context. Each resume borrows the current execution's budget.
+const (
+	genNew = iota
+	genRunning
+	genPaused
+	genDone
+)
+const (
+	genSuspend  = -2
+	genContinue = -3
+)
+
+type generator struct {
+	f                  *frame
+	pc, recv           int
+	status             int
+	last               int64
+	yielded            int
+	key, value, result Value
+	success, closing   bool
+	delegate           *delegation
+	handlers           []genHandler
+}
+type delegation struct {
+	dst, index int
+	array      *array
+	child      *generator
+}
+type genHandler struct {
+	block        *tryBlock
+	region       span
+	catch, final bool
+	next         int
+	err          *Error
+	result       Value
+}
+
+func (r *run) makeGenerator(f *frame) Value {
+	// Parameter validation and default values take effect at call time.
+	f.exec(0, f.fn.bodyStart)
+	r.alloc(448 + 32*len(f.slots))
+	// A built-in generator has no dynamic properties. Keep its identity
+	// and cursor together, separately from the frame released on close.
+	r.alloc(192)
+	inst := new(struct {
+		obj object
+		gen generator
+	})
+	g := &inst.gen
+	inst.obj = object{class: r.vm.classNamed("generator"), id: r.vm.id, gen: g}
+	saved := suspendFrame(f)
+	*g = generator{f: saved, pc: f.fn.bodyStart, recv: -1, last: -1}
+	saved.gen = g
+	return Value{kind: KindObject, data: &inst.obj}
+}
+
+// For short frames the local slots have exactly the frame's lifetime. Never
+// pool a suspended frame or keep its slots attached to the finished object.
+func suspendFrame(f *frame) *frame {
+	n := len(f.slots)
+	var saved *frame
+	var slots []Value
+	switch {
+	case n <= 8:
+		x := new(struct {
+			frame
+			buf [8]Value
+		})
+		saved, slots = &x.frame, x.buf[:n]
+	case n <= 14:
+		x := new(struct {
+			frame
+			buf [14]Value
+		})
+		saved, slots = &x.frame, x.buf[:n]
+	default:
+		saved, slots = new(frame), make([]Value, n)
+	}
+	*saved = *f
+	copy(slots, f.slots)
+	saved.slots, saved.r = slots, nil
+	return saved
+}
+
+func (g *generator) emit(pc, dst, key, val int, private bool) {
+	if g.closing {
+		fail("Error", "cannot yield while closing a generator")
+	}
+	g.pc, g.recv = pc, dst
+	if key >= 0 {
+		g.key = g.f.slots[key].share()
+		if g.key.kind == KindInt && g.key.n > g.last {
+			g.last = g.key.n
+		}
+	} else {
+		g.last++
+		g.key = Int(g.last)
+	}
+	g.value = Null()
+	if val >= 0 {
+		g.value = g.f.slots[val]
+		if !private {
+			g.value = g.value.share()
+		}
+	}
+}
+func (g *generator) delegateTo(pc, dst int, src Value) {
+	if g.closing {
+		fail("Error", "cannot yield from while closing a generator")
+	}
+	g.f.r.alloc(48)
+	d := &delegation{dst: dst}
+	switch {
+	case src.kind == KindArray:
+		d.array = src.share().arr()
+	case src.kind == KindObject && src.obj().gen != nil:
+		d.child = src.obj().gen
+		if d.child.status == genDone {
+			fail("Error", "cannot yield from a closed generator")
+		}
+	default:
+		fail("Error", "yield from requires an array or a Generator")
+	}
+	g.pc, g.recv, g.delegate = pc, -1, d
+}
+
+// Forward each send/throw to the active child. Array delegation ignores
+// send values and preserves the source's keys, including integer keys.
+func (g *generator) forward(sent Value, injected *Error) bool {
+	d := g.delegate
+	r := g.f.r
+	if child := d.child; child != nil {
+		if d.index != 0 || child.status == genNew || child.status == genRunning {
+			r.resume(child, sent, injected, false)
+		}
+		if child.status == genPaused {
+			d.index++
+			g.key, g.value = child.key.share(), child.value.share()
+			return true
+		}
+		if !child.success {
+			fail("Error", "delegated generator did not return")
+		}
+		g.f.slots[d.dst] = child.result.share()
+	} else {
+		if injected != nil {
+			panic(injected)
+		}
+		if d.index < len(d.array.items) {
+			item := d.array.items[d.index]
+			d.index++
+			g.key, g.value = item.Key, item.Value.read().share()
+			return true
+		}
+		g.f.slots[d.dst] = Null()
+	}
+	g.delegate = nil
+	return false
+}
+func (g *generator) push(t *tryBlock) {
+	if len(g.handlers) >= 512 {
+		limit("generator exception handlers too deeply nested")
+	}
+	g.f.r.alloc(128)
+	g.handlers = append(g.handlers, genHandler{block: t, region: t.body})
+	g.pc = t.body.lo
+}
+
+// segment executes up to the next yield or exception-region boundary.
+// Fatal resource/host failures always unwind directly to the outer VM.
+func (g *generator) segment(sent Value, injected *Error) (pc int, err *Error) {
+	f := g.f
+	defer func() {
+		if x := recover(); x != nil {
+			err = caught(x)
+			if err.Line == 0 {
+				err.Line = f.line
+				err.File = f.fn.file
+			}
+			if err.fatal() {
+				panic(err)
+			}
+			g.delegate = nil
+			g.recv = -1
+		}
+	}()
+	if g.delegate != nil {
+		if g.forward(sent, injected) {
+			return genSuspend, nil
+		}
+	} else {
+		if injected != nil {
+			panic(injected)
+		}
+		if g.recv >= 0 {
+			f.slots[g.recv] = sent.share()
+			g.recv = -1
+		}
+	}
+	bounds := span{f.fn.bodyStart, len(f.fn.code)}
+	if n := len(g.handlers); n > 0 {
+		bounds = g.handlers[n-1].region
+	}
+	return f.execFrom(g.pc, bounds.lo, bounds.hi), nil
+}
+
+// Route a jump, return, or exception through outstanding catch/finally
+// regions without leaving a deferred Go call on the stack across a yield.
+func (g *generator) dispatch(pc int, err *Error) bool {
+	f := g.f
+	for len(g.handlers) > 0 {
+		i := len(g.handlers) - 1
+		h := &g.handlers[i]
+		if err == nil && pc >= h.region.lo && pc < h.region.hi {
+			g.pc = pc
+			return true
+		}
+		if err != nil && !h.catch && !h.final {
+			ex := f.r.exception(err)
+			for _, arm := range h.block.catches {
+				for _, typ := range strings.Split(arm.typ, "|") {
+					if f.r.instance(ex, typ, f) {
+						if arm.dest >= 0 {
+							*f.slots[arm.dest].target() = ex
+						}
+						h.catch = true
+						h.region = arm.span
+						g.pc = arm.lo
+						return true
+					}
+				}
+			}
+		}
+		if h.final {
+			if err == nil && pc == h.region.hi {
+				pc, err, f.result = h.next, h.err, h.result
+			}
+		} else {
+			if err == nil && pc == h.region.hi {
+				pc = h.block.end
+			}
+			if h.block.finally.hi > 0 {
+				h.next, h.err, h.result = pc, err, f.result
+				h.final = true
+				h.region = h.block.finally
+				g.pc = h.region.lo
+				return true
+			}
+		}
+		*h = genHandler{}
+		g.handlers = g.handlers[:i]
+	}
+	if err != nil {
+		panic(err)
+	}
+	if pc >= 0 && pc < len(f.fn.code) {
+		g.pc = pc
+		return true
+	}
+	if !g.closing {
+		g.success = true
+		g.result = f.result.share()
+	}
+	return false
+}
+
+// A PHP exception from a delegated cleanup must still unwind the
+// parent's finally blocks. Budget and host failures remain uncatchable.
+func (r *run) closeDelegate(child *generator) (err *Error) {
+	defer func() {
+		if x := recover(); x != nil {
+			err = caught(x)
+			if err.fatal() {
+				panic(err)
+			}
+		}
+	}()
+	r.resume(child, Null(), nil, true)
+	return nil
+}
+
+func (r *run) resume(g *generator, sent Value, injected *Error, closing bool) {
+	if g.status == genRunning {
+		fail("Error", "cannot resume an already running generator")
+	}
+	if g.status == genDone {
+		if injected != nil {
+			panic(injected)
+		}
+		return
+	}
+	r.checkDepth()
+	r.step(1)
+	r.enter()
+	f, prev := g.f, r.current
+	g.status = genRunning
+	f.r, r.current = r, f
+	defer func() {
+		f.r = nil
+		r.current = prev
+		r.depth--
+		if g.status != genPaused {
+			g.status = genDone
+			if f.fn.hasBorrows {
+				f.releaseBindings()
+			}
+			g.f, g.delegate, g.handlers = nil, nil, nil
+			g.key, g.value = Null(), Null()
+		}
+		if x := recover(); x != nil {
+			err := caught(x)
+			if err.Line == 0 {
+				err.Line = f.line
+				err.File = f.fn.file
+			}
+			panic(err)
+		}
+	}()
+	if closing {
+		g.closing = true
+		if g.recv >= 0 {
+			f.slots[g.recv] = Null()
+			g.recv = -1
+		}
+		// Unwind existing handlers without entering new catch bodies. A
+		// try/catch established inside cleanup still has its usual semantics.
+		for i := range g.handlers {
+			g.handlers[i].catch = true
+		}
+		d := g.delegate
+		g.delegate = nil
+		var closeErr *Error
+		if d != nil {
+			f.slots[d.dst] = Null()
+			if d.child != nil {
+				closeErr = r.closeDelegate(d.child)
+			}
+		}
+		if n := len(g.handlers); closeErr == nil && n > 0 && g.handlers[n-1].final {
+			// A finally may itself have suspended. Finish its tail, then
+			// unwind instead of continuing beyond the protected statement.
+			g.handlers[n-1].next = -1
+		} else if !g.dispatch(-1, closeErr) {
+			return
+		}
+	}
+	for {
+		pc, err := g.segment(sent, injected)
+		sent, injected = Null(), nil
+		if err == nil {
+			switch pc {
+			case genSuspend:
+				g.status = genPaused
+				g.yielded++
+				return
+			case genContinue:
+				continue
+			}
+		}
+		if !g.dispatch(pc, err) {
+			return
+		}
+	}
+}
+
+func (r *run) rewind(g *generator) {
+	if g.status == genNew {
+		r.resume(g, Null(), nil, false)
+		return
+	}
+	if g.status == genRunning {
+		fail("Error", "generator is already running")
+	}
+	if g.yielded > 1 || g.status == genDone && g.yielded != 0 {
+		fail("Exception", "cannot rewind an advanced generator")
+	}
+}
+func generatorMethodName(name string) bool {
+	switch lower(name) {
+	case "current", "key", "valid", "rewind", "next", "send", "throw", "getreturn":
+		return true
+	}
+	return false
+}
+func (r *run) generatorMethod(g *generator, name string, a arguments) Value {
+	if !generatorMethodName(name) {
+		fail("Error", "undefined method Generator::%s", name)
+	}
+	n := 0
+	if name == "send" || name == "throw" {
+		n = 1
+	}
+	arity(name, a, n, n)
+	if n == 1 && a.name(0) != "" && !(name == "send" && a.name(0) == "value" || name == "throw" && a.name(0) == "exception") {
+		fail("Error", "unknown named argument $%s", a.name(0))
+	}
+	if name == "throw" && (a.values[0].kind != KindObject || !a.values[0].obj().class.throwable) {
+		fail("TypeError", "Generator::throw expects a Throwable")
+	}
+	if g.status == genNew {
+		r.resume(g, Null(), nil, false)
+	}
+	switch name {
+	case "key":
+		return g.key.share()
+	case "current":
+		return g.value.share()
+	case "valid":
+		return Bool(g.status == genPaused)
+	case "rewind":
+		r.rewind(g)
+	case "next":
+		r.resume(g, Null(), nil, false)
+	case "send":
+		r.resume(g, a.values[0], nil, false)
+		return g.value.share()
+	case "throw":
+		v := a.values[0]
+		r.resume(g, Null(), &Error{Kind: v.ClassName(), Message: v.obj().message, thrown: v}, false)
+		return g.value.share()
+	case "getreturn":
+		if !g.success {
+			fail("Exception", "cannot get a return value from an incomplete generator")
+		}
+		return g.result.share()
+	}
+	return Null()
+}
+
+func (r *run) generator(v Value) *generator {
+	r.validate(v)
+	if v.kind != KindObject || v.obj().gen == nil {
+		fail("TypeError", "expected Generator")
+	}
+	return v.obj().gen
+}
+
+// Next starts a new generator or advances a paused one by one yield.
+// Each call has its own budget. Use a shared context deadline across calls
+// to limit the wall-clock time of an entire stream.
+func (vm *VM) Next(ctx context.Context, gen Value) (key, value Value, ok bool, err error) {
+	_, err = vm.execute(ctx, func(r *run) Value {
+		g := r.generator(gen)
+		r.resume(g, Null(), nil, false)
+		if g.status == genPaused {
+			key, value, ok = g.key.share(), g.value.share(), true
+		}
+		return Null()
+	})
+	if err != nil {
+		return Null(), Null(), false, err
+	}
+	return
+}
+
+// CloseGenerator closes a paused generator and its active delegate, running
+// pending finally blocks synchronously. It never starts an unstarted body.
+// The Go garbage collector will not execute PHP cleanup code.
+func (vm *VM) CloseGenerator(ctx context.Context, gen Value) error {
+	_, err := vm.execute(ctx, func(r *run) Value {
+		r.resume(r.generator(gen), Null(), nil, true)
+		return Null()
+	})
+	return err
+}

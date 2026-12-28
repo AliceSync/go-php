@@ -1,0 +1,121 @@
+# 数组顺序与 Go 传值
+
+go-php 的数组按插入顺序保存整数键和字符串键。`foreach`、`array_keys`、`array_values` 和 Go 的 `Pairs()` 按同一顺序读取。**覆盖不移位，删除后重插排在末尾。** 排序后按新的顺序遍历。
+
+[键转换](#keys) · [追加与重建](#append) · [遍历与引用](#iterate) · [Go 示例](#host) · [排序函数表](COMPATIBILITY.md#sort) · [复测方法](TESTING.md#array-checks)
+
+```php
+<?php
+$a = ['b' => 10, 2 => 20, 'a' => 30];
+$a['b'] = 99;       // 键序仍为 ['b', 2, 'a']
+unset($a[2]);
+$a[2] = 88;         // 重新插入，排到 'a' 后面
+$a[] = 100;
+return array_keys($a); // ['b', 'a', 2, 3]
+```
+
+<a id="keys"></a>
+
+## 键转换与冲突
+
+普通十进制整数字符串在 `int64` 范围内会转成整数键。键先转换，再判断是否已存在。`['8' => 'a', 'x' => 'b', 8 => 'c']` 只有两项，结果为 `[8 => 'c', 'x' => 'b']`。Go 的 `php.Array` 和 `Lookup` 也使用这套规则。
+
+| 输入键 | 存储键 |
+| --- | --- |
+| `"0"`、`"8"`、`"-8"` | 整数 `0`、`8`、`-8` |
+| `"08"`、`"+8"`、`"-0"`、`" 8"`、`"8.0"`、`"1e3"`、超出 `int64` 的十进制串 | 保持字符串 |
+| `false`、`true`、`1.9`、`-1.9` | 整数 `0`、`1`、`1`、`-1` |
+| `null` | 空字符串 `""` |
+| 数组或对象 | 写下标时抛出 `TypeError`，`php.Array` 返回错误，`Lookup` 返回 `ok=false` |
+
+缺键时直接读取返回 `null`，go-php 不输出缺键警告。`isset($a[$k])` 对缺键和已有的 `null` 都返回 `false`。要区分两者，用 `array_key_exists($k, $a)` 或 Go 的 `v.Lookup(k)`，已有的 `null` 对应 `ok=true`。
+
+PHP 自 [8.1](https://www.php.net/manual/en/migration81.deprecated.php) 起弃用会损失精度的隐式浮点转整数，自 [8.5](https://www.php.net/manual/en/migration85.deprecated.php) 起弃用 `null` 下标和传给 `array_key_exists` 的 `null` 键。go-php 仍会转换，不输出弃用提示。
+
+<a id="append"></a>
+
+## 追加、合并与比较
+
+向新数组直接追加时从 `0` 开始。`$a[]` 使用数组记录的下一个整数键，写入更大的整数键会推进该位置。`unset` 不回退追加位置，也不重排其他键。首个整数键为 `-5` 时，下一项用 `-4`，遵循 [PHP 8.3 起的规则](https://www.php.net/manual/en/language.types.array.php)。`PHP_INT_MAX` 已占用时继续追加会抛出 `Error`。
+
+**可见键值相同，下一次追加的键仍可能不同。** `array_is_list` 只看当前键是否按顺序为 `0` 到 `n-1`，空数组也为真。`array_values` 按当前顺序取值并从 `0` 重新编号。
+
+```php
+<?php
+$a = ['keep', 7 => 'drop'];
+unset($a[7]);
+$b = array_values($a);
+$same = ($a === $b);
+$a[] = 'new';
+$b[] = 'new';
+return [$same, array_keys($a), array_keys($b)]; // [true, [0, 8], [0, 1]]
+```
+
+| [数组运算](https://www.php.net/manual/en/language.operators.array.php) | 顺序和冲突处理 |
+| --- | --- |
+| `$a + $b` | 保留左侧全部键值，再按右侧顺序追加左侧没有的键，整数键不重编 |
+| `[...$a, ...$b]` | 整数键按目标数组的追加位置重新分配。重复字符串键以后面的值覆盖，保留首次位置 |
+| `$a == $b` | 键相同，对应值宽松相等即可，忽略顺序 |
+| `$a === $b` | 键序、键类型及对应值都须严格相同，不比较追加位置 |
+
+**与 PHP 的差异**
+
+- [PHP 数组展开](https://www.php.net/manual/en/language.types.array.php)也允许 `Traversable` 对象。go-php 只接受数组，`[...$generator]` 会抛出 `TypeError`。遍历生成器时，用 `$out[$k] = $v` 保留键，重复键会覆盖。用 `$out[] = $v` 可保留每次产出的值。
+- `array_keys` 只接受一个参数，`count` 只统计一层数组。没有预置 `array_merge`、`array_search`、`array_map` 或 `array_filter`。[全部内建函数](COMPATIBILITY.md#builtins)
+
+<a id="iterate"></a>
+
+## 遍历、复制与引用
+
+- 普通数组赋值后，写入时分离修改的路径。对象仍指向同一实例。显式引用可继续共享，包括经过 `array_values` 或数组展开的引用。
+- `foreach ($a as $k => $v)` 按进入循环时的普通数组遍历。循环内向原数组追加或从中删除元素，不改变这次遍历的键序。
+- `foreach ($a as $k => &$v)` 遍历可写数组。删除尚未访问的项会跳过它，追加的项可能被继续访问。每轮都追加可能耗尽预算。循环结束或 `break` 后，`$v` 仍可能引用最后访问的元素。复用变量前执行 `unset($v)`。[PHP 引用遍历说明](https://www.php.net/manual/en/control-structures.foreach.php)
+
+按引用遍历期间另存副本、重排数组或解除多重别名时，复制时机可能与 PHP 不同。涉及这些操作的脚本应单独对照验证。[已测边界](../iteration_test.go)
+
+<a id="host"></a>
+
+## 在 Go 和 PHP 之间保留顺序
+
+需要业务顺序或混合键时，给 `vm.Set` 传 `[]php.Pair`。`vm.Call` 的参数是 `php.Value`，可先用 `php.Array(pairs...)` 构建并检查错误。按[首页说明](../README.md)配置模块，运行下例。`asort` 按分数升序排列并保留键，同分的 `b` 仍在 `a` 前面。
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	php "github.com/AliceSync/go-php"
+)
+
+func main() {
+	vm := php.New()
+	scores := []php.Pair{
+		{Key: php.String("b"), Value: php.Int(10)},
+		{Key: php.Int(2), Value: php.Int(5)},
+		{Key: php.String("a"), Value: php.Int(10)},
+	}
+	if err := vm.Set("scores", scores); err != nil {
+		log.Fatal(err)
+	}
+	v, err := vm.Eval(context.Background(), `asort($scores); return $scores;`)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, p := range v.Pairs() {
+		fmt.Println(p.Key.Kind(), p.Key.String(), p.Value.Int())
+	}
+}
+```
+
+```text
+int 2 5
+string b 10
+string a 10
+```
+
+- [Go 的 map 遍历顺序未指定](https://go.dev/ref/spec#For_range)。`php.FromGo` 对字符串键的 map **先按原始字符串的字节序排序，再转换键**。例如输入键为 `"2"`、`"10"`、`"08"`，得到 `["08", 10, 2]`。稳定排序遇到相等值时保留这个顺序。
+- `v.Pairs()` 返回当前一层的有序浅拷贝，读出引用指向的值。修改返回切片不改原数组，嵌套的对象和引用仍可能共享。`php.Array(v.Pairs()...)` 从可见键重建，无法恢复已删除键留下的追加位置。后续还要追加时，直接传原来的 `php.Value` 可保留该位置。
+- Go 的 `==` 不会逐项比较两个 PHP 数组。需要 PHP 的全等语义时在脚本中使用 `===`。跨 VM 只复用由标量和数组组成、无引用的只读数据。[类型转换](USAGE.md#values) · [输入复用](PREPARED.md) · [执行限额](OPERATIONS.md#limits)

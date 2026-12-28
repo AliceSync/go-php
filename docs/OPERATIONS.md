@@ -1,0 +1,68 @@
+# 运行限制与故障处理
+
+[Go 接入](USAGE.md) · [架构与状态归属](ARCHITECTURE.md) · [部署安全](../SECURITY.md)
+
+<a id="limits"></a>
+
+## 配置限制
+
+```go
+func newSession(w io.Writer) *php.VM {
+	return php.New(
+		php.WithOutput(w),
+		php.WithLimits(php.Limits{
+			Timeout:   75 * time.Millisecond,
+			MaxSteps:  500_000,
+			MaxDepth:  64,
+			MaxMemory: 8 << 20,
+			MaxOutput: 64 << 10,
+			MaxArray:  20_000,
+		}),
+	)
+}
+```
+
+示例依赖 `io`、`time` 和 `php "github.com/AliceSync/go-php"`。只配置超时可用 `php.WithTimeout(d)`。`WithLimits` 只覆盖正值字段，其余沿用已有配置。初始值见 [`php.DefaultLimits()`](../vm.go)。
+
+| 字段 | 默认值 | 范围 |
+| --- | ---: | --- |
+| `Timeout` | 0 | 仅遵从调用者的 `context`。设置超时后取两者中较早的截止时间 |
+| `MaxSteps` | 10,000,000 | 逻辑指令与部分批量操作的工作量，包含调用、排序比较和长字符串处理等 |
+| `MaxDepth` | 256 | PHP 调用、Go 回调、模块和生成器共用，最大 1,024 |
+| `MaxMemory` | 64 MiB | 解释器对部分数组、帧、对象、字符串等的累计分配估算。无法限制进程实际堆峰值 |
+| `MaxOutput` | 1 MiB | `echo`、`print` 和模板的累计字节，丢弃时也计费 |
+| `MaxArray` | 250,000 | 单个数组的项数、部分预分配检查及 `MapInts` 的批量长度 |
+
+`MaxArray` 也限制预分配。数组字面量按语法中的项数检查，`$a + $b` 按两侧项数之和检查，即使有重复键也可能超限。`vm.Set` 先执行 `php.FromGo`，再检查各层数组宽度。宿主应在转换前限制输入总量，并检查 `Set` 返回的错误。
+
+每次顶层执行单独计量。`Run` 后另调 `Call` 会重置预算。嵌套回调、`require` 和同一次执行中的生成器恢复共用预算。`MapInts` 整批共用一次预算。Go 连续调用 `Next` 时要另用共享截止时间和总条数限制整条流。
+
+`Eval` 的截止时间包含编译。单独编译可用 `CompileContext` 或 `CompileFileContext`。单个源文件上限 1 MiB，词法单元最多 120,000 个，解析嵌套上限 256 层。宿主另需限定文件数、输入总量、并行编译数和回调分配。指令包限制见[格式说明](OPCODE.md#format)。
+
+<a id="errors"></a>
+
+## 统计与错误
+
+执行结束后调用 `stats, err := vm.LastStats()`。运行失败也有统计。`Steps`、`PeakDepth`、`MemoryCharged`、`OutputBytes` 和 `ModulesLoaded` 分别记录逻辑步数、峰值深度、累计分配计费、输出字节和模块执行数。`Reset` 后清零。`MemoryCharged` 与 Go 的 `B/op` 和进程 RSS 口径不同。
+
+用 `errors.Is` 检查错误链。`var pe *php.Error` 配合 `errors.As(err, &pe)` 可取 `Kind`、`File`、`Line` 和 `Column`。运行时通常只有行号，配置或参数错误也可能直接返回普通 Go 错误。
+
+| 判断依据 | 处理 |
+| --- | --- |
+| `php.ErrBusy` | 同一 VM 正在执行。排队或另建 VM。回调内用 `*php.Call`。`vm.Get` 忙时返回 `false` |
+| `php.ErrLimit` | 结合统计和错误位置检查步数、深度、数组、分配、输出或输入大小 |
+| `context.Canceled`、`context.DeadlineExceeded` | 停止下游工作。宿主回调和输出对象须配合取消，VM 不能中断任意 Go 代码 |
+| `ParseError`、`TypeError` 或脚本抛出的异常 | 检查文件、行号、声明及传入类型。业务判断不要依赖错误文本 |
+| `HostError`、`OutputError` | 检查 Go 回调和 `io.Writer`。普通 Go 错误保留错误链，回调 panic 会转为 `HostError` |
+| `php.ErrKeySize`、`php.ErrAuthentication` | 拒绝加载，核对密钥、用途和 AAD。禁止失败后自动读取明文 |
+| `php.ErrOpcodeVersion`、`php.ErrOpcode` | 先判断版本错误，它也匹配 `ErrOpcode`。从受信源码重新构建 |
+| `InternalError` | 停用该实例，保留脱敏后的最小复现和配置，按[报告流程](../SECURITY.md)反馈 |
+
+失败不会自动回滚 PHP 状态、已输出的内容或外部操作。可重试的业务由 Go 端管理幂等性与事务。取消或超限后不保证执行 PHP 的 `finally`，宿主资源用 Go 的 `defer` 释放。
+
+## 并发与换版
+
+1. 启动时编译或打开只读程序。在独立 VM 加载入口并校验业务样例，捕获重名、类依赖、模块路径和绑定错误。
+2. 每个独立请求使用一个 VM。设定最大并行数和队列长度。用[完整请求](SERVICE.md)测吞吐，并用[尾延迟数据](PERFORMANCE.md#gc)评估并发度。
+3. 升级时用新模块集创建新 VM。每个请求固定使用一个版本，旧请求结束后释放旧模块。新包验证失败时保留当前版本。[在线换版示例](RELOAD.md)
+4. 记录版本、错误类别、耗时和资源统计。对脚本正文、输出、路径及错误内容做脱敏。

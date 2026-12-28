@@ -1,0 +1,283 @@
+"""Validate and summarize saved benchmark CSV files. No executables run."""
+from collections import Counter, defaultdict
+import csv
+import math
+import re
+from pathlib import Path
+from statistics import median
+import sys
+
+DATA = Path(__file__).resolve().parent.parent / 'docs/bench'
+GROUPS = dict(language=3, extended=10, general=6, representative=4, validation=6,
+              mixed=8, transfer=8, scenarios=5)
+NATIVE = {'cli', 'opcache', 'jit'}
+ORDERS = (
+    ('current', 'before', 'jit', 'opcache', 'cli'),
+    ('cli', 'opcache', 'jit', 'before', 'current'),
+    ('before', 'opcache', 'current', 'jit', 'cli'),
+)
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def read(path):
+    with path.open(encoding='utf-8', newline='') as f:
+        for row in csv.DictReader(f):
+            require(None not in row and None not in row.values(), f'malformed row in {path}')
+            yield row
+
+
+def runtime(path, sequence):
+    modes, versions = [], set()
+    for r in read(path):
+        engine = r['engine']
+        versions.add(r['version'])
+        modes.append((int(r['block']), r['group'], engine))
+        require(re.fullmatch(r'8[.]5[.][0-9]+(?:[-+][a-zA-Z0-9.-]+)?', r['version']) and
+                int(r['opcache']) == int(engine != 'cli') and
+                (engine == 'cli' or int(r['cached']) >= 2) and
+                int(r['jit_enabled']) == int(r['jit_on']) == int(engine == 'jit') and
+                (engine != 'jit' or (r['jit_kind'] == '5' and int(r['jit_buffer']) > 0)), r)
+    require(len(versions) == 1 and modes == [x for x in sequence if x[2] in NATIVE],
+            'missing or out-of-order PHP configuration')
+
+
+def timings(folder, initial=False):
+    prefix = 'initial-' if initial else ''
+    groups = {'scenarios': 5} if initial else GROUPS
+    data, names, iterations = defaultdict(list), {}, {}
+    order, engines = [], set()
+    for r in read(folder / (prefix + 'timings.csv')):
+        block, group, mode, name = int(r['block']), r['group'], r['engine'], r['function']
+        key = block, group, mode
+        if not order or key != order[-1]:
+            order.append(key)
+        engines.add(mode)
+        require(names.setdefault(name, group) == group and group in groups, r)
+        series = data[name, mode, block]
+        dt, n = float(r['ns_op']), int(r['n'])
+        require(len(series) + 1 == int(r['sample']) and math.isfinite(dt) and dt > 0 and n > 0, r)
+        if mode in NATIVE:
+            require(iterations.setdefault(name, n) == n and not r['bytes_op'] and not r['allocs_op'], r)
+        else:
+            require(int(r['bytes_op']) >= 0 and int(r['allocs_op']) >= 0, r)
+        series.append(dt)
+    require(Counter(names.values()) == groups and 'current' in engines, 'missing work or wrong groups')
+    expected = [(b, group, mode) for b, seq in enumerate(ORDERS, 1)
+                for group in groups for mode in seq if mode in engines]
+    require(order == expected, 'unexpected process order')
+    if engines & NATIVE:
+        require(engines >= NATIVE, 'missing PHP mode')
+        runtime(folder / (prefix + 'php.csv'), order)
+    result = {}
+    for name in names:
+        for mode in engines:
+            parts = [data[name, mode, b] for b in (1, 2, 3)]
+            require(all(len(p) == 5 for p in parts), (name, mode))
+            result[name, mode] = [median(p) for p in parts]
+    return names, result, [e for e in ('current', 'before', 'cli', 'opcache', 'jit') if e in engines]
+
+
+def compare(names, times, engine):
+    ratios = []
+    faster = slower = 0
+    for name in names:
+        current, other = times[name, 'current'], times[name, engine]
+        ratios.append(median(other) / median(current))
+        faster += all(x <= 0.9 * y for x, y in zip(current, other))
+        slower += all(x >= 1.1 * y for x, y in zip(current, other))
+    return sum(x > 1 for x in ratios), faster, slower, median(ratios)
+
+
+def check_go(folder, published):
+    groups = Counter()
+    series = defaultdict(list)
+    for r in read(folder / 'go.csv'):
+        key = r['version'], r['benchmark'], int(r['procs']), int(r['round'])
+        s = series[key]
+        dt = float(r['ns_op'])
+        require(len(s) + 1 == int(r['sample']) and math.isfinite(dt) and dt > 0 and
+                int(r['n']) > 0 and int(r['bytes_op']) >= 0 and int(r['allocs_op']) >= 0, r)
+        require(key[0] in ('before', 'current') and key[2] > 0 and key[3] > 0, r)
+        if key[1].startswith('Batch/') and int(r['n']) >= 5:
+            require(float(r['ns_value']) > 0 and abs(1024 * float(r['ns_value']) / dt - 1) < 0.02, r)
+        if key[1].startswith('Package/'):
+            require(float(r['bytes_file']) > 0, r)
+        s.append(dt)
+        groups[key[0], key[1].split('/')[0]] += 1
+    require(series, 'empty Go results')
+    if published:
+        expected = {(v, suite): size * 6 for v in ('before', 'current') for suite, size in
+                    [('Scale', 20), ('Request', 14), ('Prepared', 10), ('Embedding', 4)]}
+        for suite, size in [('Compile', 1), ('Run', 10), ('Call', 1), ('Batch', 3), ('Package', 12)]:
+            expected['current', suite] = size * 5
+        expected['current', 'Specialization'] = 37 * 3 * 3
+        require(groups == expected, groups)
+        comparable = set()
+        for (v, name, p, block), d in series.items():
+            suite = name.split('/')[0]
+            repeated = suite in {'Scale', 'Request', 'Prepared', 'Embedding'}
+            require(len(d) == (3 if repeated or suite == 'Specialization' else 5), (v, name, p, block))
+            if repeated:
+                require(block in ((1, 4) if v == 'current' else (2, 3)), name)
+                comparable.add((name, p))
+            else:
+                require(block == 1 and v == 'current' and p == 1, name)
+        require(len(comparable) == 48 and
+                all((v, name, p, i) in series for name, p in comparable
+                    for i, v in enumerate(('current', 'before', 'before', 'current'), 1)),
+                'incomplete comparisons')
+        for suite, cpus in [('Scale', {1, 2, 4, 8, 14}), ('Request', {1, 4}),
+                            ('Embedding', {1}), ('Prepared', {1})]:
+            tasks = {n for n, _ in comparable if n.startswith(suite + '/')}
+            for name in tasks:
+                require({p for n, p in comparable if n == name} == cpus, name)
+    tests = Counter()
+    operations = 0
+    for r in read(folder / 'gc.csv'):
+        key = r['workload'], int(r['procs']), int(r['gogc'])
+        tests[key] += 1
+        require(tests[key] == int(r['round']) and int(r['workers']) == key[1] and
+                0 < int(r['p50_ns']) <= int(r['p95_ns']) <= int(r['p99_ns']) and
+                int(r['ops_s']) > 0 and int(r['n']) > 0, r)
+        require((not published or int(r['n']) == 100000) and
+                all(0 <= float(r[k]) < math.inf for k in
+                    ('bytes_op', 'allocs_op', 'auto_gc', 'pause_us', 'live_bytes', 'live_objects')), r)
+        operations += int(r['n'])
+    if published:
+        expected = {(w, p, 100): 5 for p in (4, 14) for w in ('bound', 'rules', 'fresh')}
+        expected.update({('cycles', 4, 100): 10, ('rules', 4, 50): 5, ('rules', 4, 200): 5})
+        require(tests == expected and operations == 5_000_000, tests)
+    print('Go samples', sum(groups.values()), 'GC operations', operations)
+
+
+def paired(folder, names=None):
+    pairs = defaultdict(dict)
+    seen = []
+    for r in read(folder / 'paired.csv'):
+        block, pos = int(r['round']), int(r['position'])
+        job = r['benchmark'], int(r['procs'])
+        versions = ('current', 'before') if block % 2 else ('before', 'current')
+        require(1 <= block <= 6 and pos in (1, 2) and r['version'] == versions[pos-1] and
+                r['version'] not in pairs[block, job] and int(r['n']) > 0 and
+                int(r['bytes_op']) >= 0 and int(r['allocs_op']) >= 0 and
+                0 < float(r['ns_op']) < math.inf, r)
+        pairs[block, job][r['version']] = float(r['ns_op'])
+        seen.append((block, job, pos))
+    jobs = [job for block, job in pairs if block == 1]
+    require(len(jobs) == 64 and seen == [(b, j, p) for b in range(1, 7)
+                                        for j in jobs for p in (1, 2)], 'incomplete pairs')
+    if names:
+        expected = {(g.capitalize() + '/' + n, 1) for n, g in names.items()}
+        expected.update(('Embedding/' + n, 1) for n in ['Integers', 'Rows', 'Reuse', 'PairCall'])
+        for p in (1, 4):
+            expected.update((n, p) for n in ['Request/SharedNew', 'Request/Session',
+                            'Scale/FreshSession', 'Scale/Rules', 'Scale/Bound'])
+        require(set(jobs) == expected, 'unexpected paired jobs')
+    return {job: [pairs[b, job]['before'] / pairs[b, job]['current'] for b in range(1, 7)]
+            for job in jobs}
+
+
+def pgo(folder):
+    series = defaultdict(list)
+    for row in read(folder / 'pgo.csv'):
+        n, job, mode = int(row['round']), row['benchmark'], row['mode']
+        require(1 <= n <= 4 and mode == ('off', 'on', 'on', 'off')[n - 1], row)
+        samples = series[job, n]
+        dt = float(row['ns_op'])
+        require(int(row['sample']) == len(samples) + 1 and 0 < dt < math.inf and
+                int(row['n']) > 0 and int(row['bytes_op']) >= 0 and int(row['allocs_op']) >= 0, row)
+        samples.append(dt)
+    jobs = sorted({job for job, block in series})
+    require(Counter(job.split('/')[0] for job in jobs) ==
+            {'Transfer': 8, 'Scenarios': 5, 'Request': 2}, 'incomplete PGO suites')
+    for job in jobs:
+        require(all(len(series[job, i]) == 3 for i in range(1, 5)), job)
+    return {job: (median(series[job, 1] + series[job, 4]), median(series[job, 2] + series[job, 3]))
+            for job in jobs}
+
+
+def capacity(folder):
+    sizes = [(1, 1024), (64, 16384), (64, 131072), (124, 262144)]
+    samples = defaultdict(list)
+    boxes = {}
+    for row in read(folder / 'large.csv'):
+        r = {k: int(v) for k, v in row.items()}
+        group = r['modules'], r['literal_bytes_each']
+        require(group in sizes and r['iteration'] == len(samples[group]) + 1 and
+                r['box_bytes'] == boxes.setdefault(group, r['box_bytes']) and
+                r['box_bytes'] > group[0] * group[1] and
+                min(r['open_ns'], r['alloc_bytes'], r['alloc_count']) > 0, row)
+        samples[group].append(r['open_ns'])
+    require(list(samples) == sizes and all(len(v) == 5 for v in samples.values()),
+            'incomplete large package measurements')
+    status = (folder / 'large.txt').read_text(encoding='utf-8').splitlines()
+    require(len(status) == 2 and all(s.endswith(' PASS') for s in status), 'missing boundary checks')
+    for (count, size), values in samples.items():
+        print('Open modules', count, 'bytes/constant', size, 'median ns', median(values))
+    for name, updates, workers in [('reload.txt', 4096, 32), ('reload-race.txt', 512, 16)]:
+        lines = (folder / name).read_text(encoding='utf-8').splitlines()
+        require(lines and lines[-1] == 'PASS', 'incomplete reload check')
+        rows = list(csv.DictReader(lines[:-1]))
+        require(len(rows) * 128 == updates, 'missing reload samples')
+        for block, row in enumerate(rows, 1):
+            r = {k: int(v) for k, v in row.items()}
+            require(r['updates'] == block * 128 and
+                    r['checked_requests'] == block * 128 * workers * 2 and
+                    r['goroutines'] > 0, row)
+        print(name, 'updates', updates, 'requests', updates * workers * 2)
+
+
+def main():
+    if len(sys.argv) > 2:
+        raise SystemExit('Usage: python3 -I scripts/report.py [RESULT_FOLDER]')
+    published = len(sys.argv) == 1
+    root = DATA if published else Path(sys.argv[1])
+    names = None
+    if published or (root / 'timings.csv').exists():
+        names, times, engines = timings(root)
+        if published:
+            require(len(engines) == 5, 'incomplete published comparison')
+        print('Timing samples', len(times) * 15)
+        print('workload', *engines)
+        for name in names:
+            print(name, *(median(times[name, e]) for e in engines))
+        print('set engine lower all_blocks_lower_10pct all_blocks_higher_10pct median_ratio')
+        for category in ('scenarios', 'tuned', 'all'):
+            jobs = [n for n, g in names.items() if category == 'all' or
+                    (category == 'scenarios') == (g == 'scenarios')]
+            for mode in engines[1:]:
+                wins, fast, slow, ratio = compare(jobs, times, mode)
+                print(category, mode, f'{wins}/{len(jobs)}', fast, slow, f'{ratio:.3f}')
+    elif not any((root / f).exists() for f in ('go.csv', 'paired.csv', 'pgo.csv', 'initial-timings.csv')):
+        raise SystemExit('No supported benchmark CSV file found.')
+    if published or (root / 'initial-timings.csv').exists():
+        earlier, trials, options = timings(root, initial=True)
+        require(len(options) == 5 and (not names or all(names.get(n) == 'scenarios' for n in earlier)),
+                'wrong initial workloads')
+        print('Initial evaluation', len(trials) * 15, 'samples')
+        for n in earlier:
+            print(n, *(median(trials[n, e]) for e in options))
+    if published or (root / 'paired.csv').exists():
+        ratios = paired(root, names)
+        print('Paired samples', len(ratios) * 12)
+        print('job procs median_before_over_current faster_pairs')
+        for (n, p), values in ratios.items():
+            print(n, p, f'{median(values):.3f}', sum(x > 1 for x in values))
+    if published or (root / 'go.csv').exists():
+        check_go(root, published)
+    if (root / 'pgo.csv').exists() or published:
+        results = pgo(root)
+        print('PGO samples', len(results) * 12)
+        for job, (base, opt) in results.items():
+            print(job, base, opt, f'{base / opt:.3f}')
+    if published:
+        capacity(root)
+    print('PASS')
+
+
+if __name__ == '__main__':
+    main()

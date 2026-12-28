@@ -1,0 +1,246 @@
+package php
+
+import (
+	"context"
+	"math/rand"
+	"strconv"
+	"testing"
+)
+
+// Check the packed, inline and indexed layouts against an ordered reference
+// map. Repeated threshold crossings exercise removal, copying and promotion.
+func TestArrayLayouts(t *testing.T) {
+	r := rand.New(rand.NewSource(1136))
+	x := makeArray(0).arr()
+	values := map[key]Value{}
+	var order []key
+	pool := make([]key, 0, 24)
+	for i := 0; i < 12; i++ {
+		pool = append(pool, key{i: int64(i)})
+	}
+	for _, s := range []string{"", "A", "010", "10.5", "word", "汉字", "a\x00b"} {
+		pool = append(pool, key{text: true, s: s})
+	}
+	pool = append(pool, key{i: -2}, key{i: 1 << 62})
+	for i := 0; i < 6000; i++ {
+		k := pool[r.Intn(len(pool))]
+		if i < 12 {
+			k = pool[i]
+		}
+		if i >= 12 && r.Intn(2) == 0 {
+			x.remove(k)
+			if _, ok := values[k]; ok {
+				delete(values, k)
+				for pos, v := range order {
+					if v == k {
+						order = append(order[:pos], order[pos+1:]...)
+						break
+					}
+				}
+			}
+		} else {
+			val := Int(int64(i))
+			if _, ok := values[k]; !ok {
+				order = append(order, k)
+			}
+			values[k] = val
+			x.put(k, val)
+		}
+		if i%13 == 0 {
+			x = x.clone()
+		}
+		if len(order) != len(x.items) {
+			t.Fatal("count", i)
+		}
+		list := true
+		for j, v := range order {
+			if v.text || v.i != int64(j) {
+				list = false
+			}
+			if x.items[j] != (Pair{v.value(), values[v]}) {
+				t.Fatal("order", i, j)
+			}
+		}
+		if list != x.packed() {
+			t.Fatal("list", i)
+		}
+		for _, probe := range pool {
+			want, exists := values[probe]
+			got, ok := x.lookup(probe)
+			if ok != exists || got != want {
+				t.Fatal("lookup", i, probe)
+			}
+		}
+	}
+}
+
+// Only a published tree of plain data can reuse ownership validation.
+// In particular, a reference may later point to a different owner or value.
+func TestArrayValidationCache(t *testing.T) {
+	vm := New()
+	evaluate := func(src string) Value {
+		t.Helper()
+		v, err := vm.Eval(context.Background(), src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	input := evaluate(`return [['id'=>1,'rows'=>[4,5,6]],['id'=>2,'rows'=>[]]];`)
+	start := make(chan struct{})
+	errors := make(chan error, 32)
+	for i := 0; i < cap(errors); i++ {
+		go func() {
+			<-start
+			local := New(WithLimits(Limits{MaxArray: 3}))
+			for j := 0; j < 80; j++ {
+				if err := local.Set("x", input); err != nil {
+					errors <- err
+					return
+				}
+			}
+			errors <- nil
+		}()
+	}
+	close(start)
+	for i := 0; i < cap(errors); i++ {
+		if err := <-errors; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if input.arr().shape.Load() == 0 || New(WithLimits(Limits{MaxArray: 2})).Set("x", input) == nil {
+		t.Fatal("nested width lost")
+	}
+	if err := vm.Set("x", input); err != nil {
+		t.Fatal(err)
+	}
+	copy := evaluate(`$x[0]['rows'][0]=new stdClass;return $x;`)
+	if err := vm.accept(copy); err != nil {
+		t.Fatal(err)
+	}
+	if New().accept(copy) == nil {
+		t.Fatal("object crossed a VM boundary")
+	}
+	if val := evaluate(`return $x[0]['rows'][1];`); val != Int(5) {
+		t.Fatal(val)
+	}
+	v, _ := input.Lookup(Int(0))
+	rows, _ := v.Lookup(String("rows"))
+	if first, _ := rows.Lookup(Int(0)); first != Int(4) {
+		t.Fatal("original modified")
+	}
+	for _, src := range []string{
+		`return [[new stdClass]];`,
+		`return [[fn()=>2]];`,
+		`$n=1;return [[&$n]];`,
+		`$a=[];$a[]=&$a;return [$a];`,
+		`$a=[1];foreach($a as &$v){}return [$a];`,
+	} {
+		x := evaluate(src)
+		if err := vm.accept(x); err != nil {
+			t.Fatal(err)
+		}
+		if x.arr().shape.Load() != 0 || New().accept(x) == nil {
+			t.Fatalf("cached or accepted %s", src)
+		}
+	}
+	pure := evaluate(`return [1,2];`)
+	if err := vm.accept(pure); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 256; i++ {
+		pure = List(pure)
+	}
+	if err := vm.accept(pure); err != nil {
+		t.Fatal(err)
+	}
+	if vm.accept(List(pure)) == nil {
+		t.Fatal("nested depth limit bypassed")
+	}
+}
+
+func TestIterationOrderChanges(t *testing.T) {
+	// Preserve insertions after deletions through dense, string and mixed layouts.
+	r := run{memory: 1 << 20}
+	a := makeArray(0).arr()
+	for i := 0; i < 139; i++ {
+		a.append(Int(int64(i)))
+	}
+	a.startOrder(&r)
+	next := int64(0)
+	for i := 0; i < 138; i += 2 {
+		off := a.refOffset(&next)
+		if a.items[off].Value != Int(int64(i)) {
+			t.Fatalf("unexpected next %d", i)
+		}
+		a.remove(key{i: int64(i)})
+		a.remove(key{i: int64(i + 1)})
+		a.put(key{text: true, s: strconv.Itoa(i) + "z"}, Int(int64(i)))
+	}
+	if a.items[a.refOffset(&next)].Value != Int(138) {
+		t.Fatal("last numeric key")
+	}
+	for i := 0; i < 138; i += 2 {
+		if a.items[a.refOffset(&next)].Value != Int(int64(i)) {
+			t.Fatal(i)
+		}
+	}
+	if a.refOffset(&next) != len(a.items) {
+		t.Fatal("missing end")
+	}
+}
+
+// Growth must not keep the old embedded pointers alive through the header.
+func TestShortArrayGrowth(t *testing.T) {
+	for n := 1; n <= inlinePairs; n++ {
+		for _, grow := range []string{"reserve", "append", "string"} {
+			a := makeArray(n).arr()
+			for j := 0; j < n; j++ {
+				a.append(List(Int(int64(j))))
+			}
+			old := a.items
+			switch grow {
+			case "reserve":
+				a.reserve(37)
+			case "append":
+				a.append(Int(42))
+			case "string":
+				a.put(key{text: true, s: "more"}, Int(99))
+			}
+			for j, was := range old {
+				if was != (Pair{}) || a.items[j].Value.arr().items[0].Value != Int(int64(j)) {
+					t.Fatalf("growth %s n=%d i=%d", grow, n, j)
+				}
+			}
+		}
+	}
+}
+
+func TestHostContainerAgreement(t *testing.T) {
+	for _, x := range []any{
+		[]int{-9, 42, 77, 9312}, []int64{1 << 62, -1 << 63}, []int(nil), []Value{Int(17), List(Bool(false))}, []string{"a", "", "z"}, []any{3, "4", nil, true, List(Int(4))},
+		map[string]int64{"0": 12, "-0": 3, "08": 4, "-12": 5, "": 8}, map[string]string{"1": "1", "alpha": "x", "0": "test"},
+		map[string]any{"2": 2, "1": 1, "-5": true, "a": "x", "b": nil, "c": 0, "d": 4, "e": 1, "f": 5}, map[string]Value{"01": Int(3), "3": Bool(true)},
+	} {
+		want, err := fromContainer(x, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := FromGo(x)
+		if err != nil || got.Kind() != KindArray || got.Len() != want.Len() || got.arr().shape.Load() != want.arr().shape.Load() {
+			t.Fatalf("%T %v", x, err)
+		}
+		for j, p := range got.Pairs() {
+			if p != want.arr().items[j] {
+				t.Fatalf("%T %d: %v", x, j, p)
+			}
+		}
+		for _, depth := range []int{63, 64} {
+			_, e1 := fromGo(x, depth)
+			_, e2 := fromContainer(x, depth)
+			if (e1 == nil) != (e2 == nil) {
+				t.Fatalf("%T depth=%d: %v %v", x, depth, e1, e2)
+			}
+		}
+	}
+}

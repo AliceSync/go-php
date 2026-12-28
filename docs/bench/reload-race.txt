@@ -1,0 +1,6 @@
+updates,checked_requests,live_delta_bytes,object_delta,goroutines
+128,4096,63072,208,1
+256,8192,68768,249,1
+384,12288,74624,302,1
+512,16384,72416,284,1
+PASS

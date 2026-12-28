@@ -1,0 +1,68 @@
+package php
+
+import (
+	"context"
+	"math"
+)
+
+// Reduce an integer arithmetic progression in closed form only if a
+// conservative bound proves that *every* partial sum and intermediate
+// expression is representable. This includes intervals crossing zero.
+// Integer overflow in PHP promotes to float and may never be reassociated.
+func progression(r *run, t transform, i, dst *Value, n, cost int64) bool {
+	first, last := t.eval(i.n), t.eval(i.n+n-1)
+	if first == math.MinInt64 || last == math.MinInt64 || dst.n == math.MinInt64 {
+		return false
+	}
+	maxTerm := max(first, -first, last, -last)
+	room := int64(math.MaxInt64) - max(dst.n, -dst.n)
+	if n < 4 || maxTerm > room/n {
+		return false
+	}
+	// A context with a deadline, cancellation, or a custom Err implementation
+	// still gets checkpoints at the normal instruction granularity.
+	stride := n
+	if r.ctx != context.Background() && r.ctx != context.TODO() {
+		stride = max(1, 256/cost)
+	}
+	for n > 0 {
+		batch := min(stride, n)
+		ends := t.eval(i.n) + t.eval(i.n+batch-1)
+		if batch&1 == 0 {
+			dst.n += (batch / 2) * ends
+		} else {
+			dst.n += batch * (ends / 2)
+		}
+		i.n += batch
+		n -= batch
+		r.step(batch * cost)
+	}
+	return true
+}
+
+// For a non-negative linear sequence, the remainder can be advanced
+// using one addition and an optional subtraction. Only use it when both
+// the progression and every possible partial sum are in range.
+func remainderSum(r *run, t transform, i, dst *Value, n, cost int64) bool {
+	if t.mod <= 0 || t.mod > math.MaxInt64/2 || t.scale < 0 || dst.n < 0 ||
+		t.mod-1 > (math.MaxInt64-dst.n)/n || i.n*t.scale+t.bias < 0 {
+		return false
+	}
+	x, delta := t.eval(i.n), t.scale%t.mod
+	for n > 0 {
+		batch := min(n, int64(32))
+		sum := dst.n
+		for k := int64(0); k < batch; k++ {
+			sum += x
+			x += delta
+			if x >= t.mod {
+				x -= t.mod
+			}
+		}
+		dst.n = sum
+		i.n += batch
+		n -= batch
+		r.step(batch * cost)
+	}
+	return true
+}

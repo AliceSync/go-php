@@ -1,0 +1,644 @@
+package php
+
+import (
+	"fmt"
+	"math"
+	"reflect"
+	"slices"
+	"sort"
+	"strconv"
+	"sync/atomic"
+)
+
+// Pair is an entry in insertion order. Array normalizes keys using PHP rules.
+type Pair struct{ Key, Value Value }
+
+type key struct {
+	s    string
+	i    int64
+	text bool
+}
+
+func (k key) value() Value {
+	if k.text {
+		return String(k.s)
+	}
+	return Int(k.i)
+}
+func keyOf(v Value) (key, bool) {
+	switch v.kind {
+	case KindInt, KindBool, KindFloat:
+		return key{i: v.Int()}, true
+	case KindNull:
+		return key{text: true}, true
+	case KindString:
+		s := v.str()
+		if len(s) > 0 && len(s) <= 20 && (s == "0" || s[0] >= '1' && s[0] <= '9' || s[0] == '-' && len(s) > 1 && s[1] != '0') {
+			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return key{i: i}, true
+			}
+		}
+		return key{s: s, text: true}, true
+	}
+	return key{}, false
+}
+func mustKey(v Value) key {
+	k, ok := keyOf(v)
+	if !ok {
+		fail("TypeError", "illegal array key of type %s", v.kind)
+	}
+	return k
+}
+func (v Value) share() Value {
+	if v.kind == KindArray {
+		// A shared host input may have hundreds of concurrent readers. Do
+		// not issue a cache-invalidating write once the bit is permanently set.
+		if a := v.arr(); !a.shared.Load() {
+			a.shared.Store(true)
+		}
+	}
+	return v
+}
+func (v Value) read() Value {
+	if v.kind == kindRef {
+		v = *v.target()
+	}
+	if v.kind == kindUndefined {
+		return Null()
+	}
+	return v
+}
+func (v *Value) target() *Value {
+	if v.kind == kindRef {
+		if v.n != 0 {
+			return &v.data.(*loopCell).value
+		}
+		return v.data.(*Value)
+	}
+	return v
+}
+func reference(v *Value) Value {
+	if v.kind != kindRef {
+		p := new(Value)
+		*p = v.read()
+		*v = Value{kind: kindRef, data: p}
+	}
+	return v.promote()
+}
+
+// A by-reference foreach borrows the current element. Once the variable
+// advances, is unset or leaves its local scope, that temporary reference
+// must not make a future array copy alias the original. Explicit aliases
+// and captures turn it into an ordinary persistent reference.
+type loopCell struct {
+	value    Value
+	bindings int
+	escaped  bool
+}
+
+func borrow(v *Value) Value {
+	if v.kind != kindRef {
+		*v = Value{kind: kindRef, n: 1, data: &loopCell{value: v.read()}}
+	}
+	if v.n != 0 {
+		v.data.(*loopCell).bindings++
+	}
+	return *v
+}
+func (v Value) dropBinding() {
+	if v.kind == kindRef && v.n != 0 {
+		v.data.(*loopCell).bindings--
+	}
+}
+func (v Value) promote() Value {
+	if v.kind == kindRef && v.n != 0 {
+		c := v.data.(*loopCell)
+		c.escaped = true
+		return Value{kind: kindRef, data: &c.value}
+	}
+	return v
+}
+func (v Value) copyMember() Value {
+	if v.kind == kindRef && v.n != 0 {
+		c := v.data.(*loopCell)
+		if c.bindings == 0 && !c.escaped {
+			return c.value.share()
+		}
+		return v.promote()
+	}
+	return v.share()
+}
+
+// Packed arrays use their slice offsets directly. Tiny non-packed arrays
+// (often records) can be searched in place. Promote larger ones to a hash
+// index. A bounded sparse set of small integer keys uses byte offsets
+// instead of hashing. Copies separate only on writes.
+const smallMapLimit = 8
+
+// Offset plus one, keeping zero available for "not present". Iteration
+// always follows items, including for reordered and deleted integer keys.
+type intIndex [128]uint8
+
+type array struct {
+	id     *owner
+	items  []Pair
+	index  map[key]int
+	dense  *intIndex
+	order  *iterationOrder
+	next   int64
+	shape  atomic.Uint64
+	shared atomic.Bool
+	hasInt bool
+	small  bool
+	byRef  bool
+	// Go constructors already shared every child. A clone starts unmarked.
+	sharedChildren bool
+}
+
+// A reference traversal has a live cursor, even across nested loops or
+// suspended generators. Once a deletion compacts the slice, store stable
+// insertion numbers. The array never retains an iterator or a frame.
+type iterationOrder struct {
+	ids  []int64
+	next int64
+}
+
+func (a *array) startOrder(r *run) {
+	n := len(a.items)
+	r.alloc(32 + 8*n)
+	seq := &iterationOrder{ids: make([]int64, n), next: int64(n)}
+	for i := range seq.ids {
+		seq.ids[i] = int64(i)
+	}
+	a.order = seq
+}
+
+func (a *array) addOrdinal() {
+	if o := a.order; o != nil {
+		o.ids = append(o.ids, o.next)
+		o.next++
+	}
+}
+
+func (a *array) refOffset(cursor *int64) int {
+	if a.order == nil {
+		i := int(*cursor)
+		*cursor += 1
+		return i
+	}
+	i, _ := slices.BinarySearch(a.order.ids, *cursor)
+	if i < len(a.items) {
+		*cursor = a.order.ids[i] + 1
+	}
+	return i
+}
+
+// Indexed PHP writes conservatively set the owner even for ordinary
+// values. A completed shape check proves a published snapshot has no
+// mutable reference cells. Only use this shortcut for read-only plans.
+func (a *array) mayHaveRefs() bool { return a.id != nil && a.shape.Load() == 0 }
+
+func (a *array) packed() bool { return a.index == nil && a.dense == nil && !a.small }
+
+const inlinePairs = 4
+
+func makeArray(capacity int) Value {
+	// A short literal, tuple or record usually keeps its original size.
+	// Store the backing array in the same allocation as the header.
+	var a *array
+	switch capacity {
+	case 1:
+		t := new(struct {
+			array
+			buf [1]Pair
+		})
+		a = &t.array
+		a.items = t.buf[:0]
+	case 2:
+		t := new(struct {
+			array
+			buf [2]Pair
+		})
+		a = &t.array
+		a.items = t.buf[:0]
+	case 3:
+		t := new(struct {
+			array
+			buf [3]Pair
+		})
+		a = &t.array
+		a.items = t.buf[:0]
+	case inlinePairs:
+		t := new(struct {
+			array
+			buf [inlinePairs]Pair
+		})
+		a = &t.array
+		a.items = t.buf[:0]
+	default:
+		return Value{kind: KindArray, data: &array{items: make([]Pair, 0, capacity)}}
+	}
+	return Value{kind: KindArray, data: a}
+}
+
+// An inline backing store remains reachable with the header after growth.
+// Clear its previous pointers so removed rows and cycles can be collected.
+func (a *array) reserve(n int) {
+	if cap(a.items)-len(a.items) >= n {
+		return
+	}
+	old := a.items
+	a.items = slices.Grow(old, n)
+	if cap(old) <= inlinePairs {
+		clear(old)
+	}
+}
+
+// Store fields directly in their final slot. A whole Pair temporary is
+// large, and copying it on every append dominates short integer loops.
+func (p *Pair) setInts(k, v int64) {
+	p.Key = Int(k)
+	p.Value = Int(v)
+}
+
+func (a *array) appendPair(k, v Value) {
+	n := len(a.items)
+	if n == cap(a.items) {
+		a.reserve(1)
+	}
+	a.items = a.items[:n+1]
+	a.items[n].Key = k
+	a.items[n].Value = v
+}
+
+// A fresh [] assignment may reuse a small private packed buffer. A
+// snapshot, foreach alias, or host export permanently disables this path.
+func (a *array) resetPacked() bool {
+	if a.shared.Load() || a.id != nil || !a.packed() || cap(a.items) > 4096 {
+		return false
+	}
+	clear(a.items)
+	a.items = a.items[:0]
+	a.next = 0
+	a.hasInt = false
+	return true
+}
+func (a *array) find(k key) (int, bool) {
+	if a.dense != nil {
+		if !k.text && uint64(k.i) < uint64(len(a.dense)) {
+			i := a.dense[k.i]
+			return int(i) - 1, i != 0
+		}
+		return 0, false
+	}
+	if a.index != nil {
+		i, ok := a.index[k]
+		return i, ok
+	}
+	if a.small {
+		if k.text {
+			for i := range a.items {
+				p := &a.items[i].Key
+				if p.kind == KindString && p.str() == k.s {
+					return i, true
+				}
+			}
+		} else {
+			for i := range a.items {
+				p := &a.items[i].Key
+				if p.kind == KindInt && p.n == k.i {
+					return i, true
+				}
+			}
+		}
+		return 0, false
+	}
+	if !k.text && k.i >= 0 && k.i < int64(len(a.items)) {
+		return int(k.i), true
+	}
+	return 0, false
+}
+func (a *array) indexInts() bool {
+	var positions intIndex
+	if len(a.items) > len(positions) {
+		return false
+	}
+	for n := range a.items {
+		k := &a.items[n].Key
+		if k.kind != KindInt || uint64(k.n) >= uint64(len(positions)) {
+			return false
+		}
+		positions[k.n] = uint8(n + 1)
+	}
+	a.dense = new(intIndex)
+	*a.dense = positions
+	return true
+}
+
+func (a *array) reindex() {
+	a.dense = nil
+	a.index = nil
+	a.small = false
+	for i, e := range a.items {
+		if e.Key.kind != KindInt || e.Key.n != int64(i) {
+			if len(a.items) <= smallMapLimit {
+				a.small = true
+				return
+			}
+			if a.indexInts() {
+				return
+			}
+			a.index = make(map[key]int, len(a.items))
+			for j, p := range a.items {
+				a.index[mustKey(p.Key)] = j
+			}
+			return
+		}
+	}
+}
+
+// A sort immediately invalidates the offset index. Copy the entries and
+// preserve child snapshots, but build the index only after the final order.
+func (a *array) copyItems() *array {
+	b := &array{id: a.id, small: a.small, items: make([]Pair, len(a.items)), next: a.next, hasInt: a.hasInt}
+	copy(b.items, a.items)
+	if !a.sharedChildren {
+		for i := range b.items {
+			b.items[i].Value = b.items[i].Value.copyMember()
+		}
+	}
+	return b
+}
+
+func (a *array) clone() *array {
+	b := a.copyItems()
+	if a.index != nil || a.dense != nil {
+		b.reindex()
+	}
+	return b
+}
+func (a *array) put(k key, v Value) {
+	if i, ok := a.find(k); ok {
+		a.items[i].Value = v
+		return
+	}
+	a.insert(k, k.value(), v)
+}
+
+// Keep an immutable string key's existing payload. PHP converts numeric
+// string keys, booleans and null before insertion.
+func (a *array) putKey(k key, source, v Value) {
+	if i, ok := a.find(k); ok {
+		a.items[i].Value = v
+		return
+	}
+	if !k.text || source.kind != KindString {
+		source = k.value()
+	}
+	a.insert(k, source, v)
+}
+
+// insert appends a missing key. normalized must equal k.value(). Passing
+// an existing string Value avoids a second interface box on indexed writes.
+func (a *array) insert(k key, normalized, v Value) {
+	n := len(a.items)
+	if !k.text && (k.i >= a.next || !a.hasInt) {
+		a.hasInt = true
+		a.next = k.i
+		if k.i < math.MaxInt64 {
+			a.next++
+		}
+	}
+	a.addOrdinal()
+	a.appendPair(normalized, v)
+	if a.dense != nil {
+		if k.text || uint64(k.i) >= uint64(len(a.dense)) {
+			a.reindex()
+		} else {
+			a.dense[k.i] = uint8(n + 1)
+		}
+	} else if a.index != nil {
+		a.index[k] = n
+	} else if a.small || k.text || k.i != int64(n) {
+		if n < smallMapLimit {
+			a.small = true
+		} else {
+			a.reindex()
+		}
+	}
+}
+func (a *array) append(v Value) {
+	// Consecutive keys need neither a hash lookup nor reindexing.
+	if a.packed() && a.next == int64(len(a.items)) {
+		a.addOrdinal()
+		a.appendPair(Int(a.next), v)
+		a.hasInt = true
+		a.next++
+		return
+	}
+	if a.next == math.MaxInt64 {
+		if _, ok := a.find(key{i: a.next}); ok {
+			fail("Error", "cannot append after PHP_INT_MAX")
+		}
+	}
+	a.put(key{i: a.next}, v)
+}
+func (a *array) remove(k key) {
+	if i, ok := a.find(k); ok {
+		if o := a.order; o != nil {
+			o.ids = slices.Delete(o.ids, i, i+1)
+		}
+		copy(a.items[i:], a.items[i+1:])
+		a.items[len(a.items)-1] = Pair{}
+		a.items = a.items[:len(a.items)-1]
+		if i != len(a.items) || !a.packed() {
+			a.reindex()
+		}
+	}
+}
+func (a *array) lookup(k key) (Value, bool) {
+	i, ok := a.find(k)
+	if !ok {
+		return Null(), false
+	}
+	return a.items[i].Value.read(), true
+}
+
+// dataShape is a proof that a published array contains only plain scalar
+// data and other such arrays. Zero means unknown. Pack the largest child
+// width and one plus the nesting depth in a single atomic publication.
+type dataShape uint64
+
+const depthMask dataShape = 511
+
+func (s dataShape) fits(depth, limit int) bool {
+	return s != 0 && depth+int(s&depthMask) <= 257 && s>>9 <= dataShape(limit)
+}
+
+func (s dataShape) nested(child dataShape, width int) dataShape {
+	if s == 0 || child == 0 || child&depthMask > 256 || uint64(width) > math.MaxUint64>>9 {
+		return 0
+	}
+	return max(s>>9, child>>9, dataShape(width))<<9 | max(s&depthMask, (child&depthMask)+1)
+}
+
+func (s dataShape) add(v Value) dataShape {
+	if v.kind < KindArray {
+		return s
+	}
+	if v.kind != KindArray {
+		return 0
+	}
+	a := v.arr()
+	return s.nested(dataShape(a.shape.Load()), len(a.items))
+}
+
+func (v Value) publish(shape dataShape) Value {
+	a := v.arr()
+	a.sharedChildren = true
+	a.shape.Store(uint64(shape))
+	return v.share()
+}
+
+// List builds a packed PHP array.
+func List(values ...Value) Value {
+	v := makeArray(len(values))
+	shape := dataShape(1)
+	for _, x := range values {
+		shape = shape.add(x)
+		v.arr().append(x.share())
+	}
+	return v.publish(shape)
+}
+
+// Array builds a PHP array. Later values with equal keys replace earlier
+// values in place. Use List to generate sequential integer keys.
+func Array(entries ...Pair) (Value, error) {
+	v := makeArray(len(entries))
+	shape := dataShape(1)
+	for _, p := range entries {
+		shape = shape.add(p.Value)
+		k, ok := keyOf(p.Key)
+		if !ok {
+			return Null(), fmt.Errorf("invalid PHP key %s", p.Key.kind)
+		}
+		v.arr().putKey(k, p.Key, p.Value.share())
+	}
+	return v.publish(shape), nil
+}
+
+// Lookup returns an array member, distinguishing a missing key from null.
+func (v Value) Lookup(k Value) (Value, bool) {
+	if v.kind != KindArray {
+		return Null(), false
+	}
+	normalized, ok := keyOf(k)
+	if !ok {
+		return Null(), false
+	}
+	val, ok := v.arr().lookup(normalized)
+	return val.share(), ok
+}
+
+// Pairs returns a shallow snapshot. Mutating the returned slice does not
+// change the array. Object handles still refer to their original objects.
+func (v Value) Pairs() []Pair {
+	if v.kind != KindArray {
+		return nil
+	}
+	pairs := make([]Pair, len(v.arr().items))
+	for i, p := range v.arr().items {
+		pairs[i] = Pair{p.Key, p.Value.read().share()}
+	}
+	return pairs
+}
+
+// Common host containers avoid reflection, but keep the same depth,
+// PHP key normalization, deterministic map ordering and sharing rules.
+func fromIntegers[T int | int64](values []T, depth int) (Value, error) {
+	if depth >= 64 && len(values) > 0 {
+		return Null(), fmt.Errorf("Go value nesting exceeds 64")
+	}
+	v := makeArray(len(values))
+	a := v.arr()
+	a.items = a.items[:len(values)]
+	for i, x := range values {
+		a.items[i].setInts(int64(i), int64(x))
+	}
+	a.next = int64(len(values))
+	a.hasInt = len(values) > 0
+	return v.publish(1), nil
+}
+
+func fromSlice[T any](values []T, depth int) (Value, error) {
+	a := makeArray(len(values))
+	shape := dataShape(1)
+	for i := range values {
+		v, e := fromGo(values[i], depth+1)
+		if e != nil {
+			return Null(), e
+		}
+		shape = shape.add(v)
+		a.arr().append(v)
+	}
+	return a.publish(shape), nil
+}
+
+func fromStringMap[T any](values map[string]T, depth int) (Value, error) {
+	var small [smallMapLimit]string
+	keys := small[:0]
+	if len(values) > cap(keys) {
+		keys = make([]string, 0, len(values))
+	}
+	for k := range values {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	a := makeArray(len(keys))
+	shape := dataShape(1)
+	for _, k := range keys {
+		v, e := fromGo(values[k], depth+1)
+		if e != nil {
+			return Null(), e
+		}
+		shape = shape.add(v)
+		a.arr().put(mustKey(String(k)), v)
+	}
+	return a.publish(shape), nil
+}
+
+func fromContainer(x any, depth int) (Value, error) {
+	r := reflect.ValueOf(x)
+	switch r.Kind() {
+	case reflect.Map:
+		if r.Type().Key().Kind() != reflect.String {
+			return Null(), fmt.Errorf("Go map needs string keys")
+		}
+		keys := r.MapKeys()
+		sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
+		a := makeArray(len(keys))
+		shape := dataShape(1)
+		for _, k := range keys {
+			v, e := fromGo(r.MapIndex(k).Interface(), depth+1)
+			if e != nil {
+				return Null(), e
+			}
+			shape = shape.add(v)
+			a.arr().put(mustKey(String(k.String())), v)
+		}
+		return a.publish(shape), nil
+	case reflect.Array, reflect.Slice:
+		a := makeArray(r.Len())
+		shape := dataShape(1)
+		for i := 0; i < r.Len(); i++ {
+			v, e := fromGo(r.Index(i).Interface(), depth+1)
+			if e != nil {
+				return Null(), e
+			}
+			shape = shape.add(v)
+			a.arr().append(v)
+		}
+		return a.publish(shape), nil
+	}
+	return Null(), fmt.Errorf("unsupported Go type %T", x)
+}

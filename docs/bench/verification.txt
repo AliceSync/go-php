@@ -1,0 +1,66 @@
+Go 1.27.5 linux/amd64    GOTOOLCHAIN=local    GOPROXY=off    GOWORK=off    GOENV=off
+module github.com/AliceSync/go-php    third_party_modules 0
+sha256  5c4c5a5646eca47349a5a0f08abd8e44c19c4a271c7a69685d82ccca8c193015  docs/bench/source.sha256
+
+go test -count=1 -shuffle=on -json ./...    PASS    skips 0
+package    Test    nested_Test    Fuzz    corpus_entries    shuffle_seed
+.    138    4704    8    122    1798432454001192245
+./cmd/gophp    2    0    0    0    1798432454024890629
+./cmd/vmprobe    1    4    0    0    1798432454031909477
+./examples/embed    1    0    0    0    1798432454028880739
+./examples/modules    1    0    0    0    1798432454026008350
+./examples/opcode    1    0    0    0    1798432454032733629
+./scripts    2    0    0    0    1798432454028825254
+total    146    4708    8    122
+
+bash scripts/test.sh check    PASS    vet and shuffled tests, 9 packages
+bash scripts/test.sh race    PASS    9 packages
+go test -race -shuffle=on -tags transfer,prepared,embedbench,phpt -count=1 ./...    PASS    9 packages
+go test -count=10 -shuffle=on -tags transfer,prepared,embedbench ./...    PASS
+go test -count=1 -gcflags=all=-d=checkptr=2 -tags transfer,prepared,embedbench ./...    PASS
+go test -count=1 -shuffle=on -tags transfer,prepared,embedbench,fetchtest -coverprofile=coverage.out ./...    PASS
+statement coverage    root 93.4%    all measured packages 92.3%
+go list -m all    PASS    project module only
+gofmt -l    PASS    no unformatted Go files
+Race isolation and GC    -count=2 -cpu=1,2,4,8,14    PASS
+TestVMIsolationStress    128 VMs x 2 epochs x 128 turns x 10 runs    327680 checked calls
+TestGCGeneratorPopulation    2000 suspended generators per run    PASS
+Shared sealed programs, concurrent plans, live references and reset    PASS
+Module reload    4096 changes / 262144 checks and race 512 / 16384    PASS
+Large encrypted modules    20 opens, 1265 module outputs, size boundaries    PASS
+
+bash scripts/test.sh offline    24 pinned PHPT files x 2 optimization modes    PASS
+go test -count=5 -tags phpt ./scripts    PASS
+Upstream cache warm-up    24 verified / 24 downloaded, repeat 24 verified / 0 downloaded
+Offline transport simulation    one missing entry, four concurrent fetches, digest and mode checks    PASS
+Malformed manifest, cache and HTTP failure paths    PASS
+bash scripts/test.sh reference    trusted PHP 8.5.4 CLI    956/956 matched
+Reference fixtures    956 x 4 VM execution paths    PASS
+Variable inputs    64 x 37 x 4 VM execution paths    keys, integer values and counters    PASS
+Stable sort comparison    26831 rows in 512 datasets x 2 functions x 4 directions x 4 paths, 858592 row checks    PASS
+TestArrayLayouts    6000 operations against ordered slice and lookup table    PASS
+go run scripts/checks/arrays.go    16 cases + 1500 states per path, seed 20261228    PASS
+Ordered array model    354451 entries x 4 paths = 1417804 entry checks, no native PHP    PASS
+go test -race -count=1 -shuffle=on -tags phpt,phpref ./scripts    PASS
+Cache tests with -parallel=1 and -parallel=8    PASS
+Native order check    4 datasets    PASS
+php -n -l    18 local PHP files    PASS
+Standalone module, documentation examples, CLI pack and disassembly    PASS
+Strict Go crypto mode    selected sealed data round trips    PASS    no compliance claim
+Go 1.22/1.23 fallback file tested in an isolated Go 1.27 build    PASS    original 1.22 toolchain untested
+Rejected invalid benchmark data    45 probes    PASS
+GOARCH=386 go test -count=1 ./...    PASS
+go build ./...    linux-arm64    PASS    build only
+go build ./...    darwin-arm64    PASS    build only
+go build ./...    windows-amd64    PASS    build only
+
+Go fuzz    2 workers per target    120 seconds per target    PASS
+FuzzCompileImage    1343984
+FuzzEval    1386306
+FuzzGeneratorTransitions    1737947
+FuzzIntegerBlocks    947982
+FuzzOpcode    3806247
+FuzzRecordExpressions    985540
+FuzzSpecializations    1062549
+FuzzStatefulPlans    432625
+total    11703180

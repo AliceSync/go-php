@@ -1,0 +1,135 @@
+package php
+
+import (
+	"math"
+	"strings"
+)
+
+var builtinConstants = map[string]Value{
+	"SORT_ASC": Int(4), "SORT_DESC": Int(3), "SORT_REGULAR": Int(0), "SORT_NUMERIC": Int(1), "SORT_STRING": Int(2), "SORT_NATURAL": Int(6), "SORT_FLAG_CASE": Int(8),
+	"PHP_INT_MIN": Int(math.MinInt64), "PHP_INT_MAX": Int(math.MaxInt64), "PHP_INT_SIZE": Int(8),
+	"PHP_FLOAT_MAX": Float(math.MaxFloat64), "PHP_EOL": String("\n"), "INF": Float(math.Inf(1)), "NAN": Float(math.NaN()),
+}
+
+type builtin func(*run, string, arguments) Value
+
+var builtins = map[string]builtin{}
+
+func init() {
+	builtins["array_multisort"] = multiSort
+	for _, name := range strings.Fields("sort rsort asort arsort ksort krsort natsort natcasesort usort uasort uksort") {
+		builtins[name] = sortArray
+	}
+	for _, name := range strings.Fields("count strlen gettype get_debug_type get_class is_array is_null is_bool is_int is_float is_string is_numeric is_object is_callable array_keys array_values array_is_list array_key_exists in_array intval floatval boolval strval") {
+		builtins[name] = basic
+	}
+}
+func arity(name string, a arguments, lo, hi int) {
+	if n := len(a.values); n < lo || n > hi {
+		fail("ArgumentCountError", "%s expects %d..%d arguments, got %d", name, lo, hi, n)
+	}
+}
+func basic(r *run, name string, a arguments) Value {
+	switch name {
+	case "in_array":
+		arity(name, a, 2, 3)
+	case "array_key_exists":
+		arity(name, a, 2, 2)
+	default:
+		arity(name, a, 1, 1)
+	}
+	v := a.values[0]
+	switch name {
+	case "intval":
+		return Int(v.Int())
+	case "floatval":
+		return Float(v.Float())
+	case "boolval":
+		return Bool(v.Bool())
+	case "strval":
+		return String(r.text(v))
+	case "strlen":
+		return Int(int64(len(r.text(v))))
+	case "gettype":
+		return String([]string{"NULL", "boolean", "integer", "double", "string", "array", "object", "object"}[v.kind])
+	case "get_debug_type":
+		if v.kind >= KindObject {
+			return String(v.ClassName())
+		}
+		return String(v.kind.String())
+	case "get_class":
+		if v.kind < KindObject {
+			fail("TypeError", "expected object")
+		}
+		return String(v.ClassName())
+	case "is_array":
+		return Bool(v.kind == KindArray)
+	case "is_null":
+		return Bool(v.IsNull())
+	case "is_bool":
+		return Bool(v.kind == KindBool)
+	case "is_int":
+		return Bool(v.kind == KindInt)
+	case "is_float":
+		return Bool(v.kind == KindFloat)
+	case "is_string":
+		return Bool(v.kind == KindString)
+	case "is_object":
+		return Bool(v.kind >= KindObject)
+	case "is_callable":
+		return Bool(r.callable(v))
+	case "is_numeric":
+		r.stringWork(v)
+		if v.kind == KindString {
+			_, ok := numeric(v.str(), false)
+			return Bool(ok)
+		}
+		return Bool(v.kind == KindInt || v.kind == KindFloat)
+	case "array_key_exists", "in_array":
+		arr := a.values[1]
+		if arr.kind != KindArray {
+			fail("TypeError", "second argument must be array")
+		}
+		if name == "array_key_exists" {
+			_, ok := arr.arr().find(mustKey(v))
+			return Bool(ok)
+		}
+		for _, p := range arr.arr().items {
+			r.step(1)
+			if r.compare(v, p.Value.read(), len(a.values) > 2 && a.values[2].Bool(), 0) == 0 {
+				return Bool(true)
+			}
+		}
+		return Bool(false)
+	}
+	if v.kind != KindArray {
+		fail("TypeError", "%s requires an array", name)
+	}
+	switch name {
+	case "count":
+		return Int(int64(v.Len()))
+	case "array_is_list":
+		return Bool(v.arr().packed())
+	}
+	r.entries(v.Len())
+	r.step(int64(v.Len()))
+	// PHP keeps packed array_values() on the same copy-on-write storage
+	// during a live reference traversal. A later separation observes
+	// which element is still borrowed then. Unpacking always copies now.
+	if a := v.arr(); name == "array_values" && a.byRef && a.packed() && a.next == int64(len(a.items)) {
+		return v.share()
+	}
+	result := makeArray(v.Len())
+	for _, p := range v.arr().items {
+		if name == "array_keys" {
+			result.arr().append(p.Key)
+		} else {
+			v := p.Value.copyMember()
+			if v.kind == kindRef {
+				result.arr().id = r.vm.id
+			}
+			result.arr().append(v)
+		}
+	}
+	return result
+}

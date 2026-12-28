@@ -1,0 +1,29 @@
+# Local credentials and generated packages
+/.env
+/.env.*
+!/.env.example
+/private-build/
+*.key
+*.gph
+*.gpho
+*.gphs
+
+# Local binaries, benchmarks and profiles
+/gophp
+/vmprobe
+/large-verify
+/.bench/
+/pgo-check/
+*.exe
+*.test
+*.cpu
+*.mem
+*.prof
+*.pprof
+*.pgo
+/coverage.out
+/coverage.html
+__pycache__/
+
+# Pinned, optional php-src fixtures (scripts/test.sh upstream)
+/.phpt-cache/

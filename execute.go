@@ -1,0 +1,754 @@
+package php
+
+import (
+	"strings"
+)
+
+type frame struct {
+	privateCopy *array // fresh indexed-write copy eligible for local recycling
+	gen         *generator
+	parent      *frame
+	extra       map[string]Value
+	r           *run
+	fn          *function
+	scope
+	slots            []Value
+	main, strictArgs bool
+	line             int
+	result           Value
+}
+
+func (r *run) invoke(fn *function, sc scope, a arguments, caller *frame, main bool) (out Value) {
+	r.checkDepth()
+	r.step(1)
+	index := r.depth
+	r.enter()
+	vm := r.vm
+	for index >= len(vm.scratch) {
+		vm.scratch = append(vm.scratch, nil)
+	}
+	f := vm.scratch[index]
+	if f == nil {
+		r.alloc(192)
+		r.frameBytes += 192
+		f = new(frame)
+		vm.scratch[index] = f
+	}
+	slots := f.slots
+	if cap(slots) < fn.size {
+		r.alloc(32 * fn.size)
+		r.frameBytes += int64(32 * fn.size)
+		slots = make([]Value, fn.size)
+	} else {
+		slots = slots[:fn.size]
+	}
+	prev := r.current
+	*f = frame{r: r, fn: fn, scope: sc, slots: slots, main: main, line: fn.line, strictArgs: caller != nil && caller.fn.strict}
+	r.current = f
+	defer func() {
+		r.depth--
+		r.current = prev
+		line := f.line
+		if !f.main && (f.fn.hasBorrows) {
+			f.releaseBindings()
+		}
+		clear(slots)
+		*f = frame{}
+		if cap(slots) <= 4096 {
+			f.slots = slots[:0]
+		}
+		if x := recover(); x != nil {
+			err := caught(x)
+			if err.Line == 0 {
+				err.Line = line
+				err.File = fn.file
+			}
+			panic(err)
+		}
+	}()
+	if main {
+		f.parent = caller
+		for name, i := range fn.vars {
+			if name == "this" {
+				slots[i] = sc.self
+				continue
+			}
+			if caller != nil {
+				slots[i] = caller.includeRef(name)
+			} else {
+				slots[i] = vm.global(name)
+			}
+		}
+	} else {
+		f.bindArgs(a)
+		if i, ok := fn.vars["this"]; ok {
+			slots[i] = sc.self
+		}
+		if cl := sc.closure; cl != nil {
+			for i, cap := range fn.captures {
+				slots[fn.vars[cap.name]] = cl.captured[i].share()
+			}
+		}
+	}
+	if fn.generator {
+		return r.makeGenerator(f)
+	}
+	end := f.exec(0, len(fn.code))
+	if end >= 0 && fn.module {
+		return Int(1)
+	}
+	if fn.ret != "" {
+		if end >= 0 && lower(fn.ret) != "void" {
+			fail("TypeError", "%s() must return %s", r.debugName(f), fn.ret)
+		}
+		f.result = r.coerce(f.result, fn.ret, fn.strict, f)
+	}
+	if fn.packedLocal > 0 && f.result.kind < KindArray && !main && !vm.noFast {
+		local := slots[fn.packedLocal-1]
+		// Only a copy created here, in a function without publication
+		// instructions, can lose its session marker. Even a single
+		// exported snapshot permanently prevents private reuse.
+		if copy := f.privateCopy; copy != nil && local.kind == KindArray && copy == local.arr() && !copy.shared.Load() && copy.id == vm.id {
+			copy.id = nil
+			copy.byRef = false
+		}
+		vm.recycle(local)
+	}
+	return f.result
+}
+
+// An iterator lives entirely in its temporary register. The data field
+// holds the source and n holds the cursor. Suspended frames retain both.
+func (f *frame) releaseBindings() {
+	for _, slot := range f.fn.vars {
+		f.slots[slot].dropBinding()
+	}
+	for _, v := range f.extra {
+		v.dropBinding()
+	}
+}
+
+func (f *frame) iter(s *iterSite, v Value) Value {
+	r := f.r
+	var a *array
+	if s.byRef {
+		addr := f.addressOf(s.source, false)
+		if addr.setter != nil || addr.isString || addr.p.read().kind != KindArray {
+			fail("TypeError", "reference foreach requires array")
+		}
+		src := addr.p.read().arr()
+		if !f.main && !r.vm.noFast && f.fn.packedLocal == s.source.base+1 && len(s.source.path) == 0 &&
+			src.id == nil && src.shared.Load() && src.packed() && len(src.items) <= 4096 {
+			a = f.copyPacked(addr.p.target(), src)
+		} else {
+			a = r.writable(addr.p)
+		}
+		a.id = r.vm.id
+		a.byRef = true
+	} else if v.kind == KindArray {
+		a = v.share().arr()
+	} else if v.kind == KindObject {
+		o := v.obj()
+		if o.gen != nil {
+			return Value{kind: kindIterator, data: o.gen}
+		}
+		r.entries(len(o.order))
+		a = makeArray(len(o.order)).arr()
+		for _, name := range o.order {
+			if p := o.props[name]; p != nil && p.kind != kindUndefined {
+				key := name
+				if strings.HasPrefix(key, "\x00") {
+					cut := strings.LastIndexByte(key, 0)
+					if cut == 0 || f.class == nil || f.class.name != key[1:cut] {
+						continue
+					}
+					key = key[cut+1:]
+				}
+				field := propertyField(o, key, f)
+				if field != nil && !visible(field, f) {
+					continue
+				}
+				a.put(mustKey(String(key)), p.read().share())
+			}
+		}
+	} else {
+		fail("TypeError", "foreach expects array or object")
+	}
+	return Value{kind: kindIterator, data: a}
+}
+func (f *frame) next(s *iterSite, it *Value) bool {
+	if gen, ok := it.data.(*generator); ok {
+		if it.n == 0 {
+			if gen.status == genDone {
+				fail("Exception", "cannot traverse an already closed generator")
+			}
+			f.r.rewind(gen)
+		} else {
+			f.r.resume(gen, Null(), nil, false)
+		}
+		if gen.status != genPaused {
+			return false
+		}
+		it.n++
+		if s.key >= 0 {
+			f.slots[s.key] = gen.key.share()
+		}
+		// The dispatcher either unpacks immediately or shares before executing user code.
+		f.slots[s.val] = gen.value
+		return true
+	}
+	arr := it.data.(*array)
+	i := int(it.n)
+	if s.byRef {
+		i = arr.refOffset(&it.n)
+	} else {
+		it.n++
+	}
+	if i >= len(arr.items) {
+		return false
+	}
+	p := &arr.items[i]
+	if s.key >= 0 {
+		f.slots[s.key] = p.Key
+	}
+	if s.byRef {
+		f.rebind(s.val, borrow(&p.Value))
+	} else {
+		f.slots[s.val] = p.Value.read().share()
+	}
+	return true
+}
+func (f *frame) region(s span) (pc int, err *Error) {
+	defer func() {
+		if x := recover(); x != nil {
+			err = caught(x)
+			if err.Line == 0 {
+				err.Line = f.line
+				err.File = f.fn.file
+			}
+			if err.fatal() {
+				panic(err)
+			}
+		}
+	}()
+	pc = f.exec(s.lo, s.hi)
+	return
+}
+func (f *frame) protect(t *tryBlock) int {
+	r := f.r
+	r.regions++
+	defer func() { r.regions-- }()
+	if r.regions > 512 {
+		limit("exception handlers too deeply nested")
+	}
+	pc, err := f.region(t.body)
+	if pc == t.body.hi {
+		pc = t.end
+	}
+	if err != nil {
+		e := r.exception(err)
+	outer:
+		for _, h := range t.catches {
+			for _, typ := range strings.Split(h.typ, "|") {
+				if r.instance(e, typ, f) {
+					if h.dest >= 0 {
+						*f.slots[h.dest].target() = e
+					}
+					pc, err = f.region(h.span)
+					if pc == h.hi {
+						pc = t.end
+					}
+					break outer
+				}
+			}
+		}
+	}
+	if t.finally.hi > 0 {
+		result := f.result
+		end := f.exec(t.finally.lo, t.finally.hi)
+		if end != t.finally.hi {
+			return end
+		}
+		f.result = result
+	}
+	if err != nil {
+		panic(err)
+	}
+	return pc
+}
+func (f *frame) exec(pc, end int) int { return f.execFrom(pc, pc, end) }
+func (f *frame) execFrom(pc, start, end int) int {
+	r := f.r
+	s := f.slots
+	code := f.fn.code
+	for pc >= start && pc < end {
+		ins := &code[pc]
+		pc++
+		f.line = ins.line
+		r.steps--
+		if r.steps < 0 {
+			limit("instruction budget exceeded")
+		}
+		if r.steps&255 == 0 {
+			r.poll()
+		}
+		a, b, c := ins.a, ins.b, ins.c
+		switch ins.op {
+		case opConst:
+			s[a] = ins.aux.(Value)
+			if ins.read != 0 && !r.vm.noFast && pc < end && r.steps > 0 && r.steps&255 != 1 {
+				if ins.read == readMatch {
+					pc = f.dispatchMatch(pc, end)
+				} else if ins.read == readNested {
+					if pc+1 < end && r.steps > 1 && r.steps&255 != 2 && f.nestedRead(ins, &code[pc], &code[pc+1], pc) {
+						pc += 2
+					}
+				} else if f.literalRead(ins, &code[pc], pc) {
+					pc++
+				}
+			}
+		case opRequire:
+			s[a] = r.load(f, r.text(s[b]), c != 0)
+		case opName:
+			names := ins.aux.([2]string)
+			if _, ok := r.vm.consts[names[0]]; !ok && names[1] != "" {
+				names[0] = names[1]
+			}
+			s[a] = f.constant(names[0])
+		case opLoad:
+			s[a] = s[b].read().share()
+		case opMove:
+			*s[a].target() = s[b]
+		case opIsset:
+			s[a] = Bool(!s[b].IsNull())
+		case opReadPlace:
+			s[a] = f.read(ins.aux.(*place), b != 0).share()
+		case opUnary:
+			s[a] = r.unary(ins.aux.(string), s[b])
+		case opAdd:
+			if s[b].kind == KindInt && s[c].kind == KindInt {
+				s[a] = addInt(s[b].n, s[c].n)
+			} else {
+				s[a] = r.binary("+", s[b], s[c])
+			}
+		case opCount:
+			val := s[b].read()
+			if val.kind != KindArray {
+				fail("TypeError", "count requires an array")
+			}
+			s[a] = Int(int64(val.Len()))
+		case opBranchLT, opBranchLE:
+			r.step(3)
+			lhs := s[b].read()
+			var rhs Value
+			if c < 0 {
+				rhs = Int(ins.aux.(int64))
+			} else {
+				rhs = s[c].read()
+			}
+			if lhs.kind == KindInt && rhs.kind == KindInt {
+				if lhs.n > rhs.n || lhs.n == rhs.n && ins.op == opBranchLT {
+					pc = a
+				} else if f.fn.plans != nil && !r.vm.noFast {
+					if q, ok := f.fn.plans[pc-1].(*countLoop); ok && q.run(f, ins, rhs.n) {
+						pc = a
+					}
+				}
+			} else {
+				cmp := r.compare(lhs.share(), rhs.share(), false, 0)
+				if cmp > 0 || cmp == 0 && ins.op == opBranchLT {
+					pc = a
+				}
+			}
+		case opIncSlot:
+			p := s[a].target()
+			if p.kind == KindInt {
+				*p = addInt(p.n, int64(b))
+			} else {
+				*p = r.increment(p.read(), int64(b))
+			}
+		case opAddSlot:
+			p := s[a].target()
+			rhs := s[b].read()
+			if p.kind == KindInt && rhs.kind == KindInt {
+				*p = addInt(p.n, rhs.n)
+			} else {
+				*p = r.binary("+", p.read(), rhs)
+			}
+		case opSub, opMul, opLT, opLE, opBinary:
+			if ins.concat != 0 && !r.vm.noFast {
+				next := pc - 1 + int(ins.concat)
+				if next <= end && f.concat(code[pc-1:next]) {
+					pc = next
+					continue
+				}
+			}
+			if ins.op == opBinary && !r.vm.noFast && s[b].kind == s[c].kind && (s[b].kind == KindBool || s[b].kind == KindObject || s[b].kind == KindClosure) {
+				if op := ins.aux.(string); op == "===" || op == "!==" {
+					s[a] = Bool((s[b] == s[c]) == (op == "==="))
+					continue
+				}
+			}
+			if s[b].kind == KindInt && s[c].kind == KindInt {
+				switch ins.op {
+				case opBinary:
+					if !r.vm.noFast {
+						v, ok := integerBinary(ins.aux.(string), s[b].n, s[c].n)
+						if ok {
+							s[a] = v
+							continue
+						}
+					}
+				case opLE:
+					s[a] = Bool(s[b].n <= s[c].n)
+					continue
+				case opLT:
+					s[a] = Bool(s[b].n < s[c].n)
+					continue
+				case opMul:
+					s[a] = mulInt(s[b].n, s[c].n)
+					continue
+				case opSub:
+					if s[c].n != -1<<63 {
+						s[a] = addInt(s[b].n, -s[c].n)
+						continue
+					}
+				}
+			}
+			s[a] = r.binary(ins.aux.(string), s[b], s[c])
+		case opJump:
+			pc = a
+		case opFalse:
+			if !s[b].Bool() {
+				pc = a
+			}
+		case opTrue:
+			if s[b].Bool() {
+				pc = a
+			}
+		case opNull:
+			if s[b].IsNull() {
+				pc = a
+			}
+		case opNotNull:
+			if !s[b].IsNull() {
+				pc = a
+			}
+		case opDefined:
+			if s[b].kind != kindUndefined {
+				pc = a
+			}
+		case opEmptyArray:
+			r.entries(0)
+			p := s[a].target()
+			if p.kind == KindArray && p.arr().resetPacked() {
+				continue
+			}
+			*p = r.vm.packed(0)
+		case opAppend:
+			ar := r.writable(&s[a])
+			if len(ar.items) >= r.vm.limits.MaxArray {
+				limit("array size exceeded")
+			}
+			r.alloc(128)
+			ar.append(s[b])
+		case opSort:
+			site := ins.aux.(*callSite)
+			s[a] = f.sortVariable(site, s[b].read())
+		case opArray:
+			if ins.tuple != 0 && !r.vm.noFast {
+				next := pc - 1 + int(ins.tuple)
+				if next <= end && f.yieldTuple(code[pc-1:next], next) {
+					return genSuspend
+				}
+			}
+			r.entries(b)
+			s[a] = makeArray(b)
+		case opPush:
+			ar := s[a].arr()
+			if len(ar.items) >= r.vm.limits.MaxArray || len(ar.items) >= cap(ar.items) {
+				r.grow(ar, key{i: ar.next})
+			}
+			ar.append(s[b])
+		case opPut:
+			ar := s[a].arr()
+			k := mustKey(s[b])
+			if len(ar.items) >= r.vm.limits.MaxArray || len(ar.items) >= cap(ar.items) {
+				r.grow(ar, k)
+			}
+			ar.putKey(k, s[b], s[c])
+		case opSpread:
+			if s[b].kind != KindArray {
+				fail("TypeError", "array unpack requires an array")
+			}
+			ar := s[a].arr()
+			r.step(int64(s[b].Len()))
+			for _, p := range s[b].arr().items {
+				value := p.Value.copyMember()
+				if value.kind == kindRef {
+					ar.id = r.vm.id
+				}
+				if p.Key.kind == KindInt {
+					r.grow(ar, key{i: ar.next})
+					ar.append(value)
+				} else {
+					k := mustKey(p.Key)
+					r.grow(ar, k)
+					ar.putKey(k, p.Key, value)
+				}
+			}
+		case opIndex:
+			s[a] = indexValue(s[b], s[c], ins.aux == true).share()
+		case opPropTest:
+			s[a] = r.propertyTest(s[b], f.memberName(ins.aux.(access)), f, c != 0)
+		case opProp:
+			s[a] = r.property(s[b], f.memberName(ins.aux.(access)), f, c != 0).share()
+		case opStatic:
+			s[a] = r.staticValue(s[b], ins.aux.(string), f, c != 0).share()
+		case opClassConst:
+			s[a] = r.classConstant(s[b], ins.aux.(string), f)
+		case opWrite:
+			f.write(ins.aux.(*place), s[a])
+		case opUpdate:
+			site := ins.aux.(*updateSite)
+			l := site.target
+			if len(l.path) == 0 {
+				p := s[a].target()
+				if site.op == "+" && p.kind == KindInt && s[b].kind == KindInt {
+					*p = addInt(p.n, s[b].n)
+				} else if site.op == "." && p.kind == KindString && s[b].kind < KindArray && !r.vm.noFast {
+					part := s[b].String()
+					r.alloc(len(p.str()) + len(part))
+					appendParts(&r.concatBuf, p, []string{part})
+				} else {
+					*p = r.binary(site.op, p.read(), s[b])
+				}
+			} else {
+				v := r.binary(site.op, f.read(l, false), s[b])
+				f.write(l, v)
+			}
+		case opInc:
+			l := ins.aux.(*place)
+			var old, next Value
+			if len(l.path) == 0 {
+				p := s[l.base].target()
+				old = p.read()
+				if old.kind == KindInt {
+					next = addInt(old.n, int64(b))
+				} else {
+					next = r.increment(old, int64(b))
+				}
+				*p = next
+			} else {
+				old = f.read(l, false)
+				next = r.increment(old, int64(b))
+				f.write(l, next)
+			}
+			if c != 0 {
+				s[a] = old
+			} else {
+				s[a] = next
+			}
+		case opUnset:
+			f.unset(ins.aux.(*place))
+		case opAlias:
+			loc := ins.aux.([2]*place)
+			ref := f.ref(loc[1])
+			dst := loc[0]
+			if len(dst.path) == 0 {
+				f.rebind(dst.base, ref)
+			} else {
+				addr := f.addressOf(dst, false)
+				if addr.setter != nil || addr.typ != "" || addr.isString {
+					fail("Error", "cannot bind reference to typed property or string")
+				}
+				*addr.p = ref
+			}
+		case opAddRef:
+			ref := f.ref(ins.aux.(*place))
+			arr := s[a].arr()
+			arr.id = r.vm.id
+			if b < 0 {
+				if len(arr.items) >= r.vm.limits.MaxArray {
+					limit("array size exceeded")
+				}
+				arr.append(ref)
+			} else {
+				k := mustKey(s[b])
+				if i, ok := arr.find(k); ok {
+					arr.items[i].Value = ref
+				} else {
+					if len(arr.items) >= r.vm.limits.MaxArray {
+						limit("array size exceeded")
+					}
+					arr.put(k, ref)
+				}
+			}
+		case opCall:
+			s[a] = f.call(ins.aux.(*callSite))
+		case opClosure:
+			s[a] = f.makeClosure(ins.aux.(*closureSite))
+		case opInstance:
+			name := s[c].String()
+			if s[c].kind == KindObject {
+				name = s[c].ClassName()
+			}
+			s[a] = Bool(r.instance(s[b], name, f))
+		case opEcho:
+			r.output(r.text(s[a]))
+		case opReturn:
+			f.result = Null()
+			if a >= 0 {
+				f.result = s[a]
+			}
+			return -1
+		case opIter:
+			var src Value
+			if b >= 0 {
+				src = s[b]
+			}
+			s[a] = f.iter(ins.aux.(*iterSite), src)
+		case opNext:
+			site := ins.aux.(*iterSite)
+			if f.fn.plans != nil && !r.vm.noFast {
+				switch q := f.fn.plans[pc-1].(type) {
+				case *eachLoop:
+					if q.call != nil && q.call.receiver < 0 && r.vm.native != nil {
+						if host := r.vm.native[q.call.name]; host != nil && host.intUnary == nil && r.vm.funcs[q.call.name] == nil {
+							if q.callHost(f, site, &s[b], a, host) {
+								pc = a - 2
+								continue
+							}
+							break
+						}
+					}
+					if q.run(f, site, &s[b]) {
+						pc = a
+						continue
+					}
+				case *matchRows:
+					if q.run(f, site, &s[b]) {
+						pc = a
+						continue
+					}
+				case *guardedSum:
+					if q.run(f, site, &s[b]) {
+						pc = a
+						continue
+					}
+				case *intBlock:
+					if q.run(f, site, &s[b]) {
+						pc = a
+						continue
+					}
+				}
+			}
+			if !f.next(site, &s[b]) {
+				pc = a
+			} else if !site.byRef {
+				if ins.tuple != 0 && !r.vm.noFast && pc+int(ins.tuple) <= end && f.unpack(code[pc:pc+int(ins.tuple)], site, s[site.val]) {
+					pc += int(ins.tuple)
+				} else {
+					s[site.val].share()
+				}
+			}
+		case opGlobal:
+			f.rebind(a, r.vm.global(ins.aux.(string)).promote())
+		case opStaticLocal:
+			if f.main {
+				p := s[b].target()
+				if p.kind == kindUndefined {
+					*p = Null()
+				} else {
+					pc = a
+				}
+				continue
+			}
+			var p *Value
+			if f.closure != nil {
+				if f.closure.statics == nil {
+					f.closure.statics = make(map[int]*Value)
+				}
+				p = f.closure.statics[b]
+				if p == nil {
+					r.alloc(96)
+					p = new(Value)
+					f.closure.statics[b] = p
+				} else {
+					pc = a
+				}
+			} else {
+				k := staticKey{f.fn, b, f.class}
+				p = r.vm.statics[k]
+				if p == nil {
+					r.alloc(96)
+					p = new(Value)
+					table(&r.vm.statics)[k] = p
+				} else {
+					pc = a
+				}
+			}
+			s[b].dropBinding()
+			s[b] = Value{kind: kindRef, data: p}
+		case opDefine:
+			r.vm.define(ins.aux.(string), s[a])
+		case opDeclare:
+			switch x := ins.aux.(type) {
+			case *classDef:
+				r.declareClasses([]*classDef{x})
+			case *function:
+				r.alloc(96)
+				r.vm.function(x)
+			}
+		case opCheck:
+			typ := ins.aux.(string)
+			if b != 0 {
+				items := s[a].arr().items
+				for i, p := range items {
+					items[i].Value = r.coerce(p.Value, typ, f.strictArgs, f)
+				}
+			} else {
+				p := s[a].target()
+				*p = r.coerce(p.read(), typ, f.strictArgs, f)
+			}
+		case opPromote:
+			if f.self.kind != KindObject {
+				fail("Error", "no instance for promoted property")
+			}
+			key := ins.aux.(string)
+			p, _ := r.propertyAddress(f.self.obj(), key, f)
+			if m := propertyField(f.self.obj(), key, f); m != nil && m.readonly && p.kind != kindUndefined {
+				fail("Error", "cannot reinitialize readonly property %s", key)
+			}
+			*p = s[a].read().share()
+		case opThrow:
+			r.throw(s[a])
+		case opUnhandled:
+			fail("UnhandledMatchError", "unhandled match case")
+		case opTry:
+			block := ins.aux.(*tryBlock)
+			if f.gen != nil {
+				f.gen.push(block)
+				return genContinue
+			}
+			pc = f.protect(block)
+		case opYield:
+			f.gen.emit(pc, a, b, c, false)
+			return genSuspend
+		case opYieldFrom:
+			f.gen.delegateTo(pc, a, s[b])
+			return genContinue
+		case opJoin:
+			var buf strings.Builder
+			for _, i := range ins.aux.([]int) {
+				part := r.text(s[i])
+				r.alloc(len(part))
+				buf.WriteString(part)
+			}
+			s[a] = String(buf.String())
+		default:
+			fail("InternalError", "invalid instruction")
+		}
+	}
+	return pc
+}

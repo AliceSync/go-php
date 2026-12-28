@@ -1,0 +1,81 @@
+# 架构设计
+
+go-php 用 Go 实现词法分析、语法解析、寄存器指令编译和解释执行。编译结果只保存代码与元数据，宿主把运行状态交给各自的 VM。运行时不启动 PHP 进程，也不加载 Zend 或本机机器码。
+
+```text
+PHP source → lexer → parser → compiler ──┐
+                                         ├─→ Program / Modules ─┬─→ VM A → Go A
+GPHS → decrypt → GPHO → read + verify ───┘                      └─→ VM B → Go B
+```
+
+图中的 GPHS 路径表示加密的指令包。加密源码由 `OpenSource` 还原后走源码编译路径。
+
+## 状态归属
+
+| 生命周期 | 所有者 | 主要内容 | 共享规则 |
+| --- | --- | --- | --- |
+| 编译或加载后 | `*Program`、`*Modules` | 指令、函数原型、类描述、优化候选、逻辑路径 | 只读，可供多个 VM 并发使用 |
+| 会话 | `*VM` | 全局变量、函数表、类、静态属性、枚举实例、已加载路径、帧缓存、Go 绑定 | 单执行流独占。`Reset` 清除 PHP 状态并更换对象身份标识 |
+| 顶层调用 | `run` | 上下文、剩余步数、深度、分配与输出计量、当前回调 | 嵌套 PHP 调用、模块加载和 Go 回调共享。退出时生成 `LastStats` |
+| 函数调用 | `frame` | 程序计数器、变量槽、临时值、作用域、引用目标 | 普通帧返回后清空，按调用深度复用。生成器有独立帧 |
+| 生成器挂起期间 | `generator` | 执行位置、局部变量、当前键值、委托和异常处理区间 | 属于创建它的 VM，下一次恢复时使用当次调用的预算 |
+
+首个全局变量的绑定直接存放在 VM 中，其他全局变量按需建表。引用单元单独分配，避免闭包等对象仅因持有一个引用就保留整个 VM。`Reset` 同时清空两处绑定。[实现](../vm.go) · [加载、重绑定与重置测试](../global_table_test.go)
+
+宿主注册的闭包、`io.Writer`、数据库连接等由 Go 应用持有。多个 VM 共用这些对象时，宿主负责同步和访问控制。`Reset` 保留绑定、模块集、输出和限制，不能替换模块集或清理闭包捕获的数据。
+
+## 编译、加载与执行
+
+1. [词法器](../lexer.go)处理 PHP 标签、模板、字符串和数字。[语句解析](../parser.go)、[表达式解析](../expression.go)与[名称解析](../namespace.go)生成语法结构。
+2. [编译器](../program.go)把局部变量映射为槽位，分别编译[表达式](../compile_expr.go)和[控制流](../compile_stmt.go)。顶层函数和类描述与入口指令分开保存。条件声明在对应指令执行时注册。
+3. 可用 `MarshalBinary` 把基线指令写为 GPHO，或用 `Seal` 加密。加载时[读取结构](../opcode_read.go)并[校验操作数和跳转](../opcode_verify.go)。明文包仅用于可信缓存。持久化格式不保存会话、密钥或宿主函数。见[格式与发布](OPCODE.md)。
+4. [优化器](../optimize.go)在编译或加载时分析指令。执行前再核对类型、溢出、引用及预算条件，条件不符时执行原指令。优化计划不写入指令包。`WithOptimizations(false)` 可建立[基线对照](OPTIMIZER.md)。
+5. [VM](../vm.go)在 `Run` 或模块加载时检查函数重名并解析类依赖，再运行入口。[解释循环](../execute.go)按当前 PC 取指，读取或更新槽位，通过[调用分派](../call.go)进入 PHP 函数、方法、[内建操作](../builtin.go)或 [Go 绑定](../native.go)。
+
+例如 [`sum10000`](../testdata/workloads.php) 的循环在 [PC 5](INSTRUCTIONS.md) 比较边界。优化器能证明整数范围、步数和别名满足要求时，把连续累加合并为等差求和。遇到可能溢出的数据则保留逐步执行，以便在正确位置转成浮点。这个优化解释了该项与[常规脚本耗时](TIMINGS.md)的差距。
+
+## 值、数组与对象
+
+[`Value`](../value.go)保存类型标记、标量和可选数据。普通变量按值传递。[写入路径](../place.go)处理变量、下标、属性和别名。引用指向共享单元。对象、闭包和生成器携带所属 VM 的标识，跨 VM 或重置后不能再使用。
+
+[数组](../array.go)用 `items []Pair` 保存遍历顺序，索引只负责定位。键按顺序为 `0..n-1` 时直接寻址。对其他键序，8 项以内线性查找，超过 8 项按键的类型和范围选择小整数位置表或散列表。覆盖只改值，删除会压紧条目，新键写到末尾。`next` 单独记录[下一个追加键](ARRAYS.md#append)，删除不会重算它。
+
+数组共享后只在写入时分离修改的路径，嵌套对象仍保持身份。最多 4 项的初始条目可以和数组头一起分配，扩容后清除旧槽中的指针。[存储与索引测试](../array_layout_test.go)
+
+按引用遍历会把当前元素绑定到变量。变量移到下一项、解除绑定或离开局部作用域后，临时绑定不应让今后分离的数组副本继续共享该元素。显式别名与引用捕获需要保留共享单元。遇到删除时才分配插入序号表，让嵌套遍历和挂起的生成器分别按序号恢复。[引用与迭代测试](../iteration_test.go)
+
+[宿主输入检查](../vm.go)为已经共享且只含标量和纯数组的树保存最大子数组宽度与嵌套深度。摘要用原子操作发布，后续传入时重新核对接收方限制。遇到引用、活动的引用遍历、对象、闭包或环时，不给相应祖先建立摘要。摘要不包含 VM、字段地址或宿主数据。
+
+[比较](../operators.go)按值类型选择数值或字符串规则。[排序](../sort.go)按模式选择整数排序、稳定排序或保留原序号的比较路径。脚本比较器与外层调用共用预算。排序完成后才写回目标。重编键或保留键由[具体函数](COMPATIBILITY.md#sort)决定。
+
+[类与继承](../class.go)、[接口和 trait](../compose.go)、[属性](../properties.go)在 VM 中链接。类常量和属性初值按需计算。[枚举](../enum.go)按 VM 延迟创建单例和反向查找表，验证类型及重复值后才发布。
+
+<a id="modules"></a>
+
+## 虚拟模块与作用域
+
+[`CompileModules`](../modules.go)接收逻辑路径到源码的映射。`CompileFS` 只在编译时读取显式列出的文件，之后不保留文件系统。磁盘文件的权限和符号链接由宿主控制。运行时不查找工作目录、`include_path` 或 URL。
+
+| 请求 | 解析方式 |
+| --- | --- |
+| 登记模块、`RunFile` 入口 | 虚拟根下的规范相对路径，如 `rules/main.php` |
+| 从 `rules/main.php` 引入 `./tax.php` | 只查 `rules/tax.php` |
+| 从 `rules/main.php` 引入 `../tax.php` | 只查根下的 `tax.php`，禁止越出虚拟根 |
+| 从 `rules/main.php` 引入 `tax.php` | 先查根下的 `tax.php`，找不到时查 `rules/tax.php` |
+| 空名、绝对路径、反斜线、冒号、NUL、超过 4,096 字节 | 拒绝 |
+
+`require` 和 `RunFile` 每次执行。`require_once` 在规范路径已登记时直接返回 `true`。链接成功后、正文执行前写入登记表，因此循环的 `require_once` 能停止，正文抛错也会留下记录。普通引入借用调用者的局部变量与 `$this`，函数和类声明留在 VM 内。[模块测试](../modules_test.go)
+
+## 挂起、回调与取消
+
+[生成器](../generator.go)在 `yield` 处保存帧，暂停时解除与当前 `run` 的关联，不为每个生成器启动 goroutine。`yield from` 委托给数组或子生成器。完整消费或显式 `CloseGenerator` 可以执行待处理的 `finally`。关闭尚未启动的生成器不会执行其正文。
+
+Go 回调用当前 `*php.Call` 同步重入。VM 暂停外层回调令牌，内层调用结束后恢复。退出回调后令牌失效。[回调测试](../native_loop_test.go)
+
+计费跨过 256 步边界及部分耗时操作前后会检查取消。普通 PHP 异常进入脚本的处理区间。[超限、取消和宿主故障](../errors.go)直接终止调用。失败时先前的状态和副作用保留。内存计费不覆盖全部 Go 堆，取消不能抢占阻塞的宿主操作。见[运行配额](OPERATIONS.md#limits)及[安全边界](../SECURITY.md)。
+
+## 实现参考
+
+- PHP 手册中的[数组](https://www.php.net/manual/en/language.types.array.php)、[数字字符串](https://www.php.net/manual/en/language.types.numeric-strings.php)、[比较](https://www.php.net/manual/en/language.operators.comparison.php)、[运算符优先级](https://www.php.net/manual/en/language.operators.precedence.php)和[排序](https://www.php.net/manual/en/array.sorting.php)。
+- PHP 手册中的[引入作用域](https://www.php.net/manual/en/function.include.php)、[require_once](https://www.php.net/manual/en/function.require-once.php)、[生成器](https://www.php.net/manual/en/language.generators.syntax.php)、[Generator 方法](https://www.php.net/manual/en/class.generator.php)与[枚举](https://www.php.net/manual/en/language.enumerations.basics.php)。
+- 非传递比较和自然序的行为参考了 PHP 项目的 [Zend 排序](https://github.com/php/php-src/blob/PHP-8.5/Zend/zend_sort.c)与[自然序比较](https://github.com/php/php-src/blob/PHP-8.5/ext/standard/strnatcmp.c)。本项目用 Go 实现，测试对照见[固定用例](../testdata/php85.json)。

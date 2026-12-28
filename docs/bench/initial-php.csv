@@ -1,0 +1,10 @@
+block,group,engine,version,opcache,cached,jit_enabled,jit_on,jit_kind,jit_buffer
+1,scenarios,jit,8.5.4,1,2,1,1,5,67108848
+1,scenarios,opcache,8.5.4,1,2,0,0,0,0
+1,scenarios,cli,8.5.4,0,0,0,0,-1,0
+2,scenarios,cli,8.5.4,0,0,0,0,-1,0
+2,scenarios,opcache,8.5.4,1,2,0,0,0,0
+2,scenarios,jit,8.5.4,1,2,1,1,5,67108848
+3,scenarios,opcache,8.5.4,1,2,0,0,0,0
+3,scenarios,jit,8.5.4,1,2,1,1,5,67108848
+3,scenarios,cli,8.5.4,0,0,0,0,-1,0
