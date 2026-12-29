@@ -101,9 +101,10 @@ func (f *frame) integerPair(site *callSite) (Value, bool) {
 	defer r.endNative(prev)
 	z := protectedPair(fn.intPair, x.n, y.n)
 	r.poll()
+	r.deliverError()
 	return Int(z), true
 }
-func (f *frame) call(site *callSite) (Value, *Error) {
+func (f *frame) call(site *callSite, ins *instruction, pc int) (Value, *Error) {
 	r := f.r
 	if len(site.args) == 2 && site.op == "call" && r.vm.native != nil && !r.vm.noFast {
 		if v, ok := f.integerPair(site); ok {
@@ -131,7 +132,13 @@ func (f *frame) call(site *callSite) (Value, *Error) {
 	case "::":
 		return r.staticCall(f.slots[site.target], name, site.methodKey, a, f)
 	default:
-		return r.instanceCall(f.slots[site.target], name, site.methodKey, a, f)
+		v := f.slots[site.target]
+		if site.dynamic < 0 {
+			if m := f.cachedMethod(v, site.methodKey, ins, pc); m != nil {
+				return r.resolvedMethod(v, v.obj(), m, a, f)
+			}
+		}
+		return r.instanceCall(v, name, site.methodKey, a, f)
 	}
 }
 func (r *run) invokeNamed(fn *function, a arguments, f *frame) (Value, *Error) {
@@ -140,12 +147,12 @@ func (r *run) invokeNamed(fn *function, a arguments, f *frame) (Value, *Error) {
 			return r.recursive(fn, a, f), nil
 		}
 		if fn.record != nil {
-			if v, ok := r.recordCall(fn, nil, a); ok {
+			if v, ok := r.recordCall(fn, nil, a, nil, nil); ok {
 				return v, nil
 			}
 		}
 		if fn.leaf != nil || fn.paths != nil || fn.formula != nil {
-			if v, ok := r.fastLeaf(fn, a); ok {
+			if v, ok := r.fastLeaf(fn, a, nil, nil); ok {
 				return v, nil
 			}
 		}
@@ -162,7 +169,8 @@ func (r *run) named(name string, a arguments, f *frame) (Value, *Error) {
 func (r *run) builtinOrHost(name string, a arguments) Value {
 	for _, m := range a.meta {
 		if m.name != "" {
-			fail("Error", "named arguments require a PHP function")
+			a = autoloadNamed(name, a)
+			break
 		}
 	}
 	if fn := r.vm.native[name]; fn != nil {
@@ -175,7 +183,7 @@ func (r *run) builtinOrHost(name string, a arguments) Value {
 	return Null()
 }
 func instanceMethod(c *class, name string, f *frame) *field {
-	if caller := parentScope(f); caller != nil && c.derives(caller) {
+	if caller := parentScope(f); caller != nil && caller != c && c.derives(caller) {
 		if private := caller.methods[name]; private != nil && private.access == "private" {
 			return private
 		}
@@ -205,28 +213,42 @@ func (r *run) instanceCall(v Value, raw, name string, a arguments, f *frame) (Va
 		return r.enumCall(c, name, a, f), nil
 	}
 	m := instanceMethod(c, name, f)
-	if (m == nil || !visible(m, f)) && name != "__call" {
-		if hook := c.method("__call"); hook != nil {
-			return r.overload(hook, scope{self: v, class: hook.owner, called: c}, raw, a, f), nil
+	if m == nil && c.throwable {
+		if result, ok := r.throwableMethod(o, name, a, f); ok {
+			return result, nil
 		}
 	}
-	if m == nil && c.throwable {
-		switch name {
-		case "getmessage":
-			return String(o.message), nil
-		case "getcode":
-			return Int(o.code), nil
+	accessible := m != nil && visible(m, f)
+	if !accessible && name != "__call" {
+		if hook := c.method("__call"); hook != nil {
+			return r.overload(hook, scope{self: v, class: hook.owner, called: c}, raw, a, f), nil
 		}
 	}
 	if m == nil {
 		fail("Error", "undefined method %s::%s", c.name, name)
 	}
-	checkAccess(m, f)
+	if !accessible {
+		checkAccess(m, f)
+	}
+	return r.resolvedMethod(v, o, m, a, f)
+}
+func (r *run) resolvedMethod(v Value, o *object, m *field, a arguments, f *frame) (Value, *Error) {
+	c := o.class
 	if m.static {
 		v = Null()
-	} else if !r.vm.noFast && m.method != nil && m.method.mutation != nil {
-		if result, ok := r.mutate(m, o, a); ok {
-			return result, nil
+	} else if fn := m.method; !r.vm.noFast && fn != nil {
+		if fn.mutation != nil {
+			if result, ok := r.mutate(m, o, a); ok {
+				return result, nil
+			}
+		} else if fn.leaf != nil || fn.paths != nil || fn.formula != nil {
+			if result, ok := r.fastLeaf(fn, a, o, m.owner); ok {
+				return result, nil
+			}
+		} else if fn.record != nil {
+			if result, ok := r.recordCall(fn, nil, a, o, m.owner); ok {
+				return result, nil
+			}
 		}
 	}
 	return r.invokePHP(m.method, scope{self: v, class: m.owner, called: c}, a, f, false)
@@ -243,24 +265,22 @@ func (r *run) staticCall(v Value, raw, name string, a arguments, f *frame) (Valu
 		return r.enumCall(c, name, a, f), nil
 	}
 	m := c.method(name)
+	if m == nil && c.throwable && f != nil && f.self.kind == KindObject && f.self.obj().class.derives(c) && name == "__construct" {
+		r.initThrowable(f.self.obj(), a, f)
+		return Null(), nil
+	}
 	if (m == nil || !visible(m, f)) && name != "__callstatic" {
 		if hook := c.method("__callstatic"); hook != nil {
 			return r.overload(hook, scope{class: hook.owner, called: c}, raw, a, f), nil
 		}
 	}
-	if m == nil && c.throwable && f != nil && f.self.kind == KindObject && name == "__construct" {
-		if len(a.values) > 0 {
-			f.self.obj().message = r.text(a.values[0])
-		}
-		if len(a.values) > 1 {
-			f.self.obj().code = a.values[1].Int()
-		}
-		return Null(), nil
-	}
 	if m == nil {
 		fail("Error", "undefined method %s::%s", c.name, name)
 	}
 	checkAccess(m, f)
+	if m.abstract {
+		fail("Error", "cannot call abstract method %s::%s", c.name, name)
+	}
 	sc := scope{class: m.owner, called: c}
 	if f != nil && v.kind == KindString && (nameIs(v.str(), "self") || nameIs(v.str(), "parent")) {
 		sc.called = f.called
@@ -280,9 +300,15 @@ func (r *run) callable(v Value) bool {
 	case KindObject:
 		return v.obj().class.method("__invoke") != nil
 	case KindString:
-		n := lower(strings.TrimPrefix(v.str(), "\\"))
-		if c, m, ok := strings.Cut(n, "::"); ok {
-			cl := r.vm.classNamed(c)
+		raw := strings.TrimPrefix(v.str(), "\\")
+		n := lower(raw)
+		if c, m, ok := strings.Cut(raw, "::"); ok {
+			m = lower(m)
+			key := lower(c)
+			cl := r.vm.classNamed(key)
+			if cl == nil {
+				cl = r.autoload(c, key)
+			}
 			if cl == nil {
 				return false
 			}
@@ -290,7 +316,7 @@ func (r *run) callable(v Value) bool {
 				return true
 			}
 			fn := cl.method(m)
-			return fn != nil && fn.static && fn.access == "public"
+			return fn != nil && !fn.abstract && fn.static && fn.access == "public"
 		}
 		return r.vm.funcs[n] != nil || r.vm.native[n] != nil || builtins[n] != nil
 	case KindArray:
@@ -320,8 +346,10 @@ func (r *run) callValue(v Value, a arguments, f *frame) Value {
 func (r *run) indirect(v Value, a arguments, f *frame) (Value, *Error) {
 	switch v.kind {
 	case KindString:
-		n := lower(strings.TrimPrefix(v.str(), "\\"))
-		if c, m, ok := strings.Cut(n, "::"); ok {
+		raw := strings.TrimPrefix(v.str(), "\\")
+		n := lower(raw)
+		if c, m, ok := strings.Cut(raw, "::"); ok {
+			m = lower(m)
 			return r.staticCall(String(c), m, "", a, f)
 		}
 		return r.named(n, a, f)
@@ -332,7 +360,7 @@ func (r *run) indirect(v Value, a arguments, f *frame) (Value, *Error) {
 			return r.indirect(cl.target, a, bound)
 		}
 		if cl.fn.record != nil && !r.vm.noFast {
-			if v, ok := r.recordCall(cl.fn, cl.captured, a); ok {
+			if v, ok := r.recordCall(cl.fn, cl.captured, a, nil, nil); ok {
 				return v, nil
 			}
 		}
@@ -558,7 +586,7 @@ func (f *frame) firstClass(site *callSite, name string) Value {
 		c := r.resolve(f.slots[site.target], f)
 		m := c.method(name)
 		if !c.enumMethod(name) {
-			if m == nil || !m.static {
+			if m == nil || m.abstract || !m.static {
 				fail("Error", "invalid static callable %s", name)
 			}
 			checkAccess(m, f)
@@ -569,11 +597,14 @@ func (f *frame) firstClass(site *callSite, name string) Value {
 		if obj.kind != KindObject {
 			fail("Error", "callable requires object")
 		}
-		m := obj.obj().class.method(name)
-		if m == nil {
-			fail("Error", "undefined method %s", name)
+		// Generator methods are built-ins and have no field table.
+		if obj.obj().gen == nil || !generatorMethodName(name) {
+			m := obj.obj().class.method(name)
+			if m == nil {
+				fail("Error", "undefined method %s", name)
+			}
+			checkAccess(m, f)
 		}
-		checkAccess(m, f)
 		target = List(obj, String(name))
 	default:
 		fail("Error", "invalid first-class callable")

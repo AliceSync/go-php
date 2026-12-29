@@ -1,0 +1,47 @@
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkProjectPool/Full           	    2089	    189315 ns/op	   32860 B/op	     515 allocs/op
+BenchmarkProjectPool/Full           	    2114	    188229 ns/op	   32859 B/op	     515 allocs/op
+BenchmarkProjectPool/Full           	    2287	    188502 ns/op	   32857 B/op	     515 allocs/op
+BenchmarkProjectPool/Full           	    1693	    213974 ns/op	   32866 B/op	     515 allocs/op
+BenchmarkProjectPool/Full           	    2292	    181615 ns/op	   32857 B/op	     515 allocs/op
+BenchmarkProjectPool/Full           	    2732	    175789 ns/op	   32853 B/op	     515 allocs/op
+BenchmarkProjectPool/Full           	    2344	    194472 ns/op	   32857 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-4         	    5950	     61737 ns/op	   32871 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-4         	    6674	     60385 ns/op	   32867 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-4         	    7501	     64215 ns/op	   32863 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-4         	    5707	     61384 ns/op	   32872 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-4         	    6296	     63495 ns/op	   32869 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-4         	    6392	     61350 ns/op	   32868 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-4         	    7014	     60913 ns/op	   32865 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-8         	    9204	     45698 ns/op	   32883 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-8         	    8182	     43951 ns/op	   32889 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-8         	   10119	     43715 ns/op	   32879 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-8         	    8442	     42506 ns/op	   32887 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-8         	   10000	     41602 ns/op	   32879 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-8         	    7971	     44830 ns/op	   32891 B/op	     515 allocs/op
+BenchmarkProjectPool/Full-8         	    8702	     48800 ns/op	   32886 B/op	     515 allocs/op
+BenchmarkProjectPool/Sparse         	   68238	      5559 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse         	   76081	      5760 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse         	   64784	      5898 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse         	   75745	      5485 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse         	   81024	      5294 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse         	   80046	      5526 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse         	   78334	      5348 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-4       	  238898	      1950 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-4       	  228886	      1979 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-4       	  201579	      2078 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-4       	  204642	      1984 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-4       	  227635	      2070 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-4       	  171903	      2214 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-4       	  229615	      1952 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-8       	  228538	      1951 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-8       	  251522	      1746 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-8       	  225735	      1623 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-8       	  276627	      1611 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-8       	  255818	      1664 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-8       	  254151	      1735 ns/op	    1168 B/op	      23 allocs/op
+BenchmarkProjectPool/Sparse-8       	  266260	      1641 ns/op	    1168 B/op	      23 allocs/op
+PASS

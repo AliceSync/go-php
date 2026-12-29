@@ -1,0 +1,41 @@
+Runtime controls, diagnostics, deployment and adaptive execution
+Linux 7.0.0-48-generic amd64, Go 1.27.5, GOWORK=off GOTOOLCHAIN=local GOPROXY=off
+CGO_ENABLED=0 except race tests. Reference tools extracted locally, no system installation.
+Ubuntu-signed package indexes and the five SHA-256 digests in ../tools.txt were checked.
+PHP 8.5.4 CLI and GCC 15.2.0. No third-party Go modules.
+
+PASS go test -count=1 -shuffle=on ./...
+PASS go vet ./...
+PASS GOARCH=386 go test -count=1 ./...
+PASS bash scripts/test.sh check
+PASS bash scripts/test.sh offline
+  24 pinned php-src files verified, 0 downloaded
+PASS bash scripts/test.sh reference
+  956/956 PHP 8.5 reference expectations
+  512 integer datasets, 512 sort datasets (26831 rows), 1074 orders
+  6 showcase scripts x 99 inputs, SPL/autoload and exception handling
+  128 sets x 64 object operations; delegation and exception chains
+  PHP, independent Go model and 5 VM paths agree on the runtime corpus
+PASS go run scripts/checks/arrays.go
+  16 cases, 1500 states and 354451 entries per mode, 4 modes
+PASS bash scripts/test.sh race
+PASS CGO_ENABLED=1 go test -count=3 -cpu=1,4,8 -race -shuffle=on -run '^Test(Request|Execution|Adaptive|Analyze|Deployments|Diagnostics|Profile|Debugger|Runtime|PoolRuntime|PoolProfiler)' . ./pool ./scripts ./examples/runtime
+PASS go test -count=2 -cpu=1,4,8 -shuffle=on -run '^Test(GC|VMIsolationStress|VMHandleIsolation|BusyVMIsolation|VMBudgetIsolation|ProjectSessionGC)' -v .
+  128 VMs x 2 epochs, 32768 stateful calls per run, 6 runs
+PASS go test -run '^$' -fuzz '^FuzzCompileImage$' -fuzztime 5s -parallel=2 .
+  18 executions, smoke only
+PASS go test -run '^$' -fuzz '^FuzzSpecializations$' -fuzztime 5s -parallel=2 .
+  34441 executions
+PASS go test -run '^$' -fuzz '^FuzzGeneratorTransitions$' -fuzztime 5s -parallel=2 .
+  81647 executions
+PASS python3 -I scripts/report.py
+PASS go run ./examples/errors
+  caught=true type=RuntimeException code=503
+  price=850 source=quote.php:3 cause_matched=true
+PASS go run ./examples/runtime
+  version=1 source=1 price=225 warnings=0
+  version=2 source=2 price=240 warnings=0
+  version=3 source=1 price=225 warnings=0
+  executions=3 fee_calls=3 fourth=limited
+
+Benchmarks in ../../CONTROL_BENCH.md. No HTTP load or native PHP speed comparison in this round.

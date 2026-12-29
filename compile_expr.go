@@ -226,10 +226,14 @@ func (c *compiler) eval(e *expr, quiet bool) int {
 			c.emit(opYield, line, dst, key, value, nil)
 		}
 		return dst
-	case "require", "require_once", "require_one":
+	case "require", "require_once", "require_one", "include", "include_once":
 		name := c.expression(e.x)
 		dst := c.temp()
-		c.emit(opRequire, line, dst, name, asInt(e.op != "require"), nil)
+		op := opRequire
+		if e.op == "include" || e.op == "include_once" {
+			op = opInclude
+		}
+		c.emit(op, line, dst, name, asInt(e.op != "require" && e.op != "include"), nil)
 		return dst
 	case "name":
 		dst := c.temp()

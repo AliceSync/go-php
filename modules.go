@@ -3,11 +3,11 @@ package php
 import (
 	"context"
 	"fmt"
-	"io"
 	"io/fs"
 	"path"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Modules is an immutable set of precompiled scripts. It can be shared across
@@ -37,19 +37,14 @@ func CompileFS(fsys fs.FS, names ...string) (*Modules, error) {
 		return nil, fmt.Errorf("nil module filesystem")
 	}
 	return compileSet(names, func(n string) (string, error) {
-		f, err := fsys.Open(n)
+		src, found, err := readModule(context.Background(), fsys, n, maxSource, nil)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("%s: %w", n, err)
 		}
-		defer f.Close()
-		b, err := io.ReadAll(io.LimitReader(f, maxSource+1))
-		if err != nil {
-			return "", err
+		if !found {
+			return "", &fs.PathError{Op: "open", Path: n, Err: fs.ErrNotExist}
 		}
-		if len(b) > maxSource {
-			return "", fmt.Errorf("%s: %w: source too large", n, ErrLimit)
-		}
-		return string(b), nil
+		return src, nil
 	})
 }
 func compileSet(names []string, read func(string) (string, error)) (*Modules, error) {
@@ -72,11 +67,11 @@ func compileSet(names []string, read func(string) (string, error)) (*Modules, er
 	return m, nil
 }
 
-// WithModules grants access to this fixed set of source modules. The VM
-// never opens paths supplied by PHP or falls back to the operating system.
-func WithModules(m *Modules) Option { return func(vm *VM) { vm.modules = m } }
+// WithModules grants access to a fixed set of precompiled modules.
+// Only WithFS can grant access to additional files at execution time.
+func WithModules(m *Modules) Option { return func(vm *VM) { vm.project = nil; vm.modules = m } }
 
-// RunFile loads a named entry point from WithModules. As with require, a
+// RunFile loads a named entry point from WithModules or WithFS. As with require, a
 // module that completes without an explicit return produces integer 1.
 func (vm *VM) RunFile(ctx context.Context, name string) (Value, error) {
 	return vm.execute(ctx, func(r *run) Value {
@@ -87,28 +82,40 @@ func (vm *VM) RunFile(ctx context.Context, name string) (Value, error) {
 	})
 }
 func (r *run) load(caller *frame, name string, once bool) Value {
+	return r.loadModule(caller, name, once, false)
+}
+
+// Resolve canonical root names without normalization. These keys have
+// already been validated both at compilation and during image loading.
+func (r *run) loadModule(caller *frame, name string, once, optional bool) Value {
 	r.poll()
-	if len(name) == 0 || len(name) > 4096 || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\:\x00") {
+	if len(name) == 0 || len(name) > 4096 {
 		fail("Error", "invalid require path")
 	}
 	mods := r.vm.modules
-	if mods == nil {
-		fail("Error", "require is disabled without WithModules")
+	var p *Program
+	if mods != nil {
+		p = mods.files[name]
 	}
-	// Logical root names win for bare paths, including __DIR__ expansions.
-	// Explicit ./ and ../ are always relative to the requesting module.
-	resolved := path.Clean(name)
-	explicit := strings.HasPrefix(name, "./") || strings.HasPrefix(name, "../")
-	if (explicit || mods.files[resolved] == nil) && caller != nil && validFile(caller.fn.file) {
-		resolved = path.Join(path.Dir(caller.fn.file), name)
+	// Cached source keys passed the same canonical path validation as
+	// static modules. A hit needs no path cleaning or directory join.
+	if p == nil && r.vm.fsys != nil {
+		p = r.vm.fsys.files[name]
 	}
-	if !validFile(resolved) {
-		fail("Error", "require path outside the module set")
-	}
-	p := mods.files[resolved]
 	if p == nil {
-		fail("Error", "required module %q was not registered", resolved)
+		p = r.findModule(caller, name)
+		if p == nil {
+			if optional {
+				r.diagnose(DiagnosticMissingInclude)
+				return Bool(false)
+			}
+			if mods == nil && r.vm.fsys == nil {
+				fail("Error", "require is disabled without WithModules or WithFS")
+			}
+			fail("Error", "required module %q was not registered", name)
+		}
 	}
+	resolved := p.main.file
 	if once && r.vm.included[resolved] {
 		return Bool(true)
 	}
@@ -124,6 +131,56 @@ func (r *run) load(caller *frame, name string, once bool) Value {
 		sc = scope{self: caller.self, class: caller.class, called: caller.called}
 	}
 	return r.invoke(p.main, sc, arguments{}, caller, true)
+}
+
+// Bare paths search the virtual root first and then the caller's
+// directory. Explicit relative paths only search the caller's directory.
+// Reject prohibited syntax before Clean can erase it.
+func modulePaths(file, name string) (first, relative string, valid bool) {
+	if !utf8.ValidString(name) || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\:\x00") {
+		return "", "", false
+	}
+	root := path.Clean(name)
+	relative = root
+	if validFile(file) {
+		relative = path.Join(path.Dir(file), name)
+	}
+	if relative != root && !strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../") && validFile(root) {
+		first = root
+	}
+	return first, relative, true
+}
+
+func (r *run) findModule(caller *frame, name string) *Program {
+	var file string
+	if caller != nil {
+		file = caller.fn.file
+	}
+	first, relative, valid := modulePaths(file, name)
+	if !valid {
+		fail("Error", "invalid require path")
+	}
+	if first != "" {
+		if p := r.moduleAt(first); p != nil {
+			return p
+		}
+	}
+	if !validFile(relative) {
+		fail("Error", "require path outside the module set")
+	}
+	return r.moduleAt(relative)
+}
+
+func (r *run) moduleAt(name string) *Program {
+	if mods := r.vm.modules; mods != nil {
+		if p := mods.files[name]; p != nil {
+			return p
+		}
+	}
+	if src := r.vm.fsys; src != nil {
+		return src.compile(r, name)
+	}
+	return nil
 }
 
 // Including a file borrows the calling scope. Variables not present in

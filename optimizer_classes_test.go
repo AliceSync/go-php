@@ -90,7 +90,7 @@ func TestClassPlanExclusions(t *testing.T) {
 		`class A {public static $value;} A::$value=1;return A::$value;`,
 		`class A {public $value=1;}return (new A)->value;`,
 		`class A {const C=1;} return A::C;`,
-		`enum A:int {case First=1;} return A::First->value;`,
+		`enum A:int {case First=1;const N=2;} return A::First->value;`,
 		`class A extends Other {}`,
 		`class A {use Other;}`,
 		`class A implements Other {}`,

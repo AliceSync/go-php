@@ -157,6 +157,8 @@ def check_go(folder, published):
 def paired(folder, names=None, filename='paired.csv'):
     repeat = filename in ('web-repeat.csv', 'repeat.csv')
     rounds = 24 if repeat else 6
+    if filename == 'runtime.csv':
+        rounds = 8
     pairs = defaultdict(dict)
     seen = []
     for r in read(folder / filename):
@@ -170,7 +172,14 @@ def paired(folder, names=None, filename='paired.csv'):
         pairs[block, job][r['version']] = float(r['ns_op'])
         seen.append((block, job, pos))
     jobs = [job for block, job in pairs if block == 1]
-    require(1 <= len(jobs) <= 64 if repeat else len(jobs) == 64, 'wrong number of paired jobs')
+    if filename == 'runtime.csv':
+        expected = [('MethodCalls/'+n, 1) for n in ('units', 'row', 'pair', 'batch')]
+        expected.extend(('ShowcaseVM/'+g, 1) for g in ('ranking', 'stream', 'review', 'freight', 'build', 'stock'))
+        expected.extend(('ShowcaseParallel', p) for p in (1, 2, 4, 8, 14))
+        expected.extend((n, p) for p in (1, 4) for n in ('Quote/Pool', 'HTTPQuote'))
+        require(jobs == expected, 'unexpected runtime workloads')
+    else:
+        require(1 <= len(jobs) <= 64 if repeat else len(jobs) == 64, 'wrong number of paired jobs')
     require(seen == [(b, j, p) for b in range(1, rounds+1)
                      for j in jobs for p in (1, 2)], 'incomplete pairs')
     if filename == 'web-repeat.csv':
@@ -269,7 +278,12 @@ def calls(folder, published):
     print('Warm function samples', len(seen))
     print('median_ns', *modes)
     for group in groups:
-        print(group, *(median(samples[group, e]) for e in modes))
+        print(group, *(round(median(samples[group, e]), 4) for e in modes))
+    if 'before' in present:
+        print('warm_function median_before_over_current faster_pairs')
+        for group in groups:
+            ratios = [a / b for a, b in zip(samples[group, 'before'], samples[group, 'current'])]
+            print(group, f'{median(ratios):.4f}', sum(x > 1 for x in ratios))
 
 
 def showcase(folder, published=False):
@@ -374,10 +388,15 @@ def main():
     if published:
         print('Showcase revision compared with dd294ce')
         summarize(root / 'showcase', False, True)
+        current = root / 'optimization'
+        for file in ('runtime.csv', 'calls.csv', 'calls-php.csv', 'latency.csv', 'paired.csv', 'repeat.csv'):
+            require((current / file).is_file(), f'missing optimization/{file}')
+        print('Runtime revision compared with 0039fb0')
+        summarize(current, False, optimization=True)
     print('PASS')
 
 
-def summarize(root, published, latest=False):
+def summarize(root, published, latest=False, optimization=False):
     if latest:
         for file in ('timings.csv', 'php.csv', 'paired.csv', 'web.csv', 'showcase.csv',
                      'calls.csv', 'calls-php.csv', 'web-loopback.csv', 'repeat.csv', 'latency.csv'):
@@ -400,7 +419,7 @@ def summarize(root, published, latest=False):
                 print(category, mode, f'{wins}/{len(jobs)}', fast, slow, f'{ratio:.3f}')
     elif not any((root / f).exists() for f in ('go.csv', 'paired.csv', 'pgo.csv', 'initial-timings.csv',
                                                                'web.csv', 'web-paired.csv', 'web-loopback.csv', 'web-repeat.csv', 'repeat.csv', 'showcase.csv',
-                                                               'calls.csv', 'latency.csv')):
+                                                               'calls.csv', 'latency.csv', 'runtime.csv')):
         raise SystemExit('No supported benchmark CSV file found.')
     if published or (root / 'initial-timings.csv').exists():
         earlier, trials, options = timings(root, initial=True)
@@ -410,7 +429,11 @@ def summarize(root, published, latest=False):
         for n in earlier:
             print(n, *(median(trials[n, e]) for e in options))
     if published or (root / 'paired.csv').exists():
+        if optimization:
+            names, _, _ = timings(DATA / 'showcase')
         ratios = paired(root, names)
+        medians = [median(series) for series in ratios.values()]
+        print('faster jobs', sum(r > 1 for r in medians), 'median', round(median(medians), 4))
         print('Paired samples', len(ratios) * 12)
         print('job procs median_before_over_current faster_pairs')
         for (n, p), values in ratios.items():
@@ -441,13 +464,27 @@ def summarize(root, published, latest=False):
             print(n, p, f'{median(values):.4f}', sum(x > 1 for x in values))
     if (root / 'repeat.csv').exists():
         checks = paired(root, names, 'repeat.csv')
+        if optimization:
+            slowest = sorted(ratios, key=lambda job: median(ratios[job]))[:3]
+            require(list(checks) == slowest, 'expected the three slowest pairs to be retested')
         print('Follow-up job procs median_before_over_current faster_pairs')
         for (n, p), values in checks.items():
             print(n, p, f'{median(values):.4f}', sum(x > 1 for x in values))
+    if (root / 'runtime.csv').exists():
+        ratios = paired(root, filename='runtime.csv')
+        data = defaultdict(list)
+        for r in read(root / 'runtime.csv'):
+            data[r['benchmark'], int(r['procs']), r['version']].append(
+                (float(r['ns_op']), int(r['bytes_op']), int(r['allocs_op'])))
+        print('Runtime samples', len(ratios)*16)
+        print('job procs old_ns old_B old_allocs new_ns new_B new_allocs median_ratio faster_pairs')
+        for (job, p), values in ratios.items():
+            metrics = [round(median(col), 4) for v in ('before', 'current') for col in zip(*data[job, p, v])]
+            print(job, p, *metrics, f'{median(values):.4f}', sum(x > 1 for x in values))
     if (root / 'latency.csv').exists():
         latency(root)
     if (root / 'calls.csv').exists():
-        calls(root, latest)
+        calls(root, latest or optimization)
     if (root / 'showcase.csv').exists():
         showcase(root, latest)
     if published:

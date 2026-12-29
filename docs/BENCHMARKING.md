@@ -1,13 +1,13 @@
 # 复测与读数
 
-先从仓库根目录校验[本轮结果](SHOWCASE_BENCH.md)、[Web 初版](WEB_BENCH.md)与[首版报告](PERFORMANCE.md)。以下命令不执行 PHP 或测试程序。
+从仓库根目录校验[请求控制和自适应测试](CONTROL_BENCH.md)、[项目加载测试](PROJECT_BENCH.md)、[运行时测试](RUNTIME_BENCH.md)、[六组规则初版](SHOWCASE_BENCH.md)、[Web 初版](WEB_BENCH.md)与[首版报告](PERFORMANCE.md)。以下命令不执行 PHP 或测试程序。
 
 ```sh
 sha256sum -c docs/bench/source.sha256
 python3 -I scripts/report.py
 ```
 
-[源码清单](bench/source.sha256)覆盖当前源文件、测试、工具、示例输入、本轮 CSV、[并发与 GC](bench/showcase/scaling.tsv)、[进程峰值](bench/showcase/memory.tsv)和[采样摘要](bench/showcase/profiles.txt)。[订单池清单](bench/web-source.sha256)对应 `dd294ce`。[首版清单](bench/v1-source.sha256)对应 `40ca659`，仅含模块声明和根包运行时代码。修改解释器后校验不通过是正常现象。[统计脚本](../scripts/report.py)检查样本数量、进程顺序、PHP 模式、迭代次数、大包加载及在线换版记录，再列出各项中位数。结果中的 `lower` 是当前版中位耗时较低的项数。另两列分别要求三轮都低至少 10% 或都高至少 10%。`median_ratio` 对每项以对照耗时除以当前耗时，再取中位数，各项权重相同。
+[源码清单](bench/source.sha256)覆盖当前源文件、测试、工具、示例输入、[请求控制与优化样本](CONTROL_BENCH.md)。[前一版清单](bench/errors-source.sha256)对应[错误接口测试](TESTING.md#error-bridge)。[项目清单](bench/project-source.sha256)对应[项目加载测试](PROJECT_BENCH.md)。[上一轮运行时清单](bench/runtime-source.sha256)与[运行时测试](RUNTIME_BENCH.md)对应。[示例版清单](bench/showcase-source.sha256)对应 `0039fb0`，保留该版 `source.sha256` 的原始内容，需在对应提交核对。[订单池清单](bench/web-source.sha256)对应 `dd294ce`。[首版清单](bench/v1-source.sha256)对应 `40ca659`，仅含模块声明和根包运行时代码。修改解释器后校验不通过是正常现象。[统计脚本](../scripts/report.py)仅汇总历史数据，不计算本轮自适应缓存和请求控制的耗时。它检查样本数量、进程顺序、PHP 模式、迭代次数、大包加载及在线换版记录，再列出各项中位数。结果中的 `lower` 是当前版中位耗时较低的项数。另两列分别要求三轮都低至少 10% 或都高至少 10%。`median_ratio` 对每项以对照耗时除以当前耗时，再取中位数，各项权重相同。
 
 ## 在本机运行
 
@@ -42,21 +42,34 @@ python3 -I scripts/bench.py --core 2 --before /绝对路径 --pair-cores 0,1,2,3
 ## 六组示例
 
 ```sh
+python3 -I scripts/bench.py --runtime --core 2 --before /已审核的旧版目录
 python3 -I scripts/bench.py --showcase --core 2 --smoke
 python3 -I scripts/bench.py --latency --smoke
 python3 -I scripts/bench.py --latency
 python3 -I scripts/bench.py --showcase --core 2 --before /已审核的旧版目录
 python3 -I scripts/bench.py --calls --core 2 --before /已审核的旧版目录 --php /usr/bin/php8.5
 python3 -I scripts/bench.py --core 2 --before /已审核的旧版目录 --pair-cores 0,2,4,6 \
-  --repeat Transfer/bookTotals/1 --repeat Mixed/dayPrices/1 --repeat Validation/adjustBins/1 \
-  --repeat Validation/sortParcels/1 --repeat Transfer/replaceOutliers/1 --repeat Validation/tierCharge/1
+  --repeat Mixed/stockRange/1 --repeat Mixed/sortLabels/1 --repeat Extended/totalStream/1
 ```
 
+- `--runtime` 对照本地 `0039fb0`，8 轮、每项交替次序，每个样本目标 420 ms。两版都编译同一份[实例方法基准](../method_benchmark_test.go)，并检查规则和 Web 示例源码相同。`ShowcaseVM` 不含结果编码，`ShowcaseParallel` 包含有序 JSON 核验，`HTTPQuote` 在进程内执行。单 P 固定在 `--core`，多 P 使用默认调度。加 `--smoke` 只做预检。
 - `--showcase` 测量进入池到重置、生成 JSON 结果、混合并发和 128 项数组读取。`--calls` 单测已加载的函数。两种模式都可省略 `--before`，加 `--smoke` 只做预检。`--calls` 省略 `--php` 时只执行 Go。
 - 指定旧版后，脚本在临时 Go 模块里把[同一套代码与输入](../examples/showcase/rules/engine_test.go)分别链接到两个版本。旧版需要相同的 `go.mod` 和 `pool` 接口。仅对比双方共有的调用路径，包含 `PairAt` 的新编码器只测当前版。
-- 原生调用需要先审核[脚本及计时程序](../examples/showcase/rules/testdata/native.sha256)。脚本逐个核对摘要后在临时目录运行本地 PHP。复查输入、轮数与各引擎耗时见[本轮对照](SHOWCASE_BENCH.md)。
+- 原生调用需要先审核[脚本及计时程序](../examples/showcase/rules/testdata/native.sha256)。脚本逐个核对摘要后在临时目录运行本地 PHP。复查输入、轮数与各引擎耗时见[运行时对照](RUNTIME_BENCH.md)。
 - `--latency` 默认调度 4 个 P、4 个槽位，按轮换顺序测试 4、8、16 个客户端和 `GOGC=50/100/200`。每组独立进程，每个正式样本 103,680 次调用。这个模式不使用 `--core` 绑核。可以直接运行 `go test -count=1 -cpu=4 -tags soak -v -run '^TestShowcaseLatency$' ./examples/showcase/rules` 观察当前 GC 设置下的一轮结果。
 - `--repeat` 每次选一项，格式为基准组名、用例名及 P 数，用斜线分隔。只接受 64 个配对项目中的组合。每项交替运行 24 轮，每样本目标 850 ms。输出 `repeat.csv`，与标准六轮数据分开。
+
+## 定位混跑开销
+
+进入 `--runtime` 输出的目录。当前构建的 `current-rules.test` 包含 18 个输入、池和编码逻辑。只运行已审核的本机构建。
+
+```bash
+GOMAXPROCS=1 GOGC=100 taskset -c 2 ./current-rules.test \
+  -test.run='^$' -test.cpu=1 -test.bench='^BenchmarkShowcaseParallel$' \
+  -test.benchtime=4s -test.cpuprofile=mixed.cpu -test.memprofile=mixed.mem
+go tool pprof -top ./current-rules.test mixed.cpu
+go tool pprof -top -alloc_space ./current-rules.test mixed.mem
+```
 
 ## 定位示例函数开销
 
@@ -124,7 +137,7 @@ done
 
 ## Web 与池
 
-`python3 -I scripts/bench.py --web --core 2` 测量新建 VM、池的两种重置方式和 HTTP 处理函数。加 `--smoke` 仅检查结果。真实 TCP 回环测试需要单独运行。本轮见[示例与 Web 复测](SHOWCASE_BENCH.md)。订单池初版相对首版的 64 项回归见[历史数据](WEB_BENCH.md)。
+`python3 -I scripts/bench.py --web --core 2` 测量新建 VM、池的两种重置方式和 HTTP 处理函数。加 `--smoke` 仅检查结果。真实 TCP 回环测试需要单独运行。`0039fb0` 的实测见[示例与 Web 复测](SHOWCASE_BENCH.md)。订单池初版相对首版的 64 项回归见[历史数据](WEB_BENCH.md)。
 
 ## 首版测量
 

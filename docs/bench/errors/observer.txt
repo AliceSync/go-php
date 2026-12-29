@@ -1,0 +1,30 @@
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkErrorBridge/Catch         	  299503	      1200 ns/op	     656 B/op	      10 allocs/op
+BenchmarkErrorBridge/Catch         	  278902	      1235 ns/op	     656 B/op	      10 allocs/op
+BenchmarkErrorBridge/Catch         	  290630	      1203 ns/op	     656 B/op	      10 allocs/op
+BenchmarkErrorBridge/Catch         	  304491	      1156 ns/op	     656 B/op	      10 allocs/op
+BenchmarkErrorBridge/Catch         	  308988	      1228 ns/op	     656 B/op	      10 allocs/op
+BenchmarkErrorBridge/CatchObserver 	  295068	      1219 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/CatchObserver 	  292546	      1274 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/CatchObserver 	  283273	      1241 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/CatchObserver 	  306204	      1247 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/CatchObserver 	  298298	      1221 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/CatchReadLast 	  285822	      1221 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/CatchReadLast 	  313742	      1399 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/CatchReadLast 	  279393	      1263 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/CatchReadLast 	  286942	      1248 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/CatchReadLast 	  297890	      1245 ns/op	     816 B/op	      11 allocs/op
+BenchmarkErrorBridge/Unhandled     	  256071	      1363 ns/op	     544 B/op	       8 allocs/op
+BenchmarkErrorBridge/Unhandled     	  278900	      1312 ns/op	     544 B/op	       8 allocs/op
+BenchmarkErrorBridge/Unhandled     	  270334	      1388 ns/op	     544 B/op	       8 allocs/op
+BenchmarkErrorBridge/Unhandled     	  282109	      1343 ns/op	     544 B/op	       8 allocs/op
+BenchmarkErrorBridge/Unhandled     	  267939	      1394 ns/op	     544 B/op	       8 allocs/op
+BenchmarkErrorBridge/UnhandledObserver         	  238887	      1437 ns/op	     704 B/op	       9 allocs/op
+BenchmarkErrorBridge/UnhandledObserver         	  265953	      1465 ns/op	     704 B/op	       9 allocs/op
+BenchmarkErrorBridge/UnhandledObserver         	  243327	      1438 ns/op	     704 B/op	       9 allocs/op
+BenchmarkErrorBridge/UnhandledObserver         	  245444	      1456 ns/op	     704 B/op	       9 allocs/op
+BenchmarkErrorBridge/UnhandledObserver         	  252942	      1438 ns/op	     704 B/op	       9 allocs/op
+PASS

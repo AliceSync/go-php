@@ -119,17 +119,18 @@ func basic(r *run, name string, a arguments) Value {
 	if a := v.arr(); name == "array_values" && a.byRef && a.packed() && a.next == int64(len(a.items)) {
 		return v.share()
 	}
-	result := makeArray(v.Len())
-	for _, p := range v.arr().items {
-		if name == "array_keys" {
-			result.arr().append(p.Key)
-		} else {
-			v := p.Value.copyMember()
-			if v.kind == kindRef {
-				result.arr().id = r.vm.id
+	result := makeList(v.Len())
+	dst := result.arr()
+	for i := range v.arr().items {
+		p := &v.arr().items[i]
+		elem := p.Key
+		if name != "array_keys" {
+			elem = p.Value.copyMember()
+			if elem.kind == kindRef {
+				dst.id = r.vm.id
 			}
-			result.arr().append(v)
 		}
+		dst.items[i] = Pair{Int(int64(i)), elem}
 	}
 	return result
 }

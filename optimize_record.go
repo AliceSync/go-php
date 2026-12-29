@@ -356,14 +356,17 @@ func (q *recordPlan) evalRow(row *array, in *recordInputs) (int64, int64, bool) 
 // Warm direct calls, including closures invoked by a comparator. A single
 // evaluation cannot cross a cancellation checkpoint. Only integer captures
 // by value are copied and no register lives beyond this call.
-func (r *run) recordCall(fn *function, captures []Value, a arguments) (Value, bool) {
+func (r *run) recordCall(fn *function, captures []Value, a arguments, o *object, owner *class) (Value, bool) {
 	q := fn.record
 	if len(a.values) != 1 || a.name(0) != "" || a.values[0].kind != KindArray ||
-		fn.thisSlot != 0 || len(captures) != len(fn.captures) || len(q.props) != 0 ||
+		fn.thisSlot != 0 && o == nil || len(captures) != len(fn.captures) ||
 		q.maxCost >= r.steps&255 || !r.warmFrame(fn) {
 		return Null(), false
 	}
 	var in recordInputs
+	if len(q.props) != 0 && !q.readProperties(&in, r, o, owner, nil, nil, nil) {
+		return Null(), false
+	}
 	for i, v := range captures {
 		if v.kind != KindInt {
 			return Null(), false
@@ -385,12 +388,7 @@ func (r *run) recordCall(fn *function, captures []Value, a arguments) (Value, bo
 	return Int(n), true
 }
 
-func (q *recordPlan) run(f *frame, site *iterSite, it, dst, val, k *Value, a *array, o *object, owner *class, loop *eachLoop) bool {
-	r := f.r
-	if a.mayHaveRefs() || it.n != 1 || !loop.append && dst.kind != KindInt {
-		return false
-	}
-	var in recordInputs
+func (q *recordPlan) readProperties(in *recordInputs, r *run, o *object, owner *class, dst, val, k *Value) bool {
 	for i, name := range q.props {
 		if o == nil || owner == nil || o.id != r.vm.id {
 			return false
@@ -405,6 +403,18 @@ func (q *recordPlan) run(f *frame, site *iterSite, it, dst, val, k *Value, a *ar
 			return false
 		}
 		in.properties[i] = cell.n
+	}
+	return true
+}
+
+func (q *recordPlan) run(f *frame, site *iterSite, it, dst, val, k *Value, a *array, o *object, owner *class, loop *eachLoop) bool {
+	r := f.r
+	if a.mayHaveRefs() || it.n != 1 || !loop.append && dst.kind != KindInt {
+		return false
+	}
+	var in recordInputs
+	if !q.readProperties(&in, r, o, owner, dst, val, k) {
+		return false
 	}
 	unit := int64(32)
 	var out *array

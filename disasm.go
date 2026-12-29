@@ -15,7 +15,7 @@ var mnemonics = [...]string{
 	"ARRAY", "EMPTY_ARRAY", "APPEND", "SORT", "PUSH", "PUT", "SPREAD", "INDEX", "PROP", "PROP_TEST",
 	"STATIC", "CLASS_CONST", "WRITE", "UPDATE", "INC", "UNSET", "ALIAS", "ADD_REF", "CALL",
 	"CLOSURE", "INSTANCE", "ECHO", "RETURN", "ITER", "NEXT", "GLOBAL", "STATIC_LOCAL", "DEFINE",
-	"DECLARE", "CHECK", "PROMOTE", "THROW", "UNHANDLED", "TRY", "JOIN",
+	"DECLARE", "CHECK", "PROMOTE", "THROW", "UNHANDLED", "TRY", "JOIN", "INCLUDE", "DECLARE_TYPE",
 }
 
 func (o opcode) String() string {

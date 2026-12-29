@@ -35,7 +35,7 @@ func newSession(w io.Writer) *php.VM {
 
 `MaxArray` 也限制预分配。数组字面量按语法中的项数检查，`$a + $b` 按两侧项数之和检查，即使有重复键也可能超限。`vm.Set` 先执行 `php.FromGo`，再检查各层数组宽度。宿主应在转换前限制输入总量，并检查 `Set` 返回的错误。
 
-每次顶层执行单独计量。`Run` 后另调 `Call` 会重置预算。嵌套回调、`require` 和同一次执行中的生成器恢复共用预算。`MapInts` 整批共用一次预算。Go 连续调用 `Next` 时要另用共享截止时间和总条数限制整条流。
+默认每次顶层执行单独计量。`Run` 后另调 `Call` 会获得新的单次预算。嵌套回调、自动加载、`require`、`include` 和同一次执行中的生成器恢复共用预算。`MapInts` 整批共用一次预算。连续调用 `Next` 等入口时，可用 [`php.NewRequest`](REQUEST.md) 限制整条流的步数、计费内存、输出字节、运行时间和执行次数，另行限制业务条目数。
 
 解释器在入口固定截止时间，通过绝对时间和上下文检查取消。仅在编译或 Go 回调调用 `Call.Context()` 等需要时创建带时限的上下文，嵌套调用不延长原始期限。`Eval` 的截止时间包含编译。单独编译可用 `CompileContext` 或 `CompileFileContext`。单个源文件上限 1 MiB，词法单元最多 120,000 个，解析嵌套上限 256 层。宿主另需限定文件数、输入总量、并行编译数和回调分配。指令包限制见[格式说明](OPCODE.md#format)。
 
@@ -45,16 +45,23 @@ func newSession(w io.Writer) *php.VM {
 
 执行结束后调用 `stats, err := vm.LastStats()`。运行失败也有统计。`Steps`、`PeakDepth`、`MemoryCharged`、`OutputBytes` 和 `ModulesLoaded` 分别记录逻辑步数、峰值深度、累计分配计费、输出字节和模块执行数。`Reset` 或 `ResetForReuse` 后清零。[池](WEB.md#pool)在重置前读取计量，保存在 `Report.Stats`。`MemoryCharged` 与 Go 的 `B/op` 和进程 RSS 口径不同。
 
-用 `errors.Is` 检查错误链。`var pe *php.Error` 配合 `errors.As(err, &pe)` 可取 `Kind`、`File`、`Line` 和 `Column`。运行时通常只有行号，配置或参数错误也可能直接返回普通 Go 错误。
+执行返回错误表示失败。`vm.LastError()` 或 `pool.Report.LastError` 也可能记录 PHP 已处理的异常。需要逐次观察捕获与最终失败时，配置 [`WithErrorObserver` 或 `pool.Config.OnError`](ERRORS.md)。
+
+用 `errors.Is` 检查错误链，`php.ErrorKind("TypeError")` 匹配链中同名类型。完整示例见[异常和宿主错误](ERRORS.md)。`var pe *php.Error` 配合 `errors.As(err, &pe)` 可取 `Kind`、`File`、`Line`、`Column`、`Code`、`Previous` 和 `Trace`。运行时通常只有行号，配置或参数错误也可能直接返回普通 Go 错误。
 
 | 判断依据 | 处理 |
 | --- | --- |
+| `php.ErrRequestBusy` | 同一个请求预算已有执行正在运行，顺序调用或按并发任务另分预算 |
+| `php.ErrExecutionUsed` | 同一执行句柄已经被使用，下一次执行派生新句柄 |
+| `php.ErrDebugStop` | 调试器请求停止，同时匹配 `php.ErrAborted` |
 | `php.ErrBusy` | 同一 VM 正在执行。排队或另建 VM。回调内用 `*php.Call`。`vm.Get` 忙时返回 `false` |
+| `php.ErrNotRunning`、`php.ErrErrorPending`、`php.ErrNilError` | 错误未投递。核对当前执行、是否有待处理的错误及传入值。不要跨请求重试 |
 | `php.ErrLimit` | 结合统计和错误位置检查步数、深度、数组、分配、输出或输入大小 |
 | `context.Canceled`、`context.DeadlineExceeded` | 停止下游工作。宿主回调和输出对象须配合取消，VM 不能中断任意 Go 代码 |
 | `ParseError`、`TypeError` 或脚本抛出的异常 | 检查文件、行号、声明及传入类型。业务判断不要依赖错误文本 |
-| `HostError`、`OutputError` | 检查 Go 回调和 `io.Writer`。普通 Go 错误保留错误链，回调 panic 会转为 `HostError` |
-| `php.ErrKeySize`、`php.ErrAuthentication` | 拒绝加载，核对密钥、用途和 AAD。禁止失败后自动读取明文 |
+| `HostError`、`OutputError` | 普通回调、动态文件和输出错误可被脚本捕获。用 `pe.Catchable()` 判断，日志中保护原始原因 |
+| `php.ErrAborted` | 回调显式返回 `php.Abort` 或宿主发生 panic。PHP 处理器无法拦截 |
+| `php.ErrKeySize`、`php.ErrOpcodeCipher`、`php.ErrAuthentication` | 拒绝加载，核对密钥、用途和 AAD。禁止失败后自动读取明文 |
 | `php.ErrOpcodeVersion`、`php.ErrOpcode` | 先判断版本错误，它也匹配 `ErrOpcode`。从受信源码重新构建 |
 | `InternalError` | 停用该实例，保留脱敏后的最小复现和配置，按[报告流程](../SECURITY.md)反馈 |
 

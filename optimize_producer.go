@@ -104,7 +104,7 @@ func planRowYield(loop []instruction, pc int) *rowYield {
 }
 
 func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, val, key *Value) {
-	r, gf := f.r, g.f
+	r, gf := f.r, &g.frame
 	if q.enumValue || g.closing || g.delegating() || len(g.handlers) != 0 || r.depth >= r.vm.limits.MaxDepth {
 		return
 	}

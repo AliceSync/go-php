@@ -1,0 +1,103 @@
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkModuleLookup/Modules/Cold         	 2050116	       177.4 ns/op	       1 B/op	       1 allocs/op
+BenchmarkModuleLookup/Modules/Cold         	 2035184	       180.2 ns/op	       1 B/op	       1 allocs/op
+BenchmarkModuleLookup/Modules/Cold         	 2011549	       174.7 ns/op	       1 B/op	       1 allocs/op
+BenchmarkModuleLookup/Modules/Cold         	 2079031	       176.8 ns/op	       1 B/op	       1 allocs/op
+BenchmarkModuleLookup/Modules/Cold         	 2036696	       177.4 ns/op	       1 B/op	       1 allocs/op
+BenchmarkModuleLookup/Modules/Cold         	 1978652	       177.1 ns/op	       1 B/op	       1 allocs/op
+BenchmarkModuleLookup/Modules/Cold         	 2046232	       177.8 ns/op	       1 B/op	       1 allocs/op
+BenchmarkModuleLookup/Modules/Warm         	 2361564	       147.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Warm         	 2395228	       146.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Warm         	 2560782	       142.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Warm         	 2551868	       140.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Warm         	 2483409	       140.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Warm         	 2529736	       140.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Warm         	 2517808	       144.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Once         	 3763633	       103.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Once         	 3591951	       107.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Once         	 2841834	       111.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Once         	 3210274	       115.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Once         	 3034780	       114.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Once         	 3335131	       111.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/Modules/Once         	 3181510	       107.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Cold              	  131143	      2694 ns/op	    4064 B/op	      41 allocs/op
+BenchmarkModuleLookup/FS/Cold              	  128390	      2891 ns/op	    4064 B/op	      41 allocs/op
+BenchmarkModuleLookup/FS/Cold              	  122762	      2790 ns/op	    4064 B/op	      41 allocs/op
+BenchmarkModuleLookup/FS/Cold              	  133981	      2916 ns/op	    4064 B/op	      41 allocs/op
+BenchmarkModuleLookup/FS/Cold              	  126829	      2949 ns/op	    4064 B/op	      41 allocs/op
+BenchmarkModuleLookup/FS/Cold              	  129160	      2577 ns/op	    4064 B/op	      41 allocs/op
+BenchmarkModuleLookup/FS/Cold              	  128913	      2929 ns/op	    4064 B/op	      41 allocs/op
+BenchmarkModuleLookup/FS/Warm              	 2070145	       161.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Warm              	 2128216	       157.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Warm              	 2455780	       149.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Warm              	 2369308	       152.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Warm              	 2462673	       142.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Warm              	 2393457	       141.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Warm              	 2503843	       145.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Once              	 3251962	       107.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Once              	 3581980	       101.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Once              	 3610698	        98.94 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Once              	 3681271	        96.59 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Once              	 3835719	        95.45 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Once              	 3754039	       100.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkModuleLookup/FS/Once              	 3514894	       105.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkProject256/Setup/CompilePrepare   	      88	   3958030 ns/op	 5851059 B/op	   35794 allocs/op
+BenchmarkProject256/Setup/CompilePrepare   	      96	   4403544 ns/op	 5851056 B/op	   35794 allocs/op
+BenchmarkProject256/Setup/CompilePrepare   	      88	   4536207 ns/op	 5851057 B/op	   35794 allocs/op
+BenchmarkProject256/Setup/CompilePrepare   	      75	   4301074 ns/op	 5851057 B/op	   35794 allocs/op
+BenchmarkProject256/Setup/CompilePrepare   	      78	   4074194 ns/op	 5851058 B/op	   35794 allocs/op
+BenchmarkProject256/Setup/CompilePrepare   	     100	   4102315 ns/op	 5851057 B/op	   35794 allocs/op
+BenchmarkProject256/Setup/CompilePrepare   	      98	   4442984 ns/op	 5851056 B/op	   35794 allocs/op
+BenchmarkProject256/Setup/LoadPrepare      	     237	   1334890 ns/op	     88985 bytes/image	 1418384 B/op	   14116 allocs/op
+BenchmarkProject256/Setup/LoadPrepare      	     224	   1441969 ns/op	     88985 bytes/image	 1418384 B/op	   14116 allocs/op
+BenchmarkProject256/Setup/LoadPrepare      	     248	   1393856 ns/op	     88985 bytes/image	 1418384 B/op	   14116 allocs/op
+BenchmarkProject256/Setup/LoadPrepare      	     260	   1424341 ns/op	     88985 bytes/image	 1418384 B/op	   14116 allocs/op
+BenchmarkProject256/Setup/LoadPrepare      	     249	   1455282 ns/op	     88985 bytes/image	 1418384 B/op	   14116 allocs/op
+BenchmarkProject256/Setup/LoadPrepare      	     248	   1381095 ns/op	     88985 bytes/image	 1418384 B/op	   14116 allocs/op
+BenchmarkProject256/Setup/LoadPrepare      	     271	   1287948 ns/op	     88985 bytes/image	 1418384 B/op	   14116 allocs/op
+BenchmarkProject256/Setup/Prepare          	     786	    452519 ns/op	  620608 B/op	    4935 allocs/op
+BenchmarkProject256/Setup/Prepare          	     794	    464882 ns/op	  620608 B/op	    4935 allocs/op
+BenchmarkProject256/Setup/Prepare          	     799	    456356 ns/op	  620608 B/op	    4935 allocs/op
+BenchmarkProject256/Setup/Prepare          	     793	    451942 ns/op	  620608 B/op	    4935 allocs/op
+BenchmarkProject256/Setup/Prepare          	     786	    451740 ns/op	  620608 B/op	    4935 allocs/op
+BenchmarkProject256/Setup/Prepare          	     801	    450673 ns/op	  620608 B/op	    4935 allocs/op
+BenchmarkProject256/Setup/Prepare          	     800	    451605 ns/op	  620608 B/op	    4935 allocs/op
+BenchmarkProject256/UseAll/ModulesRequire  	     928	    387175 ns/op	       260.0 files/op	  295352 B/op	    3123 allocs/op
+BenchmarkProject256/UseAll/ModulesRequire  	     896	    396260 ns/op	       260.0 files/op	  295352 B/op	    3123 allocs/op
+BenchmarkProject256/UseAll/ModulesRequire  	     883	    441626 ns/op	       260.0 files/op	  295352 B/op	    3123 allocs/op
+BenchmarkProject256/UseAll/ModulesRequire  	     758	    463131 ns/op	       260.0 files/op	  295352 B/op	    3123 allocs/op
+BenchmarkProject256/UseAll/ModulesRequire  	     814	    461836 ns/op	       260.0 files/op	  295352 B/op	    3123 allocs/op
+BenchmarkProject256/UseAll/ModulesRequire  	     843	    404100 ns/op	       260.0 files/op	  295352 B/op	    3123 allocs/op
+BenchmarkProject256/UseAll/ModulesRequire  	     906	    399604 ns/op	       260.0 files/op	  295352 B/op	    3123 allocs/op
+BenchmarkProject256/UseAll/ProjectRequire  	    2186	    175786 ns/op	       260.0 files/op	   32801 B/op	     514 allocs/op
+BenchmarkProject256/UseAll/ProjectRequire  	    2226	    182859 ns/op	       260.0 files/op	   32801 B/op	     514 allocs/op
+BenchmarkProject256/UseAll/ProjectRequire  	    1731	    185124 ns/op	       260.0 files/op	   32801 B/op	     514 allocs/op
+BenchmarkProject256/UseAll/ProjectRequire  	    1945	    185030 ns/op	       260.0 files/op	   32801 B/op	     514 allocs/op
+BenchmarkProject256/UseAll/ProjectRequire  	    2352	    194085 ns/op	       260.0 files/op	   32801 B/op	     514 allocs/op
+BenchmarkProject256/UseAll/ProjectRequire  	    1795	    189932 ns/op	       260.0 files/op	   32801 B/op	     514 allocs/op
+BenchmarkProject256/UseAll/ProjectRequire  	    1947	    173963 ns/op	       260.0 files/op	   32801 B/op	     514 allocs/op
+BenchmarkProject256/UseFour/ModulesRequire 	    1378	    259082 ns/op	       260.0 files/op	  263096 B/op	    2619 allocs/op
+BenchmarkProject256/UseFour/ModulesRequire 	    1380	    255610 ns/op	       260.0 files/op	  263096 B/op	    2619 allocs/op
+BenchmarkProject256/UseFour/ModulesRequire 	    1377	    260069 ns/op	       260.0 files/op	  263096 B/op	    2619 allocs/op
+BenchmarkProject256/UseFour/ModulesRequire 	    1437	    251467 ns/op	       260.0 files/op	  263096 B/op	    2619 allocs/op
+BenchmarkProject256/UseFour/ModulesRequire 	    1435	    249942 ns/op	       260.0 files/op	  263096 B/op	    2619 allocs/op
+BenchmarkProject256/UseFour/ModulesRequire 	    1374	    256870 ns/op	       260.0 files/op	  263096 B/op	    2619 allocs/op
+BenchmarkProject256/UseFour/ModulesRequire 	    1386	    272552 ns/op	       260.0 files/op	  263096 B/op	    2619 allocs/op
+BenchmarkProject256/UseFour/ProjectRequire 	   10000	     33227 ns/op	       260.0 files/op	     545 B/op	      10 allocs/op
+BenchmarkProject256/UseFour/ProjectRequire 	   10000	     33229 ns/op	       260.0 files/op	     545 B/op	      10 allocs/op
+BenchmarkProject256/UseFour/ProjectRequire 	   10000	     33607 ns/op	       260.0 files/op	     545 B/op	      10 allocs/op
+BenchmarkProject256/UseFour/ProjectRequire 	   10000	     33203 ns/op	       260.0 files/op	     545 B/op	      10 allocs/op
+BenchmarkProject256/UseFour/ProjectRequire 	   10000	     32668 ns/op	       260.0 files/op	     545 B/op	      10 allocs/op
+BenchmarkProject256/UseFour/ProjectRequire 	    8925	     34917 ns/op	       260.0 files/op	     545 B/op	      10 allocs/op
+BenchmarkProject256/UseFour/ProjectRequire 	   10000	     32628 ns/op	       260.0 files/op	     545 B/op	      10 allocs/op
+BenchmarkProject256/UseFour/ProjectAutoload         	   83307	      4792 ns/op	         8.000 files/op	    1136 B/op	      22 allocs/op
+BenchmarkProject256/UseFour/ProjectAutoload         	   77522	      4863 ns/op	         8.000 files/op	    1136 B/op	      22 allocs/op
+BenchmarkProject256/UseFour/ProjectAutoload         	   72682	      4807 ns/op	         8.000 files/op	    1136 B/op	      22 allocs/op
+BenchmarkProject256/UseFour/ProjectAutoload         	   75790	      4926 ns/op	         8.000 files/op	    1136 B/op	      22 allocs/op
+BenchmarkProject256/UseFour/ProjectAutoload         	   76198	      5528 ns/op	         8.000 files/op	    1136 B/op	      22 allocs/op
+BenchmarkProject256/UseFour/ProjectAutoload         	   67748	      5141 ns/op	         8.000 files/op	    1136 B/op	      22 allocs/op
+BenchmarkProject256/UseFour/ProjectAutoload         	   76939	      5279 ns/op	         8.000 files/op	    1136 B/op	      22 allocs/op
+PASS

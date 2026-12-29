@@ -169,8 +169,8 @@ func (q *eachLoop) run(f *frame, site *iterSite, it *Value) bool {
 	}
 	if q.stream != nil {
 		gen, ok := it.data.(*generator)
-		if ok && dst.kind == KindInt && it.n > 0 && gen.status == genPaused && gen.f != nil {
-			if y, ok := gen.f.fn.plans[gen.pc-1].(*rowYield); ok {
+		if ok && dst.kind == KindInt && it.n > 0 && gen.status == genPaused && gen.genFrame != nil {
+			if y, ok := gen.fn.plans[gen.pc-1].(*rowYield); ok {
 				y.reduce(f, q, it, gen, dst, val, key)
 			}
 		}
@@ -200,8 +200,8 @@ func (q *eachLoop) run(f *frame, site *iterSite, it *Value) bool {
 		return false
 	}
 	if gen, ok := it.data.(*generator); ok {
-		if q.lookup == nil && q.rows == nil && q.bits == nil && q.decision == nil && q.call == nil && !q.append && it.n > 0 && gen.status == genPaused && gen.f != nil && gen.f.fn.plans != nil {
-			switch y := gen.f.fn.plans[gen.pc-1].(type) {
+		if q.lookup == nil && q.rows == nil && q.bits == nil && q.decision == nil && q.call == nil && !q.append && it.n > 0 && gen.status == genPaused && gen.genFrame != nil && gen.fn.plans != nil {
+			switch y := gen.fn.plans[gen.pc-1].(type) {
 			case *yieldLoop:
 				if q.choose == nil {
 					y.reduce(f, q, it, gen, dst, val, key)
@@ -469,14 +469,12 @@ func (c caseRef) ready(r *run, f *frame) (Value, int64, bool) {
 		return Null(), 0, false
 	}
 	m := k.consts[c.name]
-	if m == nil || !m.enumCase || !m.ready || !visible(m, f) || m.value.kind != KindObject {
+	state := r.vm.enums[k]
+	if m == nil || !m.enumCase || state == nil || !visible(m, f) {
 		return Null(), 0, false
 	}
-	v := m.value.obj().slot("value")
-	if v == nil || v.kind != KindInt {
-		return Null(), 0, false
-	}
-	return m.value, v.n, true
+	item := &state.cases[m.caseIndex]
+	return item.self, item.cells[1].n, true
 }
 
 // The first yield and the final resume always execute normally. The saved
@@ -484,7 +482,7 @@ func (c caseRef) ready(r *run, f *frame) (Value, int64, bool) {
 // had been sent null. No delegation, cleanup, callback, or by-ref iterator
 // is eligible. Per-arm pricing preserves the exact step count.
 func (y *yieldLoop) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, val, key *Value) {
-	r, gf := f.r, g.f
+	r, gf := f.r, &g.frame
 	if q.enumValue != y.conditional || g.closing || g.delegating() || len(g.handlers) > 0 ||
 		r.depth >= r.vm.limits.MaxDepth || !q.enumValue && q.expr != identityExpr() {
 		return

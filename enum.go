@@ -1,13 +1,28 @@
 package php
 
-// Enum definitions are shared with the compiled program. Cases and their
-// reverse lookup table are created once per VM, never on a shared Program.
+// The program owns read-only declarations. Initialization, identity, and
+// the results of evaluating case expressions are local to one VM session.
 type enumInfo struct {
-	backing  string
-	cases    []*field
-	ordered  Value
-	lookup   map[Value]Value
-	building bool
+	backing string
+	cases   []enumCase
+}
+
+type enumCase struct {
+	field *field
+	name  Value
+}
+
+type enumState struct {
+	cases   []enumObject
+	ordered Value
+	lookup  map[Value]Value
+}
+
+type enumObject struct {
+	object
+	slots [2]objectSlot
+	cells [2]Value
+	self  Value
 }
 
 func (r *run) linkEnum(c *class, d *classDef) {
@@ -21,12 +36,17 @@ func (r *run) linkEnum(c *class, d *classDef) {
 	if d.backing != "" {
 		c.interfaces[r.vm.classNamed("backedenum")] = true
 	}
-	e := &enumInfo{backing: d.backing, cases: make([]*field, 0, len(c.consts))}
+	e := &enumInfo{backing: d.backing, cases: make([]enumCase, 0, len(c.consts))}
 	c.enum = e
 	for _, m := range c.members {
 		switch {
 		case m.enumCase:
-			e.cases = append(e.cases, c.consts[m.name])
+			item := c.consts[m.name]
+			if item == nil || item.member != m {
+				fail("Error", "conflicting enum case %s::%s", c.name, m.name)
+			}
+			item.caseIndex = uint32(len(e.cases))
+			e.cases = append(e.cases, enumCase{item, String(item.name)})
 		case m.constant:
 		case m.method != nil:
 			switch lower(m.name) {
@@ -42,66 +62,102 @@ func (r *run) linkEnum(c *class, d *classDef) {
 		}
 	}
 }
-func (r *run) ensureEnum(c *class) {
-	e := c.enum
-	if e.lookup != nil {
-		return
-	}
-	if e.building {
-		fail("Error", "circular enum initialization %s", c.name)
-	}
-	e.building = true
-	defer func() { e.building = false }()
-	r.entries(len(e.cases))
-	r.alloc(288 * len(e.cases))
-	list := makeArray(len(e.cases))
-	byValue := make(map[Value]Value, len(e.cases))
-	for _, m := range e.cases {
-		r.step(1)
-		// Immutable case properties live exactly as long as their own
-		// instance. Keep the cells and ordered names in one allocation.
-		r.alloc(192)
-		inst := new(struct {
-			object
-			names [2]objectSlot
-			cells [2]Value
-		})
-		o := &inst.object
-		o.id, o.class = r.vm.id, c
-		obj := Value{kind: KindObject, data: o}
-		inst.cells[0] = String(m.name)
-		inst.names[0] = objectSlot{"name", &inst.cells[0]}
-		o.order = inst.names[:1]
-		if e.backing != "" {
-			v := r.invoke(m.init, scope{class: c, called: c}, arguments{}, nil, false)
-			if e.backing == "string" && v.kind != KindString || e.backing == "int" && v.kind != KindInt {
-				fail("TypeError", "invalid backing type for %s::%s", c.name, m.name)
-			}
-			if _, exists := byValue[v]; exists {
-				fail("Error", "duplicate enum backing value for %s::%s", c.name, m.name)
-			}
-			inst.cells[1] = v
-			inst.names[1] = objectSlot{"value", &inst.cells[1]}
-			o.order = inst.names[:]
-			byValue[v] = obj
+
+// A missing key is uninitialized. A nil entry marks recursive evaluation.
+// Never publish a partially initialized case, even to a reentrant callback.
+func (r *run) ensureEnum(c *class) *enumState {
+	vm := r.vm
+	if s, ok := vm.enums[c]; ok {
+		if s == nil {
+			fail("Error", "circular enum initialization %s", c.name)
 		}
-		list.arr().append(obj)
+		return s
 	}
-	for i, m := range e.cases {
-		m.value = list.arr().items[i].Value
-		m.ready = true
+	table(&vm.enums)[c] = nil
+	defer func() {
+		if vm.enums[c] == nil {
+			vm.typeRollback = true
+			delete(vm.enums, c)
+		}
+	}()
+	e := c.enum
+	n := len(e.cases)
+	// Keep logical charges, initializer calls and failure points identical.
+	// Defer the packed list only for small enums. Larger lists are built
+	// under the original initialization budget and cancellation checkpoints.
+	r.entries(n)
+	r.alloc(288 * n)
+	s := &enumState{cases: make([]enumObject, n)}
+	if n > 8 {
+		s.ordered = makeList(n)
+		if e.backing != "" {
+			s.lookup = make(map[Value]Value, n)
+		}
 	}
-	e.ordered = list.share()
-	e.lookup = byValue
+	for i, info := range e.cases {
+		r.step(1)
+		r.alloc(192)
+		item := &s.cases[i]
+		item.id, item.class = vm.id, c
+		item.self = Value{kind: KindObject, data: &item.object}
+		if !s.ordered.IsNull() {
+			s.ordered.arr().items[i] = Pair{Int(int64(i)), item.self}
+		}
+		item.cells[0] = info.name
+		item.slots[0] = objectSlot{"name", &item.cells[0]}
+		item.order = item.slots[:1]
+		if e.backing == "" {
+			continue
+		}
+		m := info.field
+		v := r.invoke(m.init, scope{class: c, called: c}, arguments{}, nil, false)
+		if e.backing == "string" && v.kind != KindString || e.backing == "int" && v.kind != KindInt {
+			fail("TypeError", "invalid backing type for %s::%s", c.name, m.name)
+		}
+		if _, exists := s.find(v, i); exists {
+			fail("Error", "duplicate enum backing value for %s::%s", c.name, m.name)
+		}
+		item.cells[1] = v
+		item.slots[1] = objectSlot{"value", &item.cells[1]}
+		item.order = item.slots[:]
+		if s.lookup != nil {
+			s.lookup[v] = item.self
+		}
+	}
+	vm.enums[c] = s
+	return s
 }
+
+// For small enums the already initialized prefix is cheaper than a map.
+// Both sides have already been checked to be integers or strings.
+func (s *enumState) find(v Value, n int) (Value, bool) {
+	if s.lookup != nil {
+		obj, ok := s.lookup[v]
+		return obj, ok
+	}
+	for i := 0; i < n; i++ {
+		if s.cases[i].cells[1] == v {
+			return s.cases[i].self, true
+		}
+	}
+	return Null(), false
+}
+
 func (c *class) enumMethod(name string) bool {
 	return c != nil && c.enum != nil && (name == "cases" || c.enum.backing != "" && (name == "from" || name == "tryfrom"))
 }
 func (r *run) enumCall(c *class, name string, a arguments, f *frame) Value {
-	r.ensureEnum(c)
+	s := r.ensureEnum(c)
 	if name == "cases" {
 		arity(name, a, 0, 0)
-		return c.enum.ordered
+		if s.ordered.IsNull() {
+			list := makeArray(len(s.cases))
+			for i := range s.cases {
+				list.arr().append(s.cases[i].self)
+			}
+			s.ordered = list
+		}
+		return s.ordered.share()
 	}
 	arity(name, a, 1, 1)
 	if n := a.name(0); n != "" && n != "value" {
@@ -121,7 +177,7 @@ func (r *run) enumCall(c *class, name string, a arguments, f *frame) Value {
 		n := r.coerce(v, "int", false, f)
 		v = String(n.String())
 	}
-	if obj, ok := c.enum.lookup[v]; ok {
+	if obj, ok := s.find(v, len(s.cases)); ok {
 		return obj
 	}
 	if name == "from" {

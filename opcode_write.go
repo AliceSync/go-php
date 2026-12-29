@@ -207,6 +207,8 @@ func (w *imageWriter) instruction(x instruction, depth int) {
 		if s.byRef {
 			w.place(s.source)
 		}
+	case opDeclareType:
+		w.class(x.aux.(*classDef), depth+1)
 	case opDeclare:
 		switch d := x.aux.(type) {
 		case *function:
@@ -234,6 +236,6 @@ func (w *imageWriter) instruction(x instruction, depth int) {
 	case opAdd, opSub, opMul, opLT, opLE:
 		// Operator text is unambiguous and is reconstructed from the opcode.
 	default:
-		requireImage(x.aux == nil && x.op <= opJoin, "unknown opcode data")
+		requireImage(x.aux == nil && x.op <= opDeclareType, "unknown opcode data")
 	}
 }

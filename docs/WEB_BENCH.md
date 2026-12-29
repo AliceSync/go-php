@@ -1,6 +1,6 @@
 # Web 试算与虚拟机池性能
 
-下文是订单池初版 `dd294ce` 的历史数据。[本轮复测](SHOWCASE_BENCH.md)包含新增的示例集和相同订单接口。
+下文是订单池初版 `dd294ce` 的历史数据。[`0039fb0` 复测](SHOWCASE_BENCH.md)包含新增的示例集和相同订单接口。
 
 [运行示例](WEB.md) · [进程内样本](bench/web.csv) · [回环样本](bench/web-loopback.csv) · [与首版配对](bench/web-paired.csv) · [验证记录](bench/web-verification.txt)
 

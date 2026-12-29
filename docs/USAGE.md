@@ -11,7 +11,9 @@
 | 并发处理独立请求 | [`pool.New` → `p.Run(ctx, input, read)`](WEB.md#pool) | 共享只读程序，每次独占一个 VM，返回前重置或丢弃。输入变量为 `$input` |
 | 指定逻辑文件名 | `php.CompileFile(name, src)` | `name` 用于报错、魔术常量和相对路径解析。源码由调用方提供 |
 | 模板 | `php.CompileTemplate(name, src)` | 保留起始标签前的普通文本。用 `php.WithOutput(w)` 收集输出 |
-| 多文件 | `php.CompileModules(files)` 或 `php.CompileFS(fsys, names...)` → `vm.RunFile(ctx, name)` | 只加载已登记模块。无显式 `return` 时得到整数 `1` |
+| 多文件 | `php.CompileModules(files)` 或 `php.CompileFS(fsys, names...)` → `vm.RunFile(ctx, name)` | 使用 `WithModules(m)` 提供已登记模块。无显式 `return` 时得到整数 `1` |
+| 虚拟文件 | `php.New(php.WithFS(fsys))` | `include` 与 `require` 按需读源文件，见[虚拟文件与 SPL](PROJECT.md) |
+| 多类项目 | `m.Prepare(ctx)` → `php.New(php.WithProject(p))` | 共享类型索引和不可变的链接结果，支持[池入口](WEB.md#pool) |
 | 已打包程序 | `php.OpenProgramContext` 或 `php.OpenModulesContext` | 认证并解密后得到只读程序或模块集，[加载示例](OPCODE.md#open) |
 
 <a id="compile"></a>
@@ -44,9 +46,13 @@ func prices(ctx context.Context) ([]int64, error) {
 | 读写属性 | `vm.GetProperty(ctx, obj, "id")`、`vm.SetProperty(ctx, obj, "id", php.Int(7))`，遵守可见性及属性类型 |
 | 全局变量和常量 | `vm.Set("limit", 3)`、`vm.Get("limit")`、`vm.Define("CAP", 10)`。变量名可带 `$`，常量区分大小写 |
 
+已有 `php.Value` 时可用 `vm.SetValue("input", input)`，省去通过 `any` 传值的开销。它与 `Set` 执行相同的变量名、会话归属和数组大小检查，保留数组写时复制行为。可直接传 Go 类型的接口仍是 `Set`。[完整示例](../example_test.go)
+
 [排名示例](../examples/embed/main.go)演示了 Go 传入记录、PHP 构造对象、Go 再调用其方法的完整流程。
 
 ## PHP 调用 Go
+
+普通回调错误会成为可捕获的 `HostError`。无错误返回值的回调可调用 `c.Raise(err)` 后立即返回。业务异常用 `php.Throw`，强制终止用 `php.Abort`。用 `vm.LastError()` 查看最近一次执行的诊断。见[双向传递与错误链](ERRORS.md)。
 
 **`Bind`** 适合普通 Go 函数。第一个参数可为 `context.Context` 或 `*php.Call`，之后支持标量、`php.Value`、`[]byte`、`[]php.Value`、`[]php.Pair` 及变参。返回形式为无返回值、单值、`error` 或 `(值, error)`。绑定名不能与已注册函数或内建函数重名。
 
@@ -126,17 +132,19 @@ func first(ctx context.Context) (err error) {
 
 - `require` 每次执行。`require_once` 已加载时返回 `true`。`require_one` 是此项目的别名。路径规则见[虚拟模块](ARCHITECTURE.md#modules)。
 - `vm.Next` 首次启动生成器，随后每次推进一条。`ok=false` 表示结束，`yield null` 仍有 `ok=true`。若先调用了 `current`，`Next` 会越过当前条目。
+- `vm.ThrowInto(ctx, g, err)` 向已经暂停的生成器投递异常，返回值与 `Next` 相同。[生成器投递测试](../throwable_value_test.go)
+- PHP 内可保存生成器方法，例如 `$send = $g->send(...);`，再通过 `$send(42)` 恢复生成器。[可调用语法测试](../generator_callable_test.go)
 - 完整遍历后用 `vm.CallMethod(ctx, g, "getReturn")` 取返回值。提前退出时显式调用 `CloseGenerator`。Go GC 不执行 PHP 的 `finally`。
-- 每次 `Next` 重新计量。为整条流传入同一个带截止时间的 `ctx`，另设总条数限制。[多文件示例](../examples/modules/main.go)包含迭代、结果检查和关闭流程。
+- 每次 `Next` 重新计量单次预算。要限制整条流的资源总量，沿用同一个[请求上下文](REQUEST.md)，为清理预留执行次数。[多文件示例](../examples/modules/main.go)包含迭代、结果检查和关闭流程。
 
 ## 会话和输出
 
-`*php.Program` 与 `*php.Modules` 可跨 goroutine 共享。并发请求可各建一个 VM，也可以从[有界池](WEB.md#pool)独占一个槽位。同一 VM 保留全局变量、声明、静态成员和模块加载记录，不能并发调用或复制。
+`*php.Program`、`*php.Modules` 与 `*php.Project` 可跨 goroutine 共享。并发请求可各建一个 VM，也可以从[有界池](WEB.md#pool)独占一个槽位。同一 VM 保留全局变量、声明、静态成员和模块加载记录，不可复制。仅 [`vm.InjectError`](ERRORS.md) 允许与脚本执行并发。
 
-`vm.Reset()` 清空 PHP 状态、缓存和执行统计，保留 Go 绑定、模块集、限制与输出对象。旧的对象、枚举、闭包和生成器失效。保留的 Go 闭包、缓冲区可能仍含上次请求的数据。
+`vm.Reset()` 清空 PHP 状态、SPL 队列、动态文件缓存、自适应缓存、执行与诊断统计和最后的异常记录，保留 Go 绑定、错误观察器、静态模块或项目、虚拟文件系统、目录映射、限制与输出对象。旧的对象、枚举、闭包和生成器失效。保留的 Go 闭包、缓冲区可能仍含上次请求的数据。
 
 `vm.ResetForReuse()` 也清除 PHP 状态和统计。区别在于它允许保留[已清空的帧缓冲和小表](ARCHITECTURE.md#pool)，新会话的首轮计费与冷启动相同。两种重置均不可在 VM 执行中调用。
 
 `echo`、`print` 和模板文本默认丢弃，仍计入输出预算。需要接收时给 `php.New` 传入 `php.WithOutput(w)`，其中 `w` 实现 `io.Writer`。使用模板时按目标格式转义数据。
 
-[配置超时、步数、内存与输出](OPERATIONS.md#limits) · [读取统计和定位错误](OPERATIONS.md#errors)
+[请求预算与定向投递](REQUEST.md) · [运行诊断](DIAGNOSTICS.md) · [分析与调试](INSPECT.md) · [多文件与自动加载](PROJECT.md) · [配置超时、步数、内存与输出](OPERATIONS.md#limits) · [读取统计和定位错误](OPERATIONS.md#errors)

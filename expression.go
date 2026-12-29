@@ -253,7 +253,7 @@ func (p *parser) prefix() *expr {
 		}
 		e.fn = p.signature(t.line, "", e.op == "fn", static, false)
 		e.op = "closure"
-	case "require", "require_once", "require_one":
+	case "require", "require_once", "require_one", "include", "include_once":
 		e.x = p.expression(0)
 	case "yield":
 		if p.eat("from") {
@@ -270,7 +270,7 @@ func (p *parser) prefix() *expr {
 			e.y = e.x
 			e.x = p.expression(4)
 		}
-	case "eval", "include", "include_once", "die", "exit", "__halt_compiler":
+	case "eval", "die", "exit", "__halt_compiler":
 		syntax(t.line, t.col, "%s disabled or unsupported", t.raw)
 	case "\\":
 		p.bindName(e, "\\"+p.path(p.id()))

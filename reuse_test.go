@@ -136,7 +136,9 @@ func TestReuseBounds(t *testing.T) {
 	if err = vm.ResetForReuse(); err != nil || vm.cleared != nil {
 		t.Fatal("empty reset", err)
 	}
-	vm.busy.Store(true)
+	if !vm.acquire() {
+		t.Fatal("unexpected busy VM")
+	}
 	if !errors.Is(vm.ResetForReuse(), ErrBusy) {
 		t.Fatal("reset active VM")
 	}
@@ -264,8 +266,8 @@ func TestGeneratorFrameReuse(t *testing.T) {
 		return g
 	}
 	a, b := start("A"), start("B")
-	af, bf := a.obj().gen.f, b.obj().gen.f
-	if af == bf || vm.finished != ([2]*frame{}) {
+	af, bf := a.obj().gen.genFrame, b.obj().gen.genFrame
+	if af == bf || vm.finished != ([2]*genFrame{}) {
 		t.Fatal("reused suspended frame")
 	}
 	for _, g := range []Value{a, b} {
@@ -275,17 +277,17 @@ func TestGeneratorFrameReuse(t *testing.T) {
 		if _, _, ok, e := vm.Next(nil, g); e != nil || ok {
 			t.Fatal(e)
 		}
-		if g.obj().gen.f != nil {
+		if g.obj().gen.genFrame != nil {
 			t.Fatal("closed generator retained its frame")
 		}
 	}
 	check := func() {
 		t.Helper()
-		if vm.finished != ([2]*frame{af, bf}) {
+		if vm.finished != ([2]*genFrame{af, bf}) {
 			t.Fatal("expected two finished frames")
 		}
 		for _, f := range vm.finished {
-			if !reflect.DeepEqual(*f, frame{slots: f.slots}) || len(f.slots) != 0 || cap(f.slots) > 32 {
+			if !reflect.DeepEqual(*f, genFrame{frame: frame{slots: f.slots}}) || len(f.slots) != 0 || cap(f.slots) > 32 {
 				t.Fatal("uncleared frame")
 			}
 			for _, v := range f.slots[:cap(f.slots)] {
@@ -297,7 +299,7 @@ func TestGeneratorFrameReuse(t *testing.T) {
 	}
 	check()
 	c := start("C")
-	if c.obj().gen.f != af {
+	if c.obj().gen.genFrame != af {
 		t.Fatal("frame not reused")
 	}
 	for i, g := range []Value{a, b} {
@@ -327,20 +329,20 @@ func TestGeneratorFrameReuse(t *testing.T) {
 	if _, _, _, e := vm.Next(nil, c); e == nil {
 		t.Fatal("stale generator")
 	}
-	if e := vm.Reset(); e != nil || vm.finished != ([2]*frame{}) {
+	if e := vm.Reset(); e != nil || vm.finished != ([2]*genFrame{}) {
 		t.Fatal("reset storage", e)
 	}
-	vm.recycleGenerator(&frame{slots: make([]Value, 33)})
-	if vm.finished != ([2]*frame{}) {
+	vm.recycleGenerator(&genFrame{frame: frame{slots: make([]Value, 33)}})
+	if vm.finished != ([2]*genFrame{}) {
 		t.Fatal("oversized frame")
 	}
 }
 
 func TestNestedGeneratorStorage(t *testing.T) {
 	vm := New()
-	small := &frame{slots: make([]Value, 0, 8)}
-	large := &frame{slots: make([]Value, 0, 24)}
-	vm.finished = [2]*frame{large, small}
+	small := &genFrame{frame: frame{slots: make([]Value, 0, 8)}}
+	large := &genFrame{frame: frame{slots: make([]Value, 0, 24)}}
+	vm.finished = [2]*genFrame{large, small}
 	r := &run{vm: vm}
 	a := suspendFrame(&frame{r: r, slots: make([]Value, 7)})
 	b := suspendFrame(&frame{r: r, slots: make([]Value, 19)})
@@ -349,10 +351,10 @@ func TestNestedGeneratorStorage(t *testing.T) {
 	}
 	vm.recycleGenerator(b)
 	vm.recycleGenerator(a)
-	bigger := &frame{slots: make([]Value, 26)}
+	bigger := &genFrame{frame: frame{slots: make([]Value, 26)}}
 	bigger.slots[25] = String("discard")
 	vm.recycleGenerator(bigger)
-	if vm.finished != ([2]*frame{large, bigger}) || bigger.slots[:26][25] != Null() {
+	if vm.finished != ([2]*genFrame{large, bigger}) || bigger.slots[:26][25] != Null() {
 		t.Fatal("unexpected frame retention")
 	}
 
@@ -369,22 +371,139 @@ func TestNestedGeneratorStorage(t *testing.T) {
 		}
 	}
 	next(7)
-	cur := h.delegate
+	cur := &h.delegate
 	next(8)
 	next(9)
-	if h.delegating() || cur == nil || *cur != (delegation{}) {
+	if h.delegating() || *cur != (delegation{}) {
 		t.Fatal("retained delegate")
 	}
 	v, err := vm.CallMethod(nil, g, "send", Int(10))
-	if err != nil || v != Int(10) || h.delegate != cur || !h.delegating() {
+	if err != nil || v != Int(10) || &h.delegate != cur || !h.delegating() {
 		t.Fatal(v, err)
 	}
 	next(11)
-	if _, _, ok, e := vm.Next(nil, g); ok || e != nil || h.delegate != nil || h.f != nil {
+	if _, _, ok, e := vm.Next(nil, g); ok || e != nil || h.genFrame != nil {
 		t.Fatal("unfinished generator", e)
 	}
 	v, err = vm.CallMethod(nil, g, "getReturn")
 	if err != nil || v != Int(12) {
 		t.Fatal(v, err)
+	}
+}
+
+func TestReuseAlternatingDepth(t *testing.T) {
+	vm := New(WithOptimizations(false))
+	for _, fail := range []bool{false, true} {
+		end := "return 42;"
+		if fail {
+			end = "throw new Exception('test');"
+		}
+		_, err := vm.Eval(nil, "function rec($n){$a=['payload',$n]; if($n>0)return rec($n-1);"+end+"}return rec(4);")
+		if (err != nil) != fail || len(vm.scratch) != 6 {
+			t.Fatal(len(vm.scratch), err)
+		}
+		deep := vm.scratch[5]
+		for _, shallow := range []bool{false, true} {
+			if shallow {
+				if _, err := vm.Eval(nil, "return 3;"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := vm.ResetForReuse(); err != nil {
+				t.Fatal(err)
+			}
+			if vm.cleared[5] != deep || !reflect.DeepEqual(*deep, frame{slots: deep.slots}) {
+				t.Fatal("lost or dirty frame")
+			}
+			for _, v := range deep.slots[:cap(deep.slots)] {
+				if v != Null() {
+					t.Fatal("dirty slot", v)
+				}
+			}
+		}
+	}
+	vm.scratch = []*frame{{slots: make([]Value, 0, 256)}}
+	for i := 1; i < 8; i++ {
+		vm.cleared[i] = &frame{slots: make([]Value, 0, 256)}
+	}
+	if err := vm.ResetForReuse(); err != nil {
+		t.Fatal(err)
+	}
+	for i, f := range vm.cleared {
+		if (i < 4) != (f != nil) {
+			t.Fatal("combined buffer bound", i)
+		}
+	}
+}
+
+func TestReuseFailedTypes(t *testing.T) {
+	vm := New()
+	for _, src := range []string{
+		`enum Bad:int{case A=1;case B=1;}return Bad::A;`,
+		`class Invalid extends NoSuchBase{}`,
+	} {
+		if _, err := vm.Eval(nil, src); err == nil || !vm.typeRollback {
+			t.Fatal(err)
+		}
+		if err := vm.ResetForReuse(); err != nil || vm.classes != nil || vm.enums != nil || vm.typeRollback {
+			t.Fatal("rollback", err)
+		}
+	}
+}
+
+func TestSetValueChecks(t *testing.T) {
+	vm := New(WithLimits(Limits{MaxArray: 1}))
+	for _, name := range []string{"", "$this", "no-dashes", "$$x"} {
+		if vm.SetValue(name, Int(1)) == nil {
+			t.Fatal(name)
+		}
+	}
+	if !vm.acquire() {
+		t.Fatal("unexpected busy VM")
+	}
+	if err := vm.SetValue("x", Int(2)); !errors.Is(err, ErrBusy) {
+		t.Fatal(err)
+	}
+	vm.release()
+	input := List(Int(7))
+	if err := vm.SetValue("$x", input); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.SetValue("x", List(List(Int(1), Int(2)))); err == nil {
+		t.Fatal("nested size")
+	}
+	out, err := vm.Eval(nil, `$x[0]++;return $x[0];`)
+	if err != nil || out != Int(8) || input.Pairs()[0].Value != Int(7) {
+		t.Fatal(out, err)
+	}
+}
+
+func TestSuspendedArrayOwnership(t *testing.T) {
+	for _, fast := range []bool{true, false} {
+		vm := New(WithOptimizations(fast))
+		g, err := vm.Eval(nil, `function gen(){$a=[1,2,3];foreach($a as $k=>&$v){
+			if($k===0){unset($a[0]);yield $a;}
+			else{$v=new stdClass;yield 99;}
+		}}return gen();`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, a, ok, err := vm.Next(nil, g)
+		if err != nil || !ok || a.Len() != 2 || !a.arr().byRef {
+			t.Fatal(ok, a, err)
+		}
+		if err = vm.SetValue("mine", a); err != nil {
+			t.Fatal(err)
+		}
+		other := New()
+		if other.Set("foreign", a) == nil || other.SetValue("nested", List(a)) == nil {
+			t.Fatal("adopted active traversal")
+		}
+		if _, v, ok, err := vm.Next(nil, g); err != nil || !ok || v != Int(99) {
+			t.Fatal(ok, v, err)
+		}
+		if err := vm.ResetForReuse(); err != nil || vm.SetValue("old", a) == nil {
+			t.Fatal("traversal survived reset", err)
+		}
 	}
 }

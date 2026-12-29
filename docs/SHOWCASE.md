@@ -83,4 +83,4 @@ func main() {
 - 改 PHP 规则时，重启 Web 程序以重新嵌入脚本。按业务要求核对预期值，审核脚本差异后再更新[原生对照的 SHA-256](../examples/showcase/rules/testdata/native.sha256)。普通测试也会检查这份清单。
 - 处理真实请求可参考[订单示例](WEB.md)。Go 负责解析、校验和授权，只传入数据。模块路径和可调用的 Go 函数由宿主指定。
 
-[精确预期值](../examples/showcase/rules/engine_test.go) · [源码、指令与加密包对照](../examples/showcase/rules/suite_test.go) · [原生 PHP 对照](../examples/showcase/rules/native_test.go) · [耗时与分配](SHOWCASE_BENCH.md)
+[精确预期值](../examples/showcase/rules/engine_test.go) · [源码、指令与加密包对照](../examples/showcase/rules/suite_test.go) · [原生 PHP 对照](../examples/showcase/rules/native_test.go) · [耗时与分配](RUNTIME_BENCH.md)

@@ -13,6 +13,10 @@ type imageReader struct {
 	guard *compileGuard
 	reads uint32
 	file  string
+	// Private to this decode. Repeated short identifiers and type names
+	// can reuse an immutable, detached string. Every occurrence is billed.
+	symbols [128]string
+	layouts [32]map[string]int
 }
 
 func (d *imageReader) byte() byte {
@@ -34,6 +38,13 @@ func (d *imageReader) integer() int64 {
 	d.reads++
 	if d.reads&255 == 0 {
 		d.guard.poll()
+	}
+	// Lines, slots, lengths and flags generally use a single byte.
+	// Keep all wider, truncated and noncanonical cases on the checked path.
+	if len(d.buf) > 0 && d.buf[0] < 128 {
+		b := d.buf[0]
+		d.buf = d.buf[1:]
+		return int64(b>>1) ^ -int64(b&1)
 	}
 	n, k := binary.Varint(d.buf)
 	if k <= 0 || k > 1 && d.buf[k-1] == 0 {
@@ -63,8 +74,19 @@ func (d *imageReader) str() string {
 	if n > len(d.buf) {
 		invalid("truncated string")
 	}
-	s := string(d.buf[:n]) // detach from input (including decrypted plaintext)
+	data := d.buf[:n]
 	d.buf = d.buf[n:]
+	if n < 2 || n > 64 {
+		return string(data)
+	}
+	// A collision evicts only this slot. Always compare the entire name
+	// before reuse, and never retain a slice of the input or plaintext.
+	i := (n*31 + int(data[0])*7 + int(data[n-1])) % len(d.symbols)
+	if s := d.symbols[i]; s == string(data) {
+		return s
+	}
+	s := string(data)
+	d.symbols[i] = s
 	return s
 }
 func (d *imageReader) name() string {
@@ -92,18 +114,22 @@ func (d *imageReader) program(module bool) *Program {
 	seen := make(map[string]bool, len(p.funcs))
 	for i := range p.funcs {
 		f := d.fn(0, namedRole)
-		k := lower(f.name)
-		requireImage(!seen[k], "duplicate function")
-		seen[k] = true
+		if len(p.funcs) > 1 {
+			k := lower(f.name)
+			requireImage(!seen[k], "duplicate function")
+			seen[k] = true
+		}
 		p.funcs[i] = f
 	}
 	p.classes = make([]*classDef, d.count(48))
 	clear(seen)
 	for i := range p.classes {
 		c := d.class(0)
-		k := lower(c.name)
-		requireImage(!seen[k], "duplicate class")
-		seen[k] = true
+		if len(p.classes) > 1 {
+			k := lower(c.name)
+			requireImage(!seen[k], "duplicate class")
+			seen[k] = true
+		}
 		p.classes[i] = c
 	}
 	return p
@@ -123,8 +149,20 @@ func (d *imageReader) class(depth int) *classDef {
 	c.interfaces = d.names()
 	c.traits = d.names()
 	c.members = make([]*member, d.count(144))
+	// Contiguous storage for the common small class. Keep large or
+	// malformed declarations incremental until their members are read.
+	var block []member
+	if len(c.members) <= 64 {
+		block = make([]member, len(c.members))
+	}
 	for i := range c.members {
-		m := &member{name: d.name(), typ: d.str(), access: d.name(), line: d.line()}
+		var m *member
+		if block != nil {
+			m = &block[i]
+		} else {
+			m = new(member)
+		}
+		*m = member{name: d.name(), typ: d.str(), access: d.name(), line: d.line()}
 		requireImage(m.access == "private" || m.access == "protected" || m.access == "public", "invalid visibility")
 		fl := d.flags(8)
 		m.static, m.constant, m.final = fl&1 != 0, fl&2 != 0, fl&4 != 0
@@ -142,6 +180,68 @@ func (d *imageReader) class(depth int) *classDef {
 		c.members[i] = m
 	}
 	return c
+}
+
+// A slot is either a temporary, a named local or a local already claimed
+// by a parameter or capture. Two claims on the same slot are forbidden.
+type imageSlot uint8
+
+const (
+	imageTemporary imageSlot = iota
+	imageLocal
+	imageClaimed
+)
+
+// Repeated method signatures often share an identical, read-only local
+// variable layout. Each name and register is checked even on a cache hit.
+// The cache is bounded to small layouts and lives only during decoding.
+func (d *imageReader) variables(f *function, vars []imageSlot, n int) {
+	if n == 0 {
+		return
+	}
+	type binding struct {
+		name string
+		slot int
+	}
+	var small [8]binding
+	if n > len(small) {
+		f.vars = make(map[string]int, n)
+	}
+	last := ""
+	for i := 0; i < n; i++ {
+		name := d.name()
+		slot := d.num()
+		requireImage(name > last && validReg(f, slot) && vars[slot] == imageTemporary, "invalid variable table")
+		vars[slot] = imageLocal
+		last = name
+		if n <= len(small) {
+			small[i] = binding{name, slot}
+		} else {
+			f.vars[name] = slot
+		}
+	}
+	if n > len(small) {
+		return
+	}
+	h := (n*7 + len(f.name) + len(last)) % len(d.layouts)
+	layout := d.layouts[h]
+	if len(layout) == n {
+		for _, b := range small[:n] {
+			if reg, ok := layout[b.name]; !ok || reg != b.slot {
+				layout = nil
+				break
+			}
+		}
+		if layout != nil {
+			f.vars = layout
+			return
+		}
+	}
+	f.vars = make(map[string]int, n)
+	for _, b := range small[:n] {
+		f.vars[b.name] = b.slot
+	}
+	d.layouts[h] = f.vars
 }
 
 type fnRole uint8
@@ -176,37 +276,31 @@ func (d *imageReader) fn(depth int, role fnRole) *function {
 	}
 	n := d.count(96)
 	requireImage(n <= f.size, "variable count")
-	f.vars = make(map[string]int, n)
-	// Also mark named slots for operand validation. A temporary must not
-	// overwrite a global or a by-reference variable directly.
-	vars := make([]bool, f.size)
-	last := ""
-	for i := 0; i < n; i++ {
-		name := d.name()
-		slot := d.num()
-		requireImage(name > last && validReg(f, slot) && !vars[slot], "invalid variable table")
-		f.vars[name] = slot
-		vars[slot] = true
-		last = name
+	var local [64]imageSlot
+	var vars []imageSlot
+	if f.size <= len(local) {
+		vars = local[:f.size]
+	} else {
+		vars = make([]imageSlot, f.size)
 	}
+	d.variables(f, vars, n)
 	f.params = make([]parameter, d.count(128))
-	used := make(map[string]bool, len(f.params))
 	for i := range f.params {
 		p := parameter{name: d.name(), typ: d.str(), slot: d.num()}
 		bits := d.flags(3)
 		p.ref, p.optional, p.variadic = bits&1 != 0, bits&2 != 0, bits&4 != 0
 		reg, ok := f.vars[p.name]
-		requireImage(ok && reg == p.slot && !used[p.name] && p.name != "this" && (!p.variadic || i == len(f.params)-1 && !p.ref && !p.optional), "invalid parameter")
-		used[p.name] = true
+		requireImage(ok && reg == p.slot && vars[reg] == imageLocal && p.name != "this" && (!p.variadic || i == len(f.params)-1 && !p.ref && !p.optional), "invalid parameter")
+		vars[reg] = imageClaimed
 		f.params[i] = p
 	}
 	f.indexParams()
 	f.captures = make([]capture, d.count(32))
 	for i := range f.captures {
 		name := d.name()
-		_, ok := f.vars[name]
-		requireImage(ok && role == closureRole && !used[name] && name != "this", "invalid capture")
-		used[name] = true
+		reg, ok := f.vars[name]
+		requireImage(ok && role == closureRole && vars[reg] == imageLocal && name != "this", "invalid capture")
+		vars[reg] = imageClaimed
 		f.captures[i] = capture{name: name, ref: d.flags(1) != 0}
 	}
 	n = d.count(128)
@@ -215,13 +309,20 @@ func (d *imageReader) fn(depth int, role fnRole) *function {
 		requireImage(f.bodyStart == 0 && len(f.params) == 0, "unexpected parameters")
 	}
 	f.code = make([]instruction, n)
+	hasRegions := false
 	for pc := range f.code {
-		x := instruction{op: opcode(d.byte()), line: d.line(), a: d.num(), b: d.num(), c: d.num()}
-		d.instruction(f, &x, depth)
-		checkInstruction(f, pc, &x, vars, role)
-		f.code[pc] = x
+		x := &f.code[pc]
+		x.op, x.line = opcode(d.byte()), d.line()
+		x.a, x.b, x.c = d.num(), d.num(), d.num()
+		d.instruction(f, x, depth)
+		checkInstruction(f, pc, x, vars, role)
+		if x.op == opTry || x.op == opIter || x.op == opNext {
+			hasRegions = true
+		}
 	}
-	checkRegions(f)
+	if hasRegions {
+		checkRegions(f)
+	}
 	f.optimize(d.guard)
 	return f
 }
@@ -245,10 +346,21 @@ func (d *imageReader) access(f *function) access {
 	return a
 }
 func (d *imageReader) place(f *function) *place {
-	p := &place{base: d.reg(f)}
+	base := d.reg(f)
 	n := d.count(48)
 	requireImage(n <= maxNesting+1, "access path too long")
-	p.path = make([]access, n)
+	var p *place
+	if n == 1 {
+		single := new(struct {
+			place
+			step [1]access
+		})
+		p = &single.place
+		p.path = single.step[:]
+	} else {
+		p = &place{path: make([]access, n)}
+	}
+	p.base = base
 	for i := range p.path {
 		a := d.access(f)
 		switch a.op {
@@ -340,6 +452,8 @@ func (d *imageReader) instruction(f *function, x *instruction, depth int) {
 			s.source = d.place(f)
 		}
 		x.aux = s
+	case opDeclareType:
+		x.aux = d.class(depth + 1)
 	case opDeclare:
 		switch d.byte() {
 		case 1:

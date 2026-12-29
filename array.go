@@ -139,12 +139,18 @@ const smallMapLimit = 8
 // always follows items, including for reordered and deleted integer keys.
 type intIndex [128]uint8
 
+// Most arrays are packed or tiny. Keep optional large-key indexes and
+// deletion history out of their headers. They have different lifetimes:
+// rebuilding the key index must preserve a live reference cursor.
+type arrayExtras struct {
+	index map[key]int
+	dense *intIndex
+	order *iterationOrder
+}
 type array struct {
 	id     *owner
 	items  []Pair
-	index  map[key]int
-	dense  *intIndex
-	order  *iterationOrder
+	extra  *arrayExtras
 	next   int64
 	shape  atomic.Uint64
 	shared atomic.Bool
@@ -163,6 +169,18 @@ type iterationOrder struct {
 	next int64
 }
 
+func (a *array) extras() *arrayExtras {
+	if a.extra == nil {
+		a.extra = new(arrayExtras)
+	}
+	return a.extra
+}
+func (a *array) history() *iterationOrder {
+	if a.extra == nil {
+		return nil
+	}
+	return a.extra.order
+}
 func (a *array) startOrder(r *run) {
 	n := len(a.items)
 	r.alloc(32 + 8*n)
@@ -170,25 +188,26 @@ func (a *array) startOrder(r *run) {
 	for i := range seq.ids {
 		seq.ids[i] = int64(i)
 	}
-	a.order = seq
+	a.extras().order = seq
 }
 
 func (a *array) addOrdinal() {
-	if o := a.order; o != nil {
+	if o := a.history(); o != nil {
 		o.ids = append(o.ids, o.next)
 		o.next++
 	}
 }
 
 func (a *array) refOffset(cursor *int64) int {
-	if a.order == nil {
+	o := a.history()
+	if o == nil {
 		i := int(*cursor)
 		*cursor += 1
 		return i
 	}
-	i, _ := slices.BinarySearch(a.order.ids, *cursor)
+	i, _ := slices.BinarySearch(o.ids, *cursor)
 	if i < len(a.items) {
-		*cursor = a.order.ids[i] + 1
+		*cursor = o.ids[i] + 1
 	}
 	return i
 }
@@ -198,7 +217,11 @@ func (a *array) refOffset(cursor *int64) int {
 // mutable reference cells. Only use this shortcut for read-only plans.
 func (a *array) mayHaveRefs() bool { return a.id != nil && a.shape.Load() == 0 }
 
-func (a *array) packed() bool { return a.index == nil && a.dense == nil && !a.small }
+func (a *array) packed() bool { return !a.small && !a.indexed() }
+
+func (a *array) indexed() bool {
+	return a.extra != nil && (a.extra.index != nil || a.extra.dense != nil)
+}
 
 const inlinePairs = 8
 
@@ -334,15 +357,15 @@ func (a *array) resetPacked() bool {
 	return true
 }
 func (a *array) find(k key) (int, bool) {
-	if a.dense != nil {
-		if !k.text && uint64(k.i) < uint64(len(a.dense)) {
-			i := a.dense[k.i]
+	if a.extra != nil && a.extra.dense != nil {
+		if !k.text && uint64(k.i) < uint64(len(a.extra.dense)) {
+			i := a.extra.dense[k.i]
 			return int(i) - 1, i != 0
 		}
 		return 0, false
 	}
-	if a.index != nil {
-		i, ok := a.index[k]
+	if a.extra != nil && a.extra.index != nil {
+		i, ok := a.extra.index[k]
 		return i, ok
 	}
 	if a.small {
@@ -380,29 +403,48 @@ func (a *array) indexInts() bool {
 		}
 		positions[k.n] = uint8(n + 1)
 	}
-	a.dense = new(intIndex)
-	*a.dense = positions
+	if a.extra == nil {
+		x := new(struct {
+			arrayExtras
+			buf intIndex
+		})
+		x.dense = &x.buf
+		a.extra = &x.arrayExtras
+	} else if a.extra.dense == nil {
+		a.extra.dense = new(intIndex)
+	}
+	*a.extra.dense = positions
 	return true
 }
 
 func (a *array) reindex() {
-	a.dense = nil
-	a.index = nil
 	a.small = false
-	for i, e := range a.items {
-		if e.Key.kind != KindInt || e.Key.n != int64(i) {
-			if len(a.items) <= smallMapLimit {
-				a.small = true
-				return
-			}
-			if a.indexInts() {
-				return
-			}
-			a.index = make(map[key]int, len(a.items))
-			for j, p := range a.items {
-				a.index[mustKey(p.Key)] = j
-			}
+	for i := range a.items {
+		k := &a.items[i].Key
+		if k.kind == KindInt && k.n == int64(i) {
+			continue
+		}
+		if len(a.items) <= smallMapLimit {
+			a.small = true
+			break
+		}
+		if a.indexInts() {
+			a.extra.index = nil
 			return
+		}
+		idx := make(map[key]int, len(a.items))
+		for j := range a.items {
+			idx[mustKey(a.items[j].Key)] = j
+		}
+		extra := a.extras()
+		extra.index, extra.dense = idx, nil
+		return
+	}
+	if a.extra != nil {
+		if a.extra.order == nil {
+			a.extra = nil
+		} else {
+			a.extra.index, a.extra.dense = nil, nil
 		}
 	}
 }
@@ -424,7 +466,7 @@ func (a *array) copyItems() *array {
 
 func (a *array) clone() *array {
 	b := a.copyItems()
-	if a.index != nil || a.dense != nil {
+	if a.indexed() {
 		b.reindex()
 	}
 	return b
@@ -475,14 +517,14 @@ func (a *array) insert(k key, normalized, v Value) {
 	}
 	a.addOrdinal()
 	a.appendPair(normalized, v)
-	if a.dense != nil {
-		if k.text || uint64(k.i) >= uint64(len(a.dense)) {
+	if a.extra != nil && a.extra.dense != nil {
+		if k.text || uint64(k.i) >= uint64(len(a.extra.dense)) {
 			a.reindex()
 		} else {
-			a.dense[k.i] = uint8(n + 1)
+			a.extra.dense[k.i] = uint8(n + 1)
 		}
-	} else if a.index != nil {
-		a.index[k] = n
+	} else if a.extra != nil && a.extra.index != nil {
+		a.extra.index[k] = n
 	} else if a.small || k.text || k.i != int64(n) {
 		if n < smallMapLimit {
 			a.small = true
@@ -509,7 +551,7 @@ func (a *array) append(v Value) {
 }
 func (a *array) remove(k key) {
 	if i, ok := a.find(k); ok {
-		if o := a.order; o != nil {
+		if o := a.history(); o != nil {
 			o.ids = slices.Delete(o.ids, i, i+1)
 		}
 		copy(a.items[i:], a.items[i+1:])
@@ -564,13 +606,24 @@ func (v Value) publish(shape dataShape) Value {
 	return v.share()
 }
 
+// Allocate final positions for a packed result of known size. The caller
+// fills every pair directly before publishing the array.
+func makeList(n int) Value {
+	v := makeArray(n)
+	a := v.arr()
+	a.items = a.items[:n]
+	a.next = int64(n)
+	a.hasInt = n > 0
+	return v
+}
+
 // List builds a packed PHP array.
 func List(values ...Value) Value {
-	v := makeArray(len(values))
+	v := makeList(len(values))
 	shape := dataShape(1)
-	for _, x := range values {
+	for i, x := range values {
 		shape = shape.add(x)
-		v.arr().append(x.share())
+		v.arr().items[i] = Pair{Int(int64(i)), x.share()}
 	}
 	return v.publish(shape)
 }
@@ -635,19 +688,16 @@ func fromIntegers[T int | int64](values []T, depth int) (Value, error) {
 	if depth >= 64 && len(values) > 0 {
 		return Null(), fmt.Errorf("Go value nesting exceeds 64")
 	}
-	v := makeArray(len(values))
+	v := makeList(len(values))
 	a := v.arr()
-	a.items = a.items[:len(values)]
 	for i, x := range values {
 		a.items[i].setInts(int64(i), int64(x))
 	}
-	a.next = int64(len(values))
-	a.hasInt = len(values) > 0
 	return v.publish(1), nil
 }
 
 func fromSlice[T any](values []T, depth int) (Value, error) {
-	a := makeArray(len(values))
+	a := makeList(len(values))
 	shape := dataShape(1)
 	for i := range values {
 		v, e := fromGo(values[i], depth+1)
@@ -655,9 +705,16 @@ func fromSlice[T any](values []T, depth int) (Value, error) {
 			return Null(), e
 		}
 		shape = shape.add(v)
-		a.arr().append(v)
+		a.arr().items[i] = Pair{Int(int64(i)), v}
 	}
 	return a.publish(shape), nil
+}
+
+// Map keys are unique strings. Only canonical decimal spellings convert
+// to integer keys, so two distinct strings cannot collide after conversion.
+func (a *array) insertString(k string, v Value) {
+	key, _ := keyOf(String(k))
+	a.insert(key, key.value(), v)
 }
 
 func fromStringMap[T any](values map[string]T, depth int) (Value, error) {
@@ -678,7 +735,7 @@ func fromStringMap[T any](values map[string]T, depth int) (Value, error) {
 			return Null(), e
 		}
 		shape = shape.add(v)
-		a.arr().put(mustKey(String(k)), v)
+		a.arr().insertString(k, v)
 	}
 	return a.publish(shape), nil
 }
@@ -700,11 +757,11 @@ func fromContainer(x any, depth int) (Value, error) {
 				return Null(), e
 			}
 			shape = shape.add(v)
-			a.arr().put(mustKey(String(k.String())), v)
+			a.arr().insertString(k.String(), v)
 		}
 		return a.publish(shape), nil
 	case reflect.Array, reflect.Slice:
-		a := makeArray(r.Len())
+		a := makeList(r.Len())
 		shape := dataShape(1)
 		for i := 0; i < r.Len(); i++ {
 			v, e := fromGo(r.Index(i).Interface(), depth+1)
@@ -712,7 +769,7 @@ func fromContainer(x any, depth int) (Value, error) {
 				return Null(), e
 			}
 			shape = shape.add(v)
-			a.arr().append(v)
+			a.arr().items[i] = Pair{Int(int64(i)), v}
 		}
 		return a.publish(shape), nil
 	}

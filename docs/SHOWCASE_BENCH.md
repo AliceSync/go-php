@@ -2,7 +2,7 @@
 
 [运行六组规则](SHOWCASE.md) · [重跑与核对](BENCHMARKING.md) · [原始 CSV](bench/showcase/) · [正确性验证](TESTING.md) · [优化与回退条件](OPTIMIZER.md)
 
-旧版为 `dd294ce`，见[旧版摘要](bench/web-source.sha256)。当前版见[文件摘要](bench/source.sha256)。Linux 7.0.0-48-generic amd64，Intel Core Ultra 5 225H，14 个逻辑 CPU。Go 1.27.5，`CGO_ENABLED=0`、`GOGC=100`，无 PGO。单核运行固定在 CPU 2。未锁频。
+本文保留 `0039fb0` 的历史数据，文中的“当前版”指[该版](bench/showcase-source.sha256)，旧版为 [`dd294ce`](bench/web-source.sha256)。最近一次复测见[运行时优化](RUNTIME_BENCH.md)。Linux 7.0.0-48-generic amd64，Intel Core Ultra 5 225H，14 个逻辑 CPU。Go 1.27.5，`CGO_ENABLED=0`、`GOGC=100`，无 PGO。单核运行固定在 CPU 2。未锁频。
 
 **未另行标注时，耗时单位为 ns/次，越小越好。** 配对比值取同一轮旧版耗时除以当前耗时，再对各轮取中位数。大于 1 表示加速。两列独立中位数相除可能不同。下文分别测量池内执行、热函数和 HTTP。
 

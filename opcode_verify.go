@@ -16,10 +16,10 @@ var operandShape = [...]string{
 	opUnset: "000", opAlias: "000", opAddRef: "t?0", opCall: "t00", opClosure: "t00",
 	opInstance: "ttt", opEcho: "t00", opReturn: "?00", opIter: "t?0", opNext: "jt0",
 	opGlobal: "v00", opStaticLocal: "jv0", opDefine: "t00", opDeclare: "000", opCheck: "vb0",
-	opPromote: "v00", opThrow: "t00", opUnhandled: "000", opTry: "000", opJoin: "t00",
+	opPromote: "v00", opThrow: "t00", opUnhandled: "000", opTry: "000", opJoin: "t00", opInclude: "ttb", opDeclareType: "000",
 }
 
-func checkInstruction(f *function, pc int, x *instruction, vars []bool, role fnRole) {
+func checkInstruction(f *function, pc int, x *instruction, vars []imageSlot, role fnRole) {
 	requireImage(int(x.op) < len(operandShape), "unknown opcode")
 	shape := operandShape[x.op]
 	requireImage(len(shape) == 3, "missing operand schema")
@@ -29,15 +29,15 @@ func checkInstruction(f *function, pc int, x *instruction, vars []bool, role fnR
 		case '0':
 			ok = n == 0
 		case 't':
-			ok = validReg(f, n) && !vars[n]
+			ok = validReg(f, n) && vars[n] == imageTemporary
 		case 'v':
-			ok = validReg(f, n) && vars[n]
+			ok = validReg(f, n) && vars[n] != imageTemporary
 		case 'r':
 			ok = validReg(f, n)
 		case '?':
-			ok = n == -1 || validReg(f, n) && !vars[n]
+			ok = n == -1 || validReg(f, n) && vars[n] == imageTemporary
 		case 'V':
-			ok = n == -1 || validReg(f, n) && vars[n]
+			ok = n == -1 || validReg(f, n) && vars[n] != imageTemporary
 		case 'b':
 			ok = n == 0 || n == 1
 		case 'j':
@@ -53,6 +53,8 @@ func checkInstruction(f *function, pc int, x *instruction, vars []bool, role fnR
 		requireImage(ok, "invalid instruction operand")
 	}
 	switch x.op {
+	case opDeclareType:
+		requireImage(role == mainRole, "late declaration outside main")
 	case opYield, opYieldFrom:
 		requireImage(f.generator && pc >= f.bodyStart, "yield outside generator body")
 	case opBranchLT, opBranchLE:
@@ -77,7 +79,7 @@ func checkInstruction(f *function, pc int, x *instruction, vars []bool, role fnR
 		}
 	case opUpdate:
 		site := x.aux.(*updateSite)
-		requireImage(site.target.base == x.a && (len(site.target.path) > 0 || vars[x.a]), "invalid update target")
+		requireImage(site.target.base == x.a && (len(site.target.path) > 0 || vars[x.a] != imageTemporary), "invalid update target")
 		switch site.op {
 		case "+", "-", "*", "/", "%", "**", ".", "&", "|", "^", "<<", ">>":
 		default:
@@ -86,24 +88,24 @@ func checkInstruction(f *function, pc int, x *instruction, vars []bool, role fnR
 	case opCall:
 		s := x.aux.(*callSite)
 		requireImage(!s.firstClass || len(s.args) == 0, "invalid callable arguments")
-		requireImage(s.dynamic == -1 || validReg(f, s.dynamic) && !vars[s.dynamic], "invalid dynamic name")
+		requireImage(s.dynamic == -1 || validReg(f, s.dynamic) && vars[s.dynamic] == imageTemporary, "invalid dynamic name")
 		switch s.op {
 		case "call":
 			requireImage(s.name != "" && s.target == -1 && s.dynamic == -1, "invalid named call")
 		case "new", "dynamic":
-			requireImage(validReg(f, s.target) && !vars[s.target] && s.dynamic == -1, "invalid call target")
+			requireImage(validReg(f, s.target) && vars[s.target] == imageTemporary && s.dynamic == -1, "invalid call target")
 		case "->", "?->", "::":
-			requireImage(validReg(f, s.target) && !vars[s.target] && (s.dynamic >= 0 || s.name != ""), "invalid method target")
+			requireImage(validReg(f, s.target) && vars[s.target] == imageTemporary && (s.dynamic >= 0 || s.name != ""), "invalid method target")
 		default:
 			invalid("invalid call kind")
 		}
 		for _, a := range s.args {
-			requireImage(!vars[a.src], "invalid argument source")
+			requireImage(vars[a.src] == imageTemporary, "invalid argument source")
 		}
 	case opIter, opNext:
 		it := x.aux.(*iterSite)
-		requireImage(it.key == -1 || validReg(f, it.key) && !vars[it.key], "invalid iterator key")
-		requireImage(it.byRef == vars[it.val] && it.key != it.val, "invalid iterator value")
+		requireImage(it.key == -1 || validReg(f, it.key) && vars[it.key] == imageTemporary, "invalid iterator key")
+		requireImage(it.byRef == (vars[it.val] != imageTemporary) && it.key != it.val, "invalid iterator value")
 		if x.op == opIter {
 			requireImage(it.byRef == (x.b == -1) && x.a != it.val && x.a != it.key, "invalid iterator")
 		}

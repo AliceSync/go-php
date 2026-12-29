@@ -83,11 +83,14 @@ const (
 	opUnhandled
 	opTry
 	opJoin
+	opInclude
+	opDeclareType
 )
 
 type instruction struct {
 	op       opcode
 	read     uint8
+	quiet    bool // derived LOAD flag, never stored in an image
 	tuple    uint8
 	concat   uint8 // local execution hint, never stored in an image
 	growFrom uint8 // preceding iterator distance for the first list append
@@ -160,6 +163,7 @@ type callArg struct {
 	name   string
 }
 type callSite struct {
+	genOp           uint8 // a fixed Generator call, rechecked on each receiver
 	firstClass      bool
 	contiguous      bool // argument registers can be borrowed as a window
 	fallback        string
@@ -284,7 +288,14 @@ func build(ctx context.Context, name, src string, html bool) (program *Program, 
 				syntax(s.line, 0, "duplicate class %s", s.class.name)
 			}
 			classes[key] = true
-			program.classes = append(program.classes, c.compileClass(s.class))
+			d := c.compileClass(s.class)
+			// Earlier executable statements may register an autoloader or
+			// require a base. Preserve their position for dependent declarations.
+			if len(c.fn.code) > 0 && (d.parent != "" || len(d.interfaces)+len(d.traits) != 0) {
+				c.emit(opDeclareType, s.line, 0, 0, 0, d)
+			} else {
+				program.classes = append(program.classes, d)
+			}
 		case "declare":
 			if i != 0 {
 				syntax(s.line, 0, "strict_types must be first")

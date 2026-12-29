@@ -5,15 +5,18 @@
 | 目的 | 命令 | 需要联网 |
 | --- | --- | --- |
 | 运行默认测试 | `go test ./...` | 否 |
+| [请求计量、预热及回滚](REQUEST.md) | `go run ./examples/runtime` | 否 |
+| [多态与异常的五条执行路径](DIFFERENTIAL.md) | `go test -count=1 -run "^TestRuntimeCorpus$" ./scripts` | 否 |
+| [投递错误与捕获诊断](#error-bridge) | `go run ./examples/errors` | 否 |
 | 静态检查、乱序测试、业务样例、缓存策略和变化输入 | `bash scripts/test.sh check` | 否 |
 | [逐步核对数组顺序](#array-checks) | `go run scripts/checks/arrays.go` | 否 |
 | 检测数据竞争，需本地受信的 C 编译器 | `bash scripts/test.sh race` | 否 |
-| 对照 956 组预期值、512 组排序输入、512 组整数输入、1,074 笔试算订单和 594 个示例输入，需显式提供本地 64 位 PHP 8.5 CLI | `PHP_CLI=/usr/bin/php8.5 bash scripts/test.sh reference` | 否 |
+| 对照 956 组预期值、512 组排序输入、512 组整数输入、1,074 笔试算订单、594 个示例输入、128 组对象与生成器输入和一组多文件异常与 SPL 流程，需显式提供本地 64 位 PHP 8.5 CLI | `PHP_CLI=/usr/bin/php8.5 bash scripts/test.sh reference` | 否 |
 | 池隔离、故障、HTTP 输入与停机 | `go test -count=1 ./pool ./examples/web` | 否 |
 | [千万次试算与 GC](bench/showcase/verification.txt) | `go test -count=1 -v -tags soak -run '^TestPricingSoak$' ./examples/web` | 否 |
 | [六组规则与 18 个输入](SHOWCASE.md) | `go test -count=1 ./examples/showcase/...` | 否 |
 | [六组规则轮换与 GC](../examples/showcase/rules/soak_test.go) | `go test -count=1 -cpu=4 -v -tags soak -run '^TestShowcaseSoak$' ./examples/showcase/rules` | 否 |
-| [4 槽位的排队延迟](SHOWCASE_BENCH.md#latency) | `python3 -I scripts/bench.py --latency` | 否 |
+| [4 槽位的排队延迟](RUNTIME_BENCH.md#latency) | `python3 -I scripts/bench.py --latency` | 否 |
 | [两池混合回环](../examples/web/loopback_test.go) | `go test -count=1 -v -tags loopback -run '^TestLoopbackExamples$' ./examples/web` | 仅本机回环 |
 | [真实 HTTP 回环](SHOWCASE_BENCH.md) | `go test -count=1 -v -tags loopback -run '^TestLoopback$' ./examples/web` | 仅本机回环 |
 | 只补齐并校验上游数据 | `bash scripts/test.sh fetch` | 缺文件时 |
@@ -26,7 +29,7 @@
 
 | 位置 | 内容 | 原因 |
 | --- | --- | --- |
-| [examples](../examples/) | 12 份示例脚本和 1 份原生计时驱动 | Go 示例通过 `go:embed` 使用真实模块。[原生计时驱动](../examples/showcase/rules/testdata/timing.php)单独运行 |
+| [examples](../examples/) | 18 份示例脚本和 1 份原生计时驱动 | Go 示例通过 `go:embed` 使用真实模块。[原生计时驱动](../examples/showcase/rules/testdata/timing.php)单独运行 |
 | [testdata](../testdata/) | 6 份工作负载、1 个共用计时驱动、[956 组输入和预期值](../testdata/php85.json) | Go 与 PHP 使用同一份业务逻辑。断网仍能发现类型、排序、返回值或输出变化 |
 | [benchmarks](../benchmarks/) | 2 份轮换输入脚本、订单服务的 2 个模块和 1 个参考入口 | 供完整请求及不同输入复测 |
 | [scripts/checks](../scripts/checks/) | 3 份原生对照脚本、变化输入预期值、数组顺序模型及校验工具 | 用原生结果或独立的 Go 模型检查 VM 输出 |
@@ -50,6 +53,7 @@ go run scripts/checks/arrays.go
 
 | 检查 | 核对方式 |
 | --- | --- |
+| [键、下标与引用游标](../array_compact_test.go) | 检查字符串键标准化、有序映射、整数溢出、写时复制、引用和遍历中切换索引。另有[生成器挂起时的跨会话拒绝测试](../reuse_test.go) |
 | [存储和查找](../array_layout_test.go) | `TestArrayLayouts` 对照独立的键序切片和键值表执行 6,000 次操作。逐步检查条目顺序、值、列表判定和键查找，覆盖复制与索引切换 |
 | [遍历与引用](../iteration_test.go) | `TestLiveForeach` 的 24 例覆盖遍历中删除、追加、重新插入、嵌套遍历和生成器暂停后恢复。`TestReferenceBoundaries` 检查引用共享、解绑及跨 VM 拒绝 |
 | [固定预期值](../compat_test.go) | 第二条命令从项目的 956 组固定用例中选出 7 组，按四条执行路径核对 PHP 8.5.4 的预期结果。运行时无需 PHP |
@@ -80,6 +84,10 @@ go run scripts/checks/arrays.go
 
 [整数对照](../scripts/integer_reference_test.go)用 512 组输入覆盖连续键、负键、重复键、数字字符串键和 15 个非零除数。分别核对两条分支的累加结果、按下标改写的数组和未改动的原数组。四条 VM 路径还要给出一致的执行计量。
 
+[对象与生成器对照](DIFFERENTIAL.md)使用 128 组确定性输入、独立 Go 模型和 5 条 VM 执行路径。`reference` 另跑受信任的 PHP 8.5 CLI。
+
+[SPL 对照](../scripts/autoload_reference_test.go)在临时目录写入项目自有的 5 个固定脚本，核对回调顺序、声明时序、接口、重复引入、`finally` 的前序异常和解析失败。打开和关闭优化各比较一次。
+
 [计价对照](../examples/web/native_test.go)先核对内嵌脚本的 SHA-256，然后在临时目录用 PHP 8.5 执行 1,074 笔订单，逐笔与 Go 虚拟机池返回的五个金额字段比较。Go 和 PHP 分别维护测试用的商品单价。与排序测试共用[受限 CLI 启动器](../internal/phpref/cli.go)，不读取上游缓存。
 
 [示例集对照](../examples/showcase/rules/native_test.go)核对[模块摘要](../examples/showcase/rules/testdata/native.sha256)，然后逐项比较 18 个预设和每组 96 个固定种子的变化输入，共 594 次。原生 PHP 每组首次运行入口，后续直接调用已声明的规则函数。Go 侧每次从同一入口执行。运费的分区首重价在 PHP 侧由等价函数提供。Go 测试另将 18 个预设的有序输出与[人工指定的预期值](../examples/showcase/rules/engine_test.go)逐字节比较。
@@ -103,9 +111,90 @@ cmp scripts/checks/variations.csv "$out/variations.csv"
   -d "open_basedir=$PWD/benchmarks/service" benchmarks/service/check.php
 ```
 
-## 示例集与解释器验证记录
+## 请求、诊断与自适应执行
 
-[实测计数与 GC 采样](bench/showcase/verification.txt) · [源码和样本摘要](bench/source.sha256) · [性能、慢项与复测](SHOWCASE_BENCH.md)
+[本轮源码摘要](bench/source.sha256) · [验证记录](bench/control/verification.txt) · [性能与复测](CONTROL_BENCH.md)
+
+- [预算与投递](../request_test.go)验证顺序调用、失败计费、生成器、池重用和旧句柄失效。[取消测试](../request_cancel_test.go)覆盖请求排队、宿主回调、清理与并发读取。
+- [预检](../analyze_test.go)和[发布](../pool/deploy_test.go)验证跨文件、动态路径、循环、版本竞争、逐槽探针和回滚。`go run ./examples/runtime` 展示两次上线和一次回滚。
+- [调试与性能分析](../inspect_test.go)、[诊断](../diagnostic_test.go)和[池集成](../pool/runtime_test.go)检查重入、快照隐私、异常、中止、重建及状态隔离。
+- [原生对照](DIFFERENTIAL.md)使用独立模型和受信任的 PHP CLI。`check` 包含离线模型，`reference` 增加 CLI 对照。下面各节记录对应历史版本的样本。
+
+<a id="error-bridge"></a>
+## Go 错误投递与观察
+
+[接口约定](ERRORS.md) · [验证记录](bench/errors/verification.txt) · [投递和竞争](../error_bridge_test.go) · [对象与生成器](../throwable_value_test.go) · [池隔离](../pool/errors_test.go) · [源码和计时摘要](bench/errors-source.sha256)
+
+```sh
+go run ./examples/errors
+CGO_ENABLED=1 go test -count=4 -cpu=1,4,8 -shuffle=on -race \
+  -run '^Test(Raise|CallbackWrapped|Inject|Throw|Observe|Quote|Pool(ReportLastError|EntryWithoutObserver|Observer))' . ./pool ./examples/errors
+```
+
+- 16 个 goroutine 在一次阻塞回调期间竞争投递，确认仅一条被接收。另有 400 次投递与执行退出竞争，逐次核对返回值和下一次执行。
+- 覆盖暂停的生成器、委托、错误对象跨会话拒绝、前序异常和栈快照、监听器 panic 与分配预算。回调报错并收到强制中止时，普通函数和生成器均跳过 `catch` 和 `finally`。
+- 池用例检查已捕获与未捕获的异常、取消、槽位重建、并发上下文和 JSON 字段。宿主原始错误只通过 Go 错误链读取。
+
+### 正常执行成本
+
+[改动前](bench/errors/pre.txt)与[改动后](bench/errors/final.txt)各跑 12 轮，每轮交换先后顺序。基线为[项目加载版本](bench/project-source.sha256)的本地快照。Linux amd64，Core Ultra 5 225H，Go 1.27.5，关闭 cgo，固定 CPU 2，未锁频。两列耗时各取中位数。配对变化先按同轮计算新版耗时除以旧版耗时，再取中位数并减一，正值表示变慢。四项分配次数和字节数均未改变。
+
+| [预编译后 Run](../benchmark_test.go) | 之前 ns/op | 现在 ns/op | 配对变化 | B/op | 分配次数/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sum10K | 156.20 | 153.15 | −3.2% | 0 | 0 |
+| Update1K | 8,581 | 8,613.5 | +2.1% | 65,600 | 2 |
+| GoNative | 249.40 | 242.30 | −2.4% | 80 | 1 |
+| GoBind | 107.50 | 102.95 | −3.9% | 0 | 0 |
+
+### 错误处理成本
+
+[基准](../error_bridge_benchmark_test.go)让 Go 回调每次返回同一个普通错误。PHP 捕获后返回 1，或将错误交回 Go。观察器只核对类型和捕获标志并计数。[原始记录](bench/errors/observer.txt)每项 5 轮，表中为中位数。
+
+| 路径 | ns/op | B/op | 分配次数/op |
+| --- | ---: | ---: | ---: |
+| PHP 捕获 | 1,203 | 656 | 10 |
+| PHP 捕获并通知观察器 | 1,241 | 816 | 11 |
+| PHP 捕获，Go 再读 LastError | 1,248 | 816 | 11 |
+| Go 收到未捕获错误 | 1,363 | 544 | 8 |
+| Go 收到未捕获错误并通知观察器 | 1,438 | 704 | 9 |
+
+样本中读取或观察一次多分配 160 字节。更长的调用栈和前序链会增加复制量。微基准不含网络、日志和排队，不能用来估算服务吞吐或证明相对原生 PHP 的速度。小幅差异可能来自调频和系统负载。
+
+复测时在两个源码目录分别设置 `bin` 为不同的输出路径，使用 `CGO_ENABLED=0 go test -c -o "$bin" .` 构建。每轮对两个程序各执行第一条计时命令，奇数轮旧版在先。第二条只对新版运行一次。
+
+```sh
+export CGO_ENABLED=0 GOMAXPROCS=1 GOGC=100
+taskset -c 2 "$bin" -test.cpu=1 -test.run '^$' -test.benchmem \
+  -test.bench '^Benchmark(Run|Call)$/^(GoNative|Sum10K|GoBind|Update1K)$' -test.benchtime 310ms
+taskset -c 2 "$bin" -test.cpu=1 -test.run '^$' -test.benchmem \
+  -test.bench '^BenchmarkErrorBridge$' -test.benchtime 310ms -test.count=5
+```
+
+## 项目加载与异常验证
+
+[实测记录](bench/project/verification.txt) · [源文件与基准摘要](bench/project-source.sha256) · [性能与复测](PROJECT_BENCH.md)
+
+- [自动加载](../autoload_test.go)覆盖闭包、静态与实例方法、Go 回调、注销、重入和失败重试。[PHP 8.5 对照](../scripts/autoload_reference_test.go)同时检查动态语法错误与 `finally`。
+- [项目测试](../project_test.go)检查类型替换后的回退、循环、预算、预编译往返与跨 VM 隔离。[池](../pool/project_test.go)验证入口与失败重建。[强制 GC](../project_session_test.go)检查 128 次交替成功和失败的会话，检查 VM 是否清除上轮加载状态，以及错误快照是否脱离会话。
+- [异常测试](../throwable_test.go)和[边界测试](../project_errors_test.go)检查错误链、位置、堆栈、输出、宿主中止与回调。条目缺失、权限拒绝、短读、关闭失败和取消另见[虚拟文件](../module_fs_test.go)。
+- [自定义加密](../custom_seal_test.go)检查包类型、密钥选择、轮换、认证失败、取消及并发。密钥服务和自定义算法需由部署方另做验证。
+
+## 运行时优化验证记录
+
+[本次验证记录](bench/optimization/verification.txt) · [当时的源码和样本摘要](bench/runtime-source.sha256) · [性能明细和慢项](RUNTIME_BENCH.md)
+
+| 检查 | 结果 |
+| --- | --- |
+| Go 1.27.5 | Linux amd64 默认 11 包，235 个顶层测试、4,881 个子测试、10 个模糊测试入口和 2 个可执行示例，无跳过。扩展模式、竞态检测和 Linux 386 各 13 包通过。未使用最低版本 Go 1.22 实测 |
+| 跨会话 | [枚举](../enum_session_test.go)在共享指令包上交错使用 8 个 VM 和不同宿主常量。[重置](../reuse_test.go)覆盖深浅调用、异常、冷启动计费、失效句柄和挂起中的引用遍历。额外在 1P、4P、8P 各跑两轮竞态测试，其中 128 个 VM 的隔离专项合计 196,608 次有状态调用 |
+| PHP 8.5.4 | 上述 956 组预期值、512 组排序、512 组整数、1,074 笔订单和 594 个规则输入全部匹配 |
+| 模糊测试 | 生成器切换、行表达式、指令特化和有状态优化各 25 秒，合计 739,024 次执行，含重复输入，无失败样本 |
+| 强制 GC | 4 槽位、8 个客户端运行 1,036,800 次并逐次检查有序结果和执行计量。另在同一进程分 6 轮创建新池，每轮执行相同次数。每轮结束后都剩 2 个 goroutine，进程存活堆从首轮 568,904 字节增至末轮 605,488 字节。该采样包含运行时和测试框架，不能证明无泄漏 |
+| 模块安装 | 空缓存、离线文件代理和独立下游模块，不用 `replace`。模拟 `v0.1.0` 可构建根包与 `pool`，两份调用示例都输出 `42`，可安装并启动 `gophp help`。公开代理需在推送标签后[另行验证](RELEASING.md) |
+
+## `0039fb0` 验证记录
+
+[实测计数与 GC 采样](bench/showcase/verification.txt) · [源码和样本摘要](bench/showcase-source.sha256) · [性能、慢项与复测](SHOWCASE_BENCH.md)
 
 Linux amd64，Go 1.27.5。默认 11 个包、215 个顶层测试、4,849 个子测试、10 个模糊测试入口和 1 个可执行示例。扩展标签下 13 个包通过竞态检测、指针检查和 10 轮乱序测试。语句覆盖率为根包 93.8%、池 91.7%、示例规则 91.4%、Web 86.5%。
 

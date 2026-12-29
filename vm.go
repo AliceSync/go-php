@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/AliceSync/go-php/internal/requestctx"
 )
 
 // Limits apply per top-level execution, including module and generator APIs. Zero selects
@@ -70,39 +72,56 @@ type staticKey struct {
 }
 
 // VM is a persistent, single-session interpreter. Use New to construct it.
-// Do not copy it or access it from multiple goroutines. A busy VM rejects
-// reentrant calls. Use the Call passed to a native function for reentry.
+// Do not copy it. Only InjectError is designed for concurrent use with
+// execution. Use the Call passed to a native function for reentry.
 type VM struct {
-	lastFn      *function // most recently resolved PHP function, never a caller-provided string
-	projections []projection
-	orderBuf    []fieldPair
-	memoBuf     *recursionCache
-	modules     *Modules
-	included    map[string]bool
-	last        Stats
-	state       run
-	busy        atomic.Bool
-	noFast      bool
-	id          *owner
-	limits      Limits
-	out         io.Writer
-	globals     globalTable
-	consts      map[string]Value
-	funcs       map[string]*function
-	native      map[string]*nativeBinding
-	classes     map[string]*class
-	statics     map[staticKey]*Value
-	scratch     []*frame
-	finished    [2]*frame  // cleared storage from fully finished generators
-	cleared     *[8]*frame // opt-in, outside the current session and its high-water marks
-	sortBuf     []int64
-	spare       *array
+	lastFn       *function // most recently resolved PHP function, never a caller-provided string
+	projections  []projection
+	orderBuf     []fieldPair
+	memoBuf      *recursionCache
+	modules      *Modules
+	project      *Project
+	prefixes     map[string]string
+	loaders      []Value
+	fsys         *moduleFS
+	included     map[string]bool
+	lastError    *Error
+	observe      func(context.Context, ErrorEvent)
+	diagnostics  *diagnosticState
+	gate         atomic.Pointer[errorRequest]
+	last         Stats
+	state        run
+	noFast       bool
+	noAdaptive   bool
+	heat         [16]uint8
+	adaptive     *adaptiveCache
+	typeRollback bool // failed class or enum initialization may shrink a large map
+	id           *owner
+	limits       Limits
+	out          io.Writer
+	globals      globalTable
+	consts       map[string]Value
+	funcs        map[string]*function
+	native       map[string]*nativeBinding
+	classes      map[string]*class
+	enums        map[*class]*enumState
+	statics      map[staticKey]*Value
+	scratch      []*frame
+	finished     [2]*genFrame // cleared storage from fully finished generators
+	cleared      *[8]*frame   // opt-in, outside the current session and its high-water marks
+	sortBuf      []int64
+	spare        *array
+	inspect      *inspection
 }
 
 func New(options ...Option) *VM {
 	vm := &VM{id: &owner{}, limits: DefaultLimits(), out: io.Discard}
 	for _, opt := range options {
 		opt(vm)
+	}
+	// Instrumentation must observe reads, instructions and whole frames.
+	if vm.inspect != nil || vm.diagnostics != nil {
+		vm.noFast = true
 	}
 	return vm
 }
@@ -161,8 +180,8 @@ func (vm *VM) function(f *function) {
 	}
 	table(&vm.funcs)[n] = f
 }
-func (vm *VM) acquire() bool { return vm.busy.CompareAndSwap(false, true) }
-func (vm *VM) release()      { vm.busy.Store(false) }
+func (vm *VM) acquire() bool { return vm.gate.CompareAndSwap(nil, &exclusive) }
+func (vm *VM) release()      { vm.gate.Store(nil) }
 
 // Set stores a Go or PHP value as a global. The leading $ is optional.
 func (vm *VM) Set(name string, x any) error {
@@ -172,6 +191,21 @@ func (vm *VM) Set(name string, x any) error {
 	defer vm.release()
 	return vm.set(name, x)
 }
+
+// SetValue stores an existing PHP value without converting it through any.
+// It applies the same name, ownership and size checks as Set.
+func (vm *VM) SetValue(name string, v Value) error {
+	if !vm.acquire() {
+		return ErrBusy
+	}
+	defer vm.release()
+	name = strings.TrimPrefix(name, "$")
+	if !validName(name) || name == "this" {
+		return fmt.Errorf("invalid PHP variable name %q", name)
+	}
+	return vm.storeGlobal(name, v.share())
+}
+
 func (vm *VM) set(name string, x any) error {
 	name = strings.TrimPrefix(name, "$")
 	if !validName(name) || name == "this" {
@@ -181,7 +215,12 @@ func (vm *VM) set(name string, x any) error {
 	if err != nil {
 		return err
 	}
-	if err = vm.accept(v); err != nil {
+	return vm.storeGlobal(name, v)
+}
+
+// The caller holds the VM and has checked the variable name.
+func (vm *VM) storeGlobal(name string, v Value) error {
+	if err := vm.accept(v); err != nil {
 		return err
 	}
 	binding := vm.global(name)
@@ -265,6 +304,12 @@ func (vm *VM) checkValue(x Value, d int, seen map[*array]dataShape) (dataShape, 
 		}
 	case KindArray:
 		a := x.arr()
+		// A suspended by-reference loop can bind another element after
+		// the current one has been removed. No foreign session may adopt
+		// this array, even if all its visible elements are scalars now.
+		if a.byRef && a.id != vm.id {
+			return 0, fmt.Errorf("reference traversal belongs to another VM")
+		}
 		if len(a.items) > vm.limits.MaxArray {
 			return 0, fmt.Errorf("host array too large")
 		}
@@ -335,7 +380,11 @@ func (vm *VM) Run(ctx context.Context, p *Program) (Value, error) {
 }
 func (r *run) link(p *Program) {
 	vm := r.vm
-	// Link all declarations before running any user code. A conflict
+	plan := p.classesPlan
+	if len(p.classes) > 0 && vm.autoEnabled() {
+		plan = r.resolveDeps(p, p.classes)
+	}
+	// Resolve external dependencies before checking or publishing this batch. A conflict
 	// during linking must not partially register a batch in the VM.
 	if n := len(p.funcs); n != 0 {
 		r.step(int64(n))
@@ -350,7 +399,7 @@ func (r *run) link(p *Program) {
 			panic(&Error{Kind: "Error", File: fn.file, Line: fn.line, Message: "function " + fn.name + " already defined"})
 		}
 	}
-	if p.classesPlan == nil || vm.noFast || !p.classesPlan.install(r) {
+	if plan == nil || vm.noFast || !plan.install(r) {
 		r.declareClasses(p.classes)
 	}
 	for _, fn := range p.funcs {
@@ -364,7 +413,6 @@ func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, erro
 	if !vm.acquire() {
 		return Null(), ErrBusy
 	}
-	defer vm.release()
 	// A proven integer leaf on a warmed VM cannot observe execution
 	// state, make calls, allocate PHP values, or block. Custom contexts,
 	// deadlines, coercions and insufficient budgets use full execution.
@@ -374,12 +422,14 @@ func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, erro
 		if fn != nil && fn.name == name && (fn.leaf != nil || fn.paths != nil || fn.formula != nil) &&
 			vm.scratch[0] != nil && int(vm.scratch[0].charged) >= fn.size && vm.limits.MaxDepth > 0 {
 			if y, cost, ok := fn.scalarResult(args, vm.limits.MaxSteps); ok {
+				vm.lastError = nil
 				vm.last = Stats{Steps: cost, PeakDepth: 1}
+				vm.release()
 				return Int(y), nil
 			}
 		}
 	}
-	return vm.executeOwned(ctx, func(r *run) Value {
+	return vm.executeAcquired(ctx, func(r *run) Value {
 		// Keep variadic call sites on the Go stack. Native callbacks are
 		// given their own argument snapshot by invokeHost.
 		var local []Value
@@ -396,8 +446,10 @@ func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, erro
 		if fn := vm.lastFn; fn != nil && fn.name == name && !vm.noFast {
 			return mustResult(r.invokeNamed(fn, a, nil))
 		}
-		n := lower(strings.TrimPrefix(name, "\\"))
-		if c, m, ok := strings.Cut(n, "::"); ok {
+		raw := strings.TrimPrefix(name, "\\")
+		n := lower(raw)
+		if c, m, ok := strings.Cut(raw, "::"); ok {
+			m = lower(m)
 			return r.callStatic(String(c), m, a, nil)
 		}
 		if fn := vm.funcs[n]; fn != nil {
@@ -424,44 +476,114 @@ func (vm *VM) CallMethod(ctx context.Context, obj Value, name string, args ...Va
 
 // NewObject instantiates a loaded PHP class and runs its constructor.
 func (vm *VM) NewObject(ctx context.Context, name string, args ...Value) (Value, error) {
-	return vm.execute(ctx, func(r *run) Value { return r.newObject(r.resolve(String(name), nil), r.hostArgs(args), nil) })
+	return vm.execute(ctx, func(r *run) Value { a := r.hostArgs(args); return r.newObject(r.resolve(String(name), nil), a, nil) })
 }
 func (vm *VM) execute(ctx context.Context, fn func(*run) Value) (v Value, err error) {
+	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
+		if !vm.gate.CompareAndSwap(nil, &acceptingErrors) {
+			return Null(), ErrBusy
+		}
+		return vm.executeOwned(ctx, fn, nil, nil)
+	}
 	if !vm.acquire() {
 		return Null(), ErrBusy
 	}
-	defer vm.release()
-	return vm.executeOwned(ctx, fn)
+	return vm.executeAcquired(ctx, fn)
+}
+
+func (vm *VM) executeAcquired(ctx context.Context, fn func(*run) Value) (Value, error) {
+	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
+		vm.gate.Store(&acceptingErrors)
+		return vm.executeOwned(ctx, fn, nil, nil)
+	}
+	ctx, cleanup, req, handle, err := vm.admit(ctx)
+	if err != nil {
+		vm.release()
+		if cleanup != nil {
+			if failure := requestctx.Stop(cleanup); failure != nil {
+				return Null(), hostPanic("HostError", "Go context cleanup panic", failure)
+			}
+		}
+		return Null(), err
+	}
+	vm.state.releaseRequest = cleanup
+	return vm.executeOwned(ctx, fn, req, handle)
 }
 
 // The caller holds the single-session guard for the whole invocation.
-func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value) (v Value, err error) {
+func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value, req *Request, handle *Execution) (v Value, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	r := &vm.state
-	deadline := contextDeadline(ctx)
-	if d := vm.limits.Timeout; d > 0 {
-		if end := time.Now().Add(d); deadline.IsZero() || end.Before(deadline) {
-			deadline = end
-		}
+	// The deferred exit clears the entire run before releasing the VM,
+	// including on failure. Avoid clearing the same storage twice.
+	r.vm, r.ctx = vm, ctx
+	r.steps, r.memory, r.remaining = vm.limits.MaxSteps, vm.limits.MaxMemory, vm.limits.MaxOutput
+	vm.lastError = nil
+	if vm.diagnostics != nil {
+		vm.diagnostics.stats = DiagnosticStats{}
 	}
-	*r = run{vm: vm, ctx: ctx, deadline: deadline, steps: vm.limits.MaxSteps, memory: vm.limits.MaxMemory, remaining: vm.limits.MaxOutput}
 	defer func() {
-		vm.last = Stats{Steps: vm.limits.MaxSteps - max(0, r.steps), PeakDepth: r.peak, MemoryCharged: vm.limits.MaxMemory - r.memory, OutputBytes: vm.limits.MaxOutput - r.remaining, ModulesLoaded: r.loaded}
-		if r.cancel != nil {
-			r.cancel()
+		x := recover()
+		// A successful call with no observer work closes admission and
+		// releases ownership with one CAS. Clear all state before releasing.
+		vm.last = r.stats()
+		if x == nil && r.cancel == nil && r.lastCaught == nil && req == nil && handle == nil {
+			deadline := r.deadline
+			*r = run{}
+			if vm.gate.CompareAndSwap(&acceptingErrors, nil) {
+				return
+			}
+			// An injection won the race. We still own the VM. Reconstitute
+			// only the context and budget needed to report the late error.
+			r.vm, r.ctx, r.deadline = vm, ctx, deadline
+			r.memory = vm.limits.MaxMemory - vm.last.MemoryCharged
+		}
+		pending := vm.gate.Swap(&exclusive)
+		if x != nil || pending.cause != nil {
+			v = Null()
+			err = r.finishError(x, pending)
+		} else if r.lastCaught != nil {
+			vm.lastError = r.lastCaught.snapshot()
+		}
+		vm.last.MemoryCharged = vm.limits.MaxMemory - r.memory
+		if r.cancel != nil || r.releaseRequest != nil {
+			if failure := r.stopContexts(err); failure != nil {
+				v, err = Null(), failure
+				vm.lastError = failure.snapshot()
+			}
 		}
 		*r = run{}
-		if x := recover(); x != nil {
-			v = Null()
-			err = caught(x)
+		if req != nil {
+			req.finish(vm)
+		}
+		vm.release()
+		if handle != nil {
+			handle.finish()
 		}
 	}()
+	r.deadline = contextDeadline(ctx)
+	if req != nil {
+		r.request = req
+		if end := contextDeadline(req.ctx); !end.IsZero() && (r.deadline.IsZero() || end.Before(r.deadline)) {
+			r.deadline = end
+		}
+	}
+	if d := vm.limits.Timeout; d > 0 {
+		if end := time.Now().Add(d); r.deadline.IsZero() || end.Before(r.deadline) {
+			r.deadline = end
+		}
+	}
 	r.poll()
 	v = fn(r).share()
 	r.poll()
 	return v, nil
+}
+
+func (r *run) stats() Stats {
+	l := r.vm.limits
+	return Stats{Steps: l.MaxSteps - max(0, r.steps), PeakDepth: r.peak, MemoryCharged: l.MaxMemory - r.memory, OutputBytes: l.MaxOutput - r.remaining, ModulesLoaded: r.loaded}
 }
 
 type run struct {
@@ -476,14 +598,20 @@ type run struct {
 	nativeArgs               callbackRefs
 	peak, loaded             int
 	hooks                    map[magicKey]bool
+	loading                  map[string]bool
+	linking                  map[*Program]bool
 	vm                       *VM
 	ctx                      context.Context
 	cancel                   context.CancelFunc
+	releaseRequest           context.CancelFunc
 	steps, memory, remaining int64
 	depth                    int
 	regions                  int
 	current                  *frame
 	aborted                  *Error
+	lastCaught               *Error
+	request                  *Request
+	observerFailed           bool
 }
 
 // PHP polls the absolute deadline directly. Only compilation and Go
@@ -505,6 +633,9 @@ func (r *run) poll() {
 		panic(r.aborted)
 	}
 	checkContext(r.ctx, r.deadline)
+	if r.request != nil && r.ctx != r.request.ctx {
+		checkContext(r.request.ctx, r.deadline)
+	}
 }
 
 // The time returned by a custom Context has no meaning when ok is false.
@@ -522,12 +653,18 @@ func contextDeadline(ctx context.Context) time.Time {
 
 // Checking the absolute deadline also works if a CPU-bound execution has
 // not yielded a processor to the goroutine responsible for the context timer.
-func checkContext(ctx context.Context, deadline time.Time) {
+func contextStatus(ctx context.Context) error { return contextStatusAt(ctx, contextDeadline(ctx)) }
+
+func contextStatusAt(ctx context.Context, deadline time.Time) error {
 	err := ctx.Err()
 	if err == nil && !deadline.IsZero() && !time.Now().Before(deadline) {
 		err = context.DeadlineExceeded
 	}
-	if err != nil {
+	return err
+}
+
+func checkContext(ctx context.Context, deadline time.Time) {
+	if err := contextStatusAt(ctx, deadline); err != nil {
 		panic(&Error{Kind: "Cancelled", Message: err.Error(), Cause: err})
 	}
 }
@@ -575,13 +712,24 @@ func (r *run) output(s string) {
 		limit("output limit exceeded")
 	}
 	r.remaining -= int64(len(s))
-	n, err := io.WriteString(r.vm.out, s)
+	n, err := writeOutput(r.vm.out, s)
+	r.poll()
 	if err == nil && n != len(s) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		panic(&Error{Kind: "OutputError", Message: err.Error(), Cause: err})
+		panic(hostFailure("OutputError", "output write failed", err))
 	}
+	r.deliverError()
+}
+
+func writeOutput(w io.Writer, s string) (int, error) {
+	defer func() {
+		if cause := recover(); cause != nil {
+			panic(hostPanic("OutputError", "output writer panic", cause))
+		}
+	}()
+	return io.WriteString(w, s)
 }
 
 // Reset discards all PHP declarations, globals, constants and cached frames.
@@ -602,12 +750,33 @@ func (vm *VM) reset(reuse bool) error {
 	}
 	defer vm.release()
 	vm.last = Stats{}
+	vm.heat = [16]uint8{}
+	vm.adaptive = nil
+	vm.lastError = nil
+	if vm.diagnostics != nil {
+		vm.diagnostics.stats = DiagnosticStats{}
+	}
 	vm.id = &owner{}
-	// These maps grow monotonically between resets. Clearing them releases
-	// all keys and values. Drop large maps and the class table (link failure
-	// can delete entries and hide a much larger backing table).
-	vm.classes = nil
-	vm.included = resetTable(vm.included, reuse)
+	// A failed link or case initializer may have deleted entries from
+	// a much larger backing table. Reuse only monotone, small tables.
+	// Project VMs repeatedly publish the same bounded subset of types
+	// and paths. Reuse only cleared buckets, never declaration values.
+	if reuse && vm.project != nil && !vm.typeRollback && len(vm.classes) <= 1024 {
+		clear(vm.classes)
+	} else {
+		vm.classes = resetTable(vm.classes, reuse && !vm.typeRollback)
+	}
+	vm.enums = resetTable(vm.enums, reuse && !vm.typeRollback)
+	vm.typeRollback = false
+	if reuse && vm.project != nil && len(vm.included) <= 1024 {
+		clear(vm.included)
+	} else {
+		vm.included = resetTable(vm.included, reuse)
+	}
+	vm.loaders = nil
+	if vm.fsys != nil {
+		vm.fsys.files, vm.fsys.bytes = nil, 0
+	}
 	vm.globals = globalTable{more: resetTable(vm.globals.more, reuse)}
 	vm.funcs = resetTable(vm.funcs, reuse)
 	vm.consts = resetTable(vm.consts, reuse)
@@ -642,16 +811,24 @@ func (vm *VM) keepFrames() {
 	if vm.cleared == nil {
 		vm.cleared = new([8]*frame)
 	}
-	clear(vm.cleared[:])
+	// A shallow invocation may leave deeper buffers untouched. Count
+	// those against the same bound as the frames returned by this run.
 	remaining := 1024
-	for i, f := range vm.scratch[:min(len(vm.scratch), len(vm.cleared))] {
-		if f == nil || f.r != nil || f.fn != nil || len(f.slots) != 0 || cap(f.slots) > min(remaining, 256) {
+	for i, f := range vm.cleared {
+		if i < len(vm.scratch) && vm.scratch[i] != nil {
+			f = vm.scratch[i]
+		}
+		if f == nil {
 			continue
 		}
-		slots := f.slots
-		remaining -= cap(slots)
-		clear(slots[:cap(slots)])
-		*f = frame{slots: slots}
+		if f.r != nil || f.fn != nil || len(f.slots) != 0 || cap(f.slots) > min(remaining, 256) {
+			vm.cleared[i] = nil
+			continue
+		}
+		// invokePHP clears the frame and its live slots on every exit,
+		// including panic. No writing to the unused tail is permitted.
+		remaining -= cap(f.slots)
+		f.charged = 0
 		vm.cleared[i] = f
 	}
 	if cap(vm.scratch) <= 8 {

@@ -7,6 +7,7 @@ import (
 type frame struct {
 	privateCopy *array // fresh indexed-write copy eligible for local recycling
 	gen         *generator
+	caller      *frame // active PHP stack, cleared before suspension
 	parent      *frame
 	extra       map[string]Value
 	r           *run
@@ -38,6 +39,7 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 	index := r.depth
 	r.enter()
 	vm := r.vm
+	initialMemory := r.memory
 	for index >= len(vm.scratch) {
 		vm.scratch = append(vm.scratch, nil)
 	}
@@ -67,12 +69,26 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 		slots = slots[:fn.size]
 	}
 	prev := r.current
-	*f = frame{r: r, fn: fn, scope: sc, slots: slots, main: main, line: fn.line, strictArgs: caller != nil && caller.fn.strict}
+	// An idle frame is already cleared on exit. Initialize only live
+	// state here. Keep the full clear on normal and exceptional returns.
+	f.r, f.fn, f.scope, f.slots, f.caller = r, fn, sc, slots, prev
+	f.main, f.line, f.strictArgs = main, fn.line, caller != nil && caller.fn.strict
+	f.charged = 0
 	r.current = f
+	if vm.inspect != nil {
+		vm.inspect.enter(initialMemory)
+	}
 	defer func() {
 		r.depth--
 		r.current = prev
-		line := f.line
+		var thrown *Error
+		if x := recover(); x != nil {
+			thrown = caught(x)
+			thrown.locate(f)
+		}
+		if vm.inspect != nil {
+			vm.inspect.leave(f)
+		}
 		if !f.main && (f.fn.hasBorrows) {
 			f.releaseBindings()
 		}
@@ -82,13 +98,8 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 			f.slots = slots[:0]
 			f.charged = uint16(charged)
 		}
-		if x := recover(); x != nil {
-			err := caught(x)
-			if err.Line == 0 {
-				err.Line = line
-				err.File = fn.file
-			}
-			panic(err)
+		if thrown != nil {
+			panic(thrown)
 		}
 	}()
 	if main {
@@ -105,6 +116,9 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 			}
 		}
 	} else {
+		if vm.diagnostics != nil || vm.inspect != nil && vm.inspect.debug != nil {
+			f.markUndefined()
+		}
 		f.bindArgs(a)
 		if fn.thisSlot != 0 {
 			slots[fn.thisSlot-1] = sc.self
@@ -250,16 +264,20 @@ func (f *frame) region(s span) (pc int, err *Error) {
 	defer func() {
 		if x := recover(); x != nil {
 			err = caught(x)
-			if err.Line == 0 {
-				err.Line = f.line
-				err.File = f.fn.file
-			}
+			err.locate(f)
 			if err.fatal() {
 				panic(err)
 			}
 		}
+		if err != nil {
+			f.r.checkHandlerStop(err)
+		}
 	}()
-	return f.exec(s.lo, s.hi)
+	pc, err = f.exec(s.lo, s.hi)
+	if err == nil {
+		f.r.deliverError()
+	}
+	return pc, err
 }
 func (f *frame) protect(t *tryBlock) (int, *Error) {
 	r := f.r
@@ -280,6 +298,7 @@ func (f *frame) protect(t *tryBlock) (int, *Error) {
 				var typ string
 				typ, types, more = strings.Cut(types, "|")
 				if r.instance(e, typ, f) {
+					r.onCatch(err)
 					if h.dest >= 0 {
 						*f.slots[h.dest].target() = e
 					}
@@ -294,7 +313,8 @@ func (f *frame) protect(t *tryBlock) (int, *Error) {
 	}
 	if t.finally.hi > 0 {
 		result := f.result
-		end, thrown := f.exec(t.finally.lo, t.finally.hi)
+		end, thrown := f.region(t.finally)
+		r.chainFinally(thrown, err)
 		if thrown != nil || end != t.finally.hi {
 			return end, thrown
 		}
@@ -307,6 +327,7 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 	r := f.r
 	s := f.slots
 	code := f.fn.code
+	inspect := r.vm.inspect
 	for pc >= start && pc < end {
 		ins := &code[pc]
 		pc++
@@ -317,6 +338,13 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 		}
 		if r.steps&255 == 0 {
 			r.poll()
+			r.deliverError()
+		}
+		if inspect != nil && inspect.debug != nil {
+			inspect.checkpoint(f, pc-1, ins.op)
+		}
+		if r.vm.diagnostics != nil {
+			f.diagnoseReads(ins)
 		}
 		a, b, c := ins.a, ins.b, ins.c
 		switch ins.op {
@@ -335,8 +363,8 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 					pc++
 				}
 			}
-		case opRequire:
-			s[a] = r.load(f, r.text(s[b]), c != 0)
+		case opRequire, opInclude:
+			s[a] = r.loadModule(f, r.text(s[b]), c != 0, ins.op == opInclude)
 		case opName:
 			names := ins.aux.([2]string)
 			if _, ok := r.vm.consts[names[0]]; !ok && names[1] != "" {
@@ -350,7 +378,12 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 		case opIsset:
 			s[a] = Bool(!s[b].IsNull())
 		case opReadPlace:
-			s[a] = f.read(ins.aux.(*place), b != 0).share()
+			l := ins.aux.(*place)
+			if len(l.path) == 1 && l.path[0].op == "->" && !r.vm.noFast && l.path[0].key < 0 {
+				s[a] = f.cachedProperty(s[l.base].read(), l.path[0].name, b != 0, ins, pc).share()
+			} else {
+				s[a] = f.read(l, b != 0).share()
+			}
 		case opUnary:
 			s[a] = r.unary(ins.aux.(string), s[b])
 		case opAdd:
@@ -456,6 +489,11 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			}
 			s[a] = r.binary(ins.aux.(string), s[b], s[c])
 		case opJump:
+			// Additional charges (calls and bulk operations) can skip
+			// the periodic check in the instruction loop on every lap.
+			if a < pc {
+				r.deliverError()
+			}
 			pc = a
 		case opFalse:
 			if !s[b].Bool() {
@@ -541,11 +579,16 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 				}
 			}
 		case opIndex:
-			s[a] = indexValue(s[b], s[c], ins.aux == true).share()
+			s[a] = r.indexValue(s[b], s[c], ins.aux == true).share()
 		case opPropTest:
 			s[a] = r.propertyTest(s[b], f.memberName(ins.aux.(access)), f, c != 0)
 		case opProp:
-			s[a] = r.property(s[b], f.memberName(ins.aux.(access)), f, c != 0).share()
+			field := ins.aux.(access)
+			if field.key < 0 {
+				s[a] = f.cachedProperty(s[b], field.name, c != 0, ins, pc).share()
+			} else {
+				s[a] = r.property(s[b], f.memberName(field), f, c != 0).share()
+			}
 		case opStatic:
 			s[a] = r.staticValue(s[b], ins.aux.(string), f, c != 0).share()
 		case opClassConst:
@@ -567,6 +610,9 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 					*p = r.binary(site.op, p.read(), s[b])
 				}
 			} else {
+				if s[b].kind == KindInt && !r.vm.noFast && f.updateOffset(l, site.op, s[b].n) {
+					continue
+				}
 				v := r.binary(site.op, f.read(l, false), s[b])
 				f.write(l, v)
 			}
@@ -628,7 +674,20 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 				}
 			}
 		case opCall:
-			v, err := f.call(ins.aux.(*callSite))
+			site := ins.aux.(*callSite)
+			if site.genOp != 0 && !r.vm.noFast {
+				if target := s[site.target]; target.kind == KindObject && target.obj().gen != nil {
+					var args []Value
+					if site.genOp == genSend {
+						r.alloc(32)
+						src := site.args[0].src
+						args = s[src : src+1 : src+1]
+					}
+					s[a] = r.generatorAction(target.obj().gen, site.genOp, args)
+					continue
+				}
+			}
+			v, err := f.call(site, ins, pc)
 			if err != nil {
 				return 0, err
 			}
@@ -640,7 +699,7 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			if s[c].kind == KindObject {
 				name = s[c].ClassName()
 			}
-			s[a] = Bool(r.instance(s[b], name, f))
+			s[a] = Bool(f.cachedInstance(s[b], name, ins, pc))
 		case opEcho:
 			r.output(r.text(s[a]))
 		case opReturn:
@@ -749,9 +808,12 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			s[b] = Value{kind: kindRef, data: p}
 		case opDefine:
 			r.vm.define(ins.aux.(string), s[a])
-		case opDeclare:
+		case opDeclare, opDeclareType:
 			switch x := ins.aux.(type) {
 			case *classDef:
+				if r.vm.autoEnabled() {
+					r.resolveDeps(nil, []*classDef{x})
+				}
 				r.declareClasses([]*classDef{x})
 			case *function:
 				r.alloc(96)

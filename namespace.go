@@ -8,12 +8,16 @@ type namespace struct {
 }
 
 func qualifiedName(s string) bool {
-	for _, part := range strings.Split(s, "\\") {
+	for {
+		part, rest, more := strings.Cut(s, "\\")
 		if !validName(part) {
 			return false
 		}
+		if !more {
+			return true
+		}
+		s = rest
 	}
-	return true
 }
 func (p *parser) path(first string) string {
 	var s strings.Builder

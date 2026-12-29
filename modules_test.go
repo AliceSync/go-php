@@ -130,3 +130,21 @@ func TestExecutionTimeout(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestModuleExactAndRelativePaths(t *testing.T) {
+	m, err := php.CompileModules(map[string]string{
+		"sub/main.php":     `$a=require './example0.php';$b=require_once 'sub/example0.php';return $a===42 && $b===true;`,
+		"sub/example0.php": "return 42;",
+		"example0.php":     "return 99;",
+	})
+	must(t, err)
+	vm := php.New(php.WithModules(m))
+	v, err := vm.RunFile(ctx, "sub/main.php")
+	want(t, v, err, php.Bool(true))
+	for _, name := range []string{"bad\x00/../example0.php", "bad:/../example0.php", "bad\\/../example0.php"} {
+		must(t, vm.SetValue("path", php.String(name)))
+		if _, err := vm.Eval(ctx, `return require $path;`); err == nil || !strings.Contains(err.Error(), "invalid require path") {
+			t.Fatalf("%q accepted or wrong error: %v", name, err)
+		}
+	}
+}

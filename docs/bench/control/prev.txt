@@ -1,0 +1,88 @@
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkRun/Sum10K  	 1701836	       155.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRun/Update1K         	   32292	      7822 ns/op	   65600 B/op	       2 allocs/op
+BenchmarkRun/GoNative         	 1000000	       227.3 ns/op	      80 B/op	       1 allocs/op
+BenchmarkRun/GoBind           	 2677222	        97.05 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/pair     	 2964945	        85.81 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/batch    	  103758	      2518 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkRun/Sum10K  	 1345980	       186.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRun/Update1K         	   23445	     10850 ns/op	   65600 B/op	       2 allocs/op
+BenchmarkRun/GoNative         	 1000000	       293.6 ns/op	      80 B/op	       1 allocs/op
+BenchmarkRun/GoBind           	 2135780	       119.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/pair     	 1831111	       118.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/batch    	   83036	      2962 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkRun/Sum10K  	 1738074	       145.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRun/Update1K         	   31114	      7855 ns/op	   65600 B/op	       2 allocs/op
+BenchmarkRun/GoNative         	 1000000	       231.4 ns/op	      80 B/op	       1 allocs/op
+BenchmarkRun/GoBind           	 2610385	        95.14 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/pair     	 2987514	        97.25 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/batch    	  104143	      2411 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkRun/Sum10K  	 1515350	       148.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRun/Update1K         	   31668	      7857 ns/op	   65600 B/op	       2 allocs/op
+BenchmarkRun/GoNative         	 1000000	       220.7 ns/op	      80 B/op	       1 allocs/op
+BenchmarkRun/GoBind           	 2671714	        97.40 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/pair     	 2867835	        84.07 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/batch    	  105972	      2424 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkRun/Sum10K  	 1790220	       140.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRun/Update1K         	   30754	      7944 ns/op	   65600 B/op	       2 allocs/op
+BenchmarkRun/GoNative         	 1000000	       230.6 ns/op	      80 B/op	       1 allocs/op
+BenchmarkRun/GoBind           	 2565360	        97.94 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/pair     	 2950842	        83.75 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/batch    	  102972	      2402 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkRun/Sum10K  	 1000000	       214.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRun/Update1K         	   29732	      8272 ns/op	   65600 B/op	       2 allocs/op
+BenchmarkRun/GoNative         	 1000000	       231.0 ns/op	      80 B/op	       1 allocs/op
+BenchmarkRun/GoBind           	 2638890	        97.56 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/pair     	 2899677	        87.31 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/batch    	   96823	      2440 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkRun/Sum10K  	 1731822	       143.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRun/Update1K         	   31562	      8485 ns/op	   65600 B/op	       2 allocs/op
+BenchmarkRun/GoNative         	 1000000	       229.9 ns/op	      80 B/op	       1 allocs/op
+BenchmarkRun/GoBind           	 2631038	        95.69 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/pair     	 2914322	        84.53 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/batch    	  105272	      2474 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/AliceSync/go-php
+cpu: Intel(R) Core(TM) Ultra 5 225H
+BenchmarkRun/Sum10K  	 1696117	       140.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRun/Update1K         	   32104	      8038 ns/op	   65600 B/op	       2 allocs/op
+BenchmarkRun/GoNative         	 1000000	       225.7 ns/op	      80 B/op	       1 allocs/op
+BenchmarkRun/GoBind           	 2446021	        97.68 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/pair     	 2913576	        87.11 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMethodCalls/batch    	   97567	      2567 ns/op	       0 B/op	       0 allocs/op
+PASS

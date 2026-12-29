@@ -1,0 +1,40 @@
+go-php project and exception verification, 2026-12-29 UTC
+Linux 7.0.0-48-generic amd64, Intel Core Ultra 5 225H, 14 logical CPUs
+Go 1.27.5, GOWORK=off, GOTOOLCHAIN=local, GOPROXY=off, GOSUMDB=off
+CGO_ENABLED=0 except race detection. No third-party Go modules.
+Reference tools: PHP 8.5.4 64-bit CLI and GCC 15.2, private Ubuntu archive
+extraction. Signed local repository indexes and ../tools.txt digests checked.
+
+PASS go vet ./...
+PASS go test -count=1 -shuffle=on ./...
+PASS GOARCH=386 go test -count=1 ./... (Linux, native 32-bit execution)
+PASS bash scripts/test.sh check (also includes tagged packages)
+  2368 integers per execution mode, ordered keys and counters.
+PASS bash scripts/test.sh offline
+  24 pinned PHPT inputs from the local cache. No upstream download.
+PASS bash scripts/test.sh reference
+  956/956 fixed results. 512 integer datasets x 4 modes.
+  512 sort datasets, 26831 rows, 2 functions x 4 directions x 4 modes.
+  1074 orders and 594 showcase inputs.
+  SPL, interface dependencies, include_once, ParseError and finally.
+  PHP 8.5 and both VM modes: 20[BaseType]BaseType[Contract]Contract3411[Price]Price21Problem997parse1
+PASS go run scripts/checks/arrays.go
+  16 cases, 1500 states, 354451 entries per mode (4 modes).
+PASS go run ./examples/project
+  local 500 cents
+  remote 850 cents
+  offline 1200 cents
+PASS bash scripts/test.sh race
+PASS CGO_ENABLED=1 go test -race -count=2 -cpu=1,4,8 -run '^Test(Project|SPL|Throw|Autoload|Entry|VirtualFS|StaticEntryPriority|DeferredProject|CallbackSnapshots|Shipping|AbortBypasses)' . ./pool ./examples/project
+  Includes TestProjectSessionGC with 128 alternating sessions and 4 forced collections per test invocation.
+  Checks for retained VM state, not a heap leak proof.
+PASS go test -run '^$' -fuzz '^FuzzOpcode$' -parallel 4 -fuzztime=15s .
+  573543 executions during development, including repeats.
+PASS go test -run '^$' -fuzz '^FuzzCompileImage$' -parallel 4 -fuzztime=15s .
+  126157 executions during development, including repeats.
+PASS python3 -I scripts/report.py (historical measurements)
+
+Benchmark settings and interpretation: ../../PROJECT_BENCH.md
+before.txt and after.txt are alternating decoding runs (7 pairs).
+single.txt compares runtime configurations within this build.
+pool.txt records throughput tests with 1, 4 and 8 parallel clients.

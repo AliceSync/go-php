@@ -30,7 +30,7 @@ func offset(index Value, n int, quiet bool) int {
 	}
 	return int(k)
 }
-func indexValue(v, index Value, quiet bool) Value {
+func (r *run) indexValue(v, index Value, quiet bool) Value {
 	switch v.kind {
 	case KindArray:
 		k, ok := keyOf(index)
@@ -40,7 +40,10 @@ func indexValue(v, index Value, quiet bool) Value {
 			}
 			fail("TypeError", "invalid array key")
 		}
-		x, _ := v.arr().lookup(k)
+		x, ok := v.arr().lookup(k)
+		if !ok && !quiet {
+			r.diagnose(DiagnosticUndefinedKey)
+		}
 		return x
 	case KindString:
 		i := offset(index, v.Len(), quiet)
@@ -48,11 +51,15 @@ func indexValue(v, index Value, quiet bool) Value {
 			if quiet {
 				return Null()
 			}
+			r.diagnose(DiagnosticInvalidOffset)
 			return String("")
 		}
 		return String(v.str()[i : i+1])
 	case KindObject, KindClosure:
 		fail("Error", "object cannot be indexed")
+	}
+	if !quiet {
+		r.diagnose(DiagnosticInvalidOffset)
 	}
 	return Null()
 }
@@ -63,6 +70,9 @@ func (f *frame) memberName(a access) string {
 	return a.name
 }
 func (f *frame) read(l *place, quiet bool) Value {
+	if !quiet && f.r.vm.diagnostics != nil && f.slots[l.base].target().kind == kindUndefined {
+		f.r.diagnose(DiagnosticUndefinedVariable)
+	}
 	v := f.slots[l.base].read()
 	for _, a := range l.path {
 		switch a.op {
@@ -70,7 +80,7 @@ func (f *frame) read(l *place, quiet bool) Value {
 			if a.key < 0 {
 				fail("Error", "cannot read []")
 			}
-			v = indexValue(v, f.slots[a.key], quiet)
+			v = f.r.indexValue(v, f.slots[a.key], quiet)
 		case "static":
 			v = f.r.staticValue(v, a.name, f, quiet)
 		default:
@@ -141,7 +151,7 @@ func (f *frame) addressOf(l *place, unset bool) address {
 				k := mustKey(src)
 				if unset && last {
 					r.step(int64(len(arr.items)))
-					if arr.byRef && arr.order == nil {
+					if arr.byRef && arr.history() == nil {
 						if _, ok := arr.find(k); ok {
 							arr.startOrder(r)
 						}
@@ -214,6 +224,24 @@ func (f *frame) write(l *place, v Value) {
 	if len(l.path) == 0 {
 		*f.slots[l.base].target() = v
 		return
+	}
+	if len(l.path) == 1 && l.path[0].op == "index" && l.path[0].key >= 0 && !f.r.vm.noFast {
+		p := f.slots[l.base].target()
+		if p.kind == KindArray {
+			// As in addressOf, separate after evaluating the RHS, then
+			// update through an existing reference or insert the final value.
+			a := f.r.writable(p)
+			src := f.slots[l.path[0].key]
+			k := mustKey(src)
+			if i, ok := a.find(k); ok {
+				*a.items[i].Value.target() = v
+			} else {
+				f.r.newEntry(a)
+				a.insertKey(k, src, v)
+			}
+			a.id = f.r.vm.id
+			return
+		}
 	}
 	a := f.addressOf(l, false)
 	if a.setter != nil {
@@ -294,4 +322,62 @@ func (f *frame) unset(l *place) {
 		return
 	}
 	f.addressOf(l, true)
+}
+
+// Integer additions and subtractions on an existing offset can use the
+// same lookup for both the read and write. Resolve the full path before
+// changing anything. Missing keys, references, objects and any shared
+// ancestor need the normal read, copy-on-write and address resolution.
+func (f *frame) updateOffset(l *place, op string, delta int64) bool {
+	if op == "-" && delta != -1<<63 {
+		delta = -delta
+	} else if op != "+" {
+		return false
+	}
+	if len(l.path) > 2 {
+		return false
+	}
+	slot := f.slots[l.base].target()
+	var parent *array
+	for i := range l.path {
+		step := &l.path[i]
+		if step.op != "index" || step.key < 0 || slot.kind != KindArray {
+			return false
+		}
+		a := slot.arr()
+		k, ok := keyOf(f.slots[step.key])
+		if !ok {
+			return false
+		}
+		idx, ok := a.find(k)
+		if !ok {
+			return false
+		}
+		p := &a.items[idx].Value
+		if i != len(l.path)-1 {
+			if a.shared.Load() {
+				return false
+			}
+			parent, slot = a, p
+			continue
+		}
+		if p.kind != KindInt {
+			return false
+		}
+		next := addInt(p.n, delta)
+		// Record the parent write in normal order even if the child's
+		// copy exceeds the memory budget. A clone preserves positions.
+		if parent != nil {
+			parent.id = f.r.vm.id
+		}
+		if a.shared.Load() {
+			f.r.entries(len(a.items))
+			a = a.clone()
+			slot.data = a
+		}
+		a.id = f.r.vm.id
+		a.items[idx].Value = next
+		return true
+	}
+	return false
 }

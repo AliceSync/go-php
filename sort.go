@@ -118,8 +118,7 @@ func sortArray(r *run, name string, a arguments) Value {
 		for i := range arr.items {
 			arr.items[i].Key = Int(int64(i))
 		}
-		arr.index = nil
-		arr.dense = nil
+		arr.extra = nil
 		arr.small = false
 		arr.next = int64(len(arr.items))
 		arr.hasInt = len(arr.items) > 0
@@ -524,8 +523,7 @@ func (r *run) sortIntegers(src *array, reverse, reuse bool) Value {
 	var out Value
 	if reuse {
 		out = Value{kind: KindArray, data: src}
-		src.index = nil
-		src.dense = nil
+		src.extra = nil
 		src.small = false
 	} else {
 		out = r.vm.packed(n)

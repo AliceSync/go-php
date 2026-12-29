@@ -12,6 +12,7 @@ import (
 func FuzzCompileImage(f *testing.F) {
 	for _, s := range []string{
 		workloads, extended, general, `$x=1;$y=&$x;$a=[&$y];return $a;`,
+		`spl_autoload_register(function($c){include_once "$c.php";});class T extends Base{}return new T;`,
 		`$s="a\0\xff"; $f=fn($a)=>$a.$s; return $f("\x80");`,
 		`class T {static $x=6; function f(){return self::$x++;}}`,
 		`$a->b[$k]=$x; $b=($o?->key()??0);`,

@@ -25,7 +25,7 @@ go run ./examples/web -port 8080 -pool 4 -queue 16
 2. [HTTP 入口](../examples/web/http.go)限制请求体并检查来源。[解码器](../examples/web/input.go)拒绝重复字段、额外字段和非法数量。Go 按商品目录的固定顺序构造 PHP 关联数组，记录用于核对的小计。
 3. 池独占一个 VM，把订单写入 `$input`。PHP 按序遍历 `items`，用 `go_unit_price($sku)` 回调 Go 取价。每笔请求都执行入口，脚本不能从客户端指定。
 4. Go 检查返回的五个整数、范围、小计、优惠上限和合计等式。只复制通过检查的数据。此检查不能证明优惠策略正确，规则变更还需[业务测试](../examples/web/pricing_test.go)。
-5. 清除 PHP 会话并归还槽位，然后向客户端返回 JSON。异常、超限或结果校验失败时丢弃 VM。下次借用该槽位时按同一配置重建。
+5. 清除 PHP 会话并归还槽位，然后向客户端返回 JSON。未捕获异常、超限或结果校验失败时丢弃 VM。下次借用该槽位时按同一配置重建。
 
 <a id="api"></a>
 
@@ -83,11 +83,17 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
 
 | 接口 | 约定 |
 | --- | --- |
-| `pool.New(cfg)` | 指定编译好的 `Program`、可选 `Modules`、`Limits`、`Size` 和 `MaxWaiting`。库允许 1 到 65,536 个槽位，等待上限非负，启动时逐个创建 VM。零值预算沿用 [VM 默认值](OPERATIONS.md#limits)，负数拒绝 |
+| `pool.New(cfg)` | 指定 `Program` 或 `Entry`，配置 `Limits`、`Size` 和 `MaxWaiting`。库允许 1 到 65,536 个槽位，等待上限非负，启动时逐个创建 VM。零值预算沿用 [VM 默认值](OPERATIONS.md#limits)，负数拒绝 |
+| `cfg.Project`、`cfg.Modules` | 最多选一个。可另配 `cfg.FS`、`cfg.PSR4`。`Entry` 通过 `RunFile` 执行，[完整示例](PROJECT.md) |
+| `cfg.Diagnostics` | 非空时启用[诊断](DIAGNOSTICS.md)，重置前复制本次计数到 `Report.Diagnostics` |
+| `cfg.Profiler`、`cfg.Debugger` | [性能分析和断点](INSPECT.md)。分析器可跨槽位汇总，调试器按 VM 维护单步状态。观察器和调试回调必须支持并发 |
 | `cfg.Bind` | 每个新 VM 调用一次，重建时可能并发。只注册 Go 函数，不保留 VM。初始 PHP 声明和全局变量在绑定后清除。请求身份通过调用上下文传递 |
+| `cfg.OnError` | 同步获取[捕获及失败事件](ERRORS.md)，不同槽位可能同时调用。不要重入池，panic 会中止请求并丢弃 VM |
 | `p.Run(ctx, input, read)` | 输入为 `php.Value`，建议只用标量与无引用的数组。持有槽位时同步调用 `read`。提取所需 Go 数据后返回，传 `nil` 可忽略结果。不要在回调里再次借同一个池，也不要把对象、闭包、引用或生成器带出会话 |
-| `pool.Report` | 返回槽位、等待与执行耗时及 VM 计量。未获准执行时槽位为 0。用 `errors.Is(err, pool.ErrFull)` 判断过载。只有返回的错误为 `nil` 才使用读出的数据 |
+| `pool.Report` | 返回槽位、等待与执行耗时及 VM 计量。`LastError` 是最后捕获的异常或最终 VM 错误，即便请求成功也可能有值。未获准执行时槽位为 0。用 `errors.Is(err, pool.ErrFull)` 判断过载。只有返回的错误为 `nil` 才使用读出的数据 |
 | `p.Stats()` | `Idle` 是可借槽位数，含等待重建的空槽。`Waiting` 是当前等待数。`Completed`、`Failed` 统计取得槽位后的成功和失败。`Rejected`、`Canceled` 统计满载拒绝和准入前取消。`Rebuilt` 统计成功重建数。并发读取时各字段可能采自略有差异的时刻 |
+
+可向 `p.Run` 传入[请求预算或一次性句柄上下文](REQUEST.md)。需要预热和发布时使用 [`pool.Deployments`](DEPLOY.md)。诊断、分析、调试都会关闭可选优化。共享分析器会把预热样本计入汇总。
 
 池可并发使用，不可复制。没有后台工作协程，无需 `Close`。由宿主停止接收新请求并等待现有请求退出。`read` 抛出 panic 时池释放槽位、丢弃 VM，panic 继续传给调用方。已发生的外部副作用不会回滚。
 
@@ -100,4 +106,4 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
 - 两个池的脚本均限 100 ms。订单限 10,000 步、16 层、单数组 32 项、累计计费 256 KiB、输出 128 字节。示例集限 50,000 步、48 层、单数组 512 项、累计计费 1 MiB、输出 256 字节。输出限额是脚本写出的字节数，HTTP 结果另行验证。Go 回调和结果处理需要主动响应取消。运行第三方脚本应使用[进程隔离](../SECURITY.md)。
 - 商用时从授权数据源取得身份和会员等级，配合真实流量做容量与故障演练。结算需在可信服务端重新计价，并处理库存、幂等与事务。
 
-[本轮性能数据](SHOWCASE_BENCH.md) · [订单池初版实测](WEB_BENCH.md) · [测试入口](TESTING.md) · [模块换版](RELOAD.md)
+[Web 性能数据](RUNTIME_BENCH.md) · [订单池初版实测](WEB_BENCH.md) · [测试入口](TESTING.md) · [模块换版](RELOAD.md)

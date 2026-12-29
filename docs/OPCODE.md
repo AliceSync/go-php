@@ -7,6 +7,7 @@
 | 单程序 | `php.CompileFile(name, src)` → `p.Seal(key, aad)` | `php.OpenProgramContext(ctx, key, box, aad)` | `vm.Run(ctx, p)` |
 | 模块集 | `php.CompileModules(files)` → `m.Seal(key, aad)` | `php.OpenModulesContext(ctx, key, box, aad)` | `php.New(php.WithModules(m))` 后调用 `RunFile` |
 | 源码原文 | `php.SealSource(key, src, aad)` | `php.OpenSource(key, box, aad)` | 重新编译。`vm.EvalSealed` 每次解密、编译并执行 |
+| 自定义加密 | [`php.OpcodeCipher`](CUSTOM_SEAL.md) 的 `SealProgram` 或 `SealModules` | 同一配置的 `OpenProgram` 或 `OpenModules` | 模块集可继续 `m.Prepare(ctx)` 建立[项目索引](PROJECT.md) |
 | 可信本地缓存 | `p.MarshalBinary()` 或 `m.MarshalBinary()` | `php.LoadProgramContext` 或 `php.LoadModulesContext` | 同程序或模块集 |
 
 `MarshalBinary` 生成明文。通用序列化工具可能自动调用这个接口。不要把含有密钥、源码、指令或反汇编清单的内容写入公开日志。加密只能保护存储和分发过程，详见[安全边界](../SECURITY.md)。
@@ -25,6 +26,8 @@ go build -mod=readonly -buildvcs=false -o ./gophp ./cmd/gophp
   -name rules.php -out private-build/rules.gph testdata/workloads.php
 ./gophp disasm -key private-build/demo.key -aad 'prices/v3' private-build/rules.gph
 ```
+
+GPHO v1 追加 `INCLUDE` 和 `DECLARE_TYPE`，既有指令编号保持不变。旧运行时无法加载含新增指令的包。先升级读取端，再发布新包。已缓存的旧包不会自动获得新的声明时序，应从源码重新编译。
 
 多文件用 `-mode modules`，从模块根目录显式列出所有相对路径。工具不会执行脚本、扫描目录或自动跟踪 `require`。下例复用上一节生成的测试密钥。
 
@@ -88,4 +91,4 @@ GPHO 和 GPHS 均为 go-php 自有格式，使用 12 字节大端包头，不能
 
 指令中的整数用有符号变长编码。字符串按字节计长，浮点数按 IEEE-754 位模式保存。`MaxOpcodeSize` 为 32 MiB，`MaxSealedSize` 多 40 字节。解码结构预算为 128 MiB 的估算值，声明最多嵌套 256 层。结构校验不验证来源。版本不匹配时从受信源码重建。
 
-[62 条指令](INSTRUCTIONS.md) · [优化条件](OPTIMIZER.md) · [格式实现](../opcode.go) · [认证实现](../seal.go) · [容量测试](LARGE.md)
+[64 条指令](INSTRUCTIONS.md) · [优化条件](OPTIMIZER.md) · [格式实现](../opcode.go) · [认证实现](../seal.go) · [容量测试](LARGE.md)

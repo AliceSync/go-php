@@ -7,7 +7,7 @@ import "strings"
 // entry. Neither a suspended frame nor a Program keeps a cache reference.
 type constantEntry struct {
 	site  *instruction
-	field *field
+	value *Value
 }
 
 const (
@@ -125,13 +125,14 @@ func (f *frame) literalRead(x, y *instruction, pc int) bool {
 	r.steps--
 	f.line = y.line
 	slot := &r.fixed[pc%len(r.fixed)]
-	m := slot.field
+	value := slot.value
 	if slot.site != x {
-		m = r.resolveConstant(r.resolve(v, f), y.aux.(string), f)
-		if m.access == "public" && m.ready {
-			*slot = constantEntry{x, m}
+		var public bool
+		value, public = r.resolveConstant(r.resolve(v, f), y.aux.(string), f)
+		if public {
+			*slot = constantEntry{x, value}
 		}
 	}
-	f.slots[y.a] = m.value.share()
+	f.slots[y.a] = value.share()
 	return true
 }

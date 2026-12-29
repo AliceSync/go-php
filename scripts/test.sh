@@ -35,7 +35,7 @@ case "$mode" in
         args=(--php "$PHP_CLI")
         if [[ -n ${PHP_LIBRARY_DIR:-} ]]; then args+=(--library-dir "$PHP_LIBRARY_DIR"); fi
         python3 -I scripts/checks/replay.py "${args[@]}"
-        exec go test -count=1 -tags phpref -run '^TestNative(Sort|Pricing|Showcase|Integers)$' -v ./scripts ./examples/web ./examples/showcase/rules ;;
+        exec go test -count=1 -tags phpref -run '^TestNative(Sort|Pricing|Showcase|Integers|Autoload|Runtime)$' -v ./scripts ./examples/web ./examples/showcase/rules ;;
     upstream|fetch|offline) ;;
     *) usage ;;
 esac

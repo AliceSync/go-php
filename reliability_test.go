@@ -102,7 +102,7 @@ func TestHostConversions(t *testing.T) {
 		}
 	}
 	sentinel := errors.New("host sentinel")
-	must(t, vm.Bind("stop_host", func() error { return sentinel }))
+	must(t, vm.Bind("stop_host", func() error { return php.Abort(sentinel) }))
 	_, e = vm.Eval(ctx, `try {stop_host();}catch(Throwable $e){}`)
 	if !errors.Is(e, sentinel) {
 		t.Fatal(e)

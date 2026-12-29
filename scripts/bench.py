@@ -329,6 +329,40 @@ def showcase(args, folder):
             writer.writerows(results)
 
 
+def runtime_pairs(args, folder):
+    """Compare method calls, VM runs and concurrent requests on unchanged inputs."""
+    groups = ('ranking', 'stream', 'review', 'freight', 'build', 'stock')
+    jobs = [('methods', 'MethodCalls/'+n, 1) for n in ('units', 'row', 'pair', 'batch')]
+    jobs.extend(('rules', 'ShowcaseVM/'+g, 1) for g in groups)
+    jobs.extend(('rules', 'ShowcaseParallel', p) for p in (1, 2, 4, 8, 14))
+    jobs.extend(('web', work, p) for p in (1, 4) for work in ('Quote/Pool', 'HTTPQuote'))
+    for label, repo in [('before', args.before), ('current', ROOT)]:
+        require(repo.is_absolute() and (repo/'go.mod').read_bytes() == (ROOT/'go.mod').read_bytes(),
+                'expected a reviewed local repository with matching go.mod')
+        for target, package in [('methods', ROOT/'method_benchmark_test.go'),
+                                ('rules', './examples/showcase/rules'), ('web', './examples/web')]:
+            if target != 'methods' and label == 'before':
+                def inputs(base):
+                    return {p.relative_to(base): p.read_bytes() for p in (base/package).rglob('*')
+                            if p.is_file() and p.suffix in ('.go', '.php', '.html', '.js', '.css', '.svg')}
+                require(inputs(repo) == inputs(ROOT), f'example mismatch: {package}')
+            subprocess.run(['go', 'test', '-c', '-o', folder/f'{label}-{target}.test', package],
+                           cwd=repo, env={**os.environ, **GO}, check=True, timeout=300)
+    rows = []
+    for i in range(1 if args.smoke else 8):
+        versions = ('current', 'before') if i % 2 == 0 else ('before', 'current')
+        for target, name, p in jobs:
+            for pos, version in enumerate(versions, 1):
+                row = sample(folder, f'{version}-{target}.test', name, p, args.core, args.smoke)
+                rows.append([i+1, name, p, pos, version, *row])
+        print('runtime round', i+1, flush=True)
+    if not args.smoke:
+        with (folder / 'runtime.csv').open('x', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f, lineterminator='\n')
+            writer.writerow('round,benchmark,procs,position,version,n,ns_op,bytes_op,allocs_op'.split(','))
+            writer.writerows(rows)
+
+
 def latency(args, folder):
     """Use a fresh four-P process for each client count and GC setting."""
     binary = folder / 'latency.test'
@@ -391,6 +425,7 @@ def main():
                     help='repeat one paired job for 24 rounds, can be specified more than once')
     ap.add_argument('--calls', action='store_true', help='benchmark the six warm functions, optionally with PHP')
     ap.add_argument('--showcase', action='store_true', help='benchmark all six PHP examples and array iteration')
+    ap.add_argument('--runtime', action='store_true', help='pair methods, VM and concurrent workloads with --before')
     ap.add_argument('--latency', action='store_true', help='measure queue and VM latency on four shared slots')
     ap.add_argument('--web', action='store_true', help='benchmark the Web example in-process')
     ap.add_argument('--core', type=int, default=min(os.sched_getaffinity(0)))
@@ -400,6 +435,9 @@ def main():
     ap.add_argument('--pair-cores', help='four comma-separated CPU numbers for a paired Go comparison')
     ap.add_argument('--smoke', action='store_true', help='check all results without collecting timings')
     args = ap.parse_args()
+    if args.runtime and (not args.before or args.calls or args.showcase or args.latency or args.web
+                         or args.pair_cores or args.php or args.library_dir):
+        ap.error('--runtime requires --before and accepts only --core and --smoke')
     if args.recheck and args.repeat:
         ap.error('choose either --repeat or --recheck')
     if (args.recheck or args.repeat) and not args.pair_cores:
@@ -431,8 +469,10 @@ def main():
     output.mkdir(mode=0o700, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='timing-', dir=output))
     print(folder, flush=True)
-    if args.showcase or args.web or args.calls or args.latency:
-        if args.latency:
+    if args.showcase or args.web or args.calls or args.latency or args.runtime:
+        if args.runtime:
+            runtime_pairs(args, folder)
+        elif args.latency:
             latency(args, folder)
         elif args.calls:
             calls(args, folder)

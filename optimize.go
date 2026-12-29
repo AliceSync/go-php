@@ -32,6 +32,7 @@ func (f *function) optimize(g *compileGuard) {
 	for i, c := range f.captures {
 		f.captures[i].slot = uint32(f.vars[c.name])
 	}
+	f.markQuietLoads(g)
 	f.packedLocal = f.privateLocal()
 	f.leaf = f.planLeaf()
 	f.record = f.planRecord()
@@ -57,9 +58,12 @@ func (f *function) optimize(g *compileGuard) {
 			}
 			if s.dynamic < 0 && !s.firstClass && (s.op == "->" || s.op == "?->" || s.op == "::") && len(s.name) <= 64 {
 				s.methodKey = lower(s.name)
+				if s.op != "::" {
+					s.genOp = s.generatorOp()
+				}
 			}
 		}
-		if x.op == opRequire {
+		if x.op == opRequire || x.op == opInclude {
 			f.hasBorrows = true // included code may bind a local with foreach
 		}
 		if x.op == opConst && pc+1 < len(f.code) {

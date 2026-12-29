@@ -36,6 +36,16 @@ func (fn *function) planLeaf() *intLeaf {
 	copy(expr, code)
 	var q intLeaf
 	this, method := fn.vars["this"]
+	if method {
+		if this == p.slot {
+			return nil
+		}
+		for _, ins := range expr {
+			if ins.a == this {
+				return nil
+			}
+		}
+	}
 	for i := 1; i < len(expr); i += 2 {
 		a := &expr[i]
 		if a.op == opConst {
@@ -102,7 +112,7 @@ func (r *run) warmFrame(fn *function) bool {
 
 // The first invocation allocates its normal frame. Later successful calls
 // preserve the frame high-water mark, depth and the exact instruction bill.
-func (r *run) fastLeaf(fn *function, a arguments) (Value, bool) {
+func (r *run) fastLeaf(fn *function, a arguments, o *object, owner *class) (Value, bool) {
 	if len(a.values) != len(fn.params) || !r.warmFrame(fn) {
 		return Null(), false
 	}
@@ -111,8 +121,24 @@ func (r *run) fastLeaf(fn *function, a arguments) (Value, bool) {
 			return Null(), false
 		}
 	}
+	// Method resolution and visibility have already succeeded. Re-read
+	// each property in the declaring scope, never cache a receiver or value.
+	if q := fn.leaf; q != nil && q.self {
+		cost := int64(len(fn.code) + 1)
+		if o == nil || o.id != r.vm.id || a.values[0].kind != KindInt || cost >= r.steps&255 {
+			return Null(), false
+		}
+		t, ok := q.bind(o, owner)
+		x := a.values[0].n
+		if !ok || !t.safeAt(x) {
+			return Null(), false
+		}
+		r.peak = max(r.peak, r.depth+1)
+		r.steps -= cost
+		return Int(t.eval(x)), true
+	}
 	y, cost, ok := fn.scalarResult(a.values, r.steps)
-	if !ok {
+	if !ok || o != nil && cost >= r.steps&255 {
 		return Null(), false
 	}
 	r.peak = max(r.peak, r.depth+1)

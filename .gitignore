@@ -7,6 +7,7 @@
 *.gph
 *.gpho
 *.gphs
+*.gpha
 
 # Local binaries, benchmarks and profiles
 /gophp

@@ -20,19 +20,19 @@ type class struct {
 }
 type field struct {
 	ready, initializing bool
+	caseIndex           uint32 // index into the owning enum, never a session value
 	*member
 	owner   *class
 	storage string
 	value   Value
 }
 type object struct {
-	gen     *generator
-	id      *owner
-	class   *class
-	index   map[string]*Value
-	order   []objectSlot
-	message string
-	code    int64
+	gen       *generator
+	id        *owner
+	class     *class
+	index     map[string]*Value
+	order     []objectSlot
+	exception *throwable
 }
 type scope struct {
 	self          Value
@@ -121,6 +121,8 @@ var builtinClasses = func() map[string]*class {
 		{"ValueError", "error"}, {"ArithmeticError", "error"}, {"DivisionByZeroError", "arithmeticerror"},
 		{"UnhandledMatchError", "error"}, {"RuntimeException", "exception"}, {"LogicException", "exception"},
 		{"InvalidArgumentException", "logicexception"}, {"OutOfBoundsException", "runtimeexception"},
+		{"CompileError", "error"}, {"ParseError", "compileerror"},
+		{"HostError", "runtimeexception"}, {"OutputError", "runtimeexception"},
 	} {
 		classes[lower(spec[0])] = &class{name: spec[0], parent: classes[spec[1]], throwable: true}
 	}
@@ -134,6 +136,9 @@ func (vm *VM) classNamed(name string) *class {
 	return builtinClasses[name]
 }
 
+func reservedType(n string) bool {
+	return n == "throwable" || n == "closure" || n == "self" || n == "parent" || n == "static"
+}
 func (r *run) declareClasses(defs []*classDef) {
 	if len(defs) == 0 {
 		return
@@ -142,7 +147,7 @@ func (r *run) declareClasses(defs []*classDef) {
 	pending := map[string]*classDef{}
 	for _, d := range defs {
 		n := lower(d.name)
-		if r.vm.classNamed(n) != nil || n == "throwable" || n == "closure" || n == "self" || n == "parent" || n == "static" {
+		if r.vm.classNamed(n) != nil || reservedType(n) {
 			fail("Error", "class %s already defined or reserved", d.name)
 		}
 		pending[n] = d
@@ -150,6 +155,7 @@ func (r *run) declareClasses(defs []*classDef) {
 	var loading *classDef
 	defer func() {
 		if v := recover(); v != nil {
+			r.vm.typeRollback = true
 			for _, def := range defs {
 				delete(r.vm.classes, lower(def.name))
 			}
@@ -293,6 +299,10 @@ func (r *run) resolve(v Value, f *frame) *class {
 		fail("TypeError", "expected a class name")
 	}
 	c := r.classByName(v.str(), f)
+	if c == nil && r.vm.autoEnabled() {
+		raw := strings.TrimPrefix(v.str(), "\\")
+		c = r.autoload(raw, lower(raw))
+	}
 	if c == nil {
 		fail("Error", "unknown class %s", v.str())
 	}
@@ -329,6 +339,13 @@ func (r *run) newObject(c *class, args arguments, f *frame) Value {
 		fail("Error", "cannot instantiate %s", c.name)
 	}
 	obj := r.allocate(c)
+	if c.throwable {
+		e := Error{Kind: c.name, fromPHP: true}
+		if f != nil {
+			e.locate(f)
+		}
+		r.attachThrowable(obj.obj(), e)
+	}
 	if ctor := c.method("__construct"); ctor != nil {
 		checkAccess(ctor, f)
 		if ctor.static {
@@ -336,12 +353,7 @@ func (r *run) newObject(c *class, args arguments, f *frame) Value {
 		}
 		r.invoke(ctor.method, scope{self: obj, class: ctor.owner, called: c}, args, f, false)
 	} else if c.throwable {
-		if len(args.values) > 0 {
-			obj.obj().message = r.text(args.values[0])
-		}
-		if len(args.values) > 1 {
-			obj.obj().code = args.values[1].Int()
-		}
+		r.initThrowable(obj.obj(), args, f)
 	}
 	return obj
 }
@@ -350,12 +362,11 @@ func (r *run) cloneObject(v Value) Value {
 		fail("Error", "clone requires object")
 	}
 	o := v.obj()
-	if o.class.enum != nil || o.gen != nil {
+	if o.class.enum != nil || o.gen != nil || o.class.throwable {
 		fail("Error", "cannot clone %s", o.class.name)
 	}
 	r.alloc(192 + 128*len(o.order))
 	copyObj := newObject(o.id, o.class, len(o.order))
-	copyObj.message, copyObj.code = o.message, o.code
 	for _, slot := range o.order {
 		copyObj.addSlot(slot.name, slot.cell.share())
 	}
@@ -376,6 +387,9 @@ func propertyField(o *object, name string, f *frame) *field {
 func (r *run) property(v Value, name string, f *frame, quiet bool) Value {
 	if v.kind != KindObject {
 		if quiet || v.kind == KindNull {
+			if !quiet {
+				r.diagnose(DiagnosticUndefinedProperty)
+			}
 			return Null()
 		}
 		fail("Error", "property read on %s", v.kind)
@@ -415,6 +429,9 @@ func (r *run) property(v Value, name string, f *frame, quiet bool) Value {
 		}
 		return p.read()
 	}
+	if !quiet {
+		r.diagnose(DiagnosticUndefinedProperty)
+	}
 	return Null()
 }
 func (r *run) propertyAddress(o *object, name string, f *frame) (*Value, string) {
@@ -438,6 +455,9 @@ func (r *run) propertyAddress(o *object, name string, f *frame) (*Value, string)
 	}
 	if o.class.readonly {
 		fail("Error", "dynamic property on readonly class")
+	}
+	if r.vm.diagnostics != nil && !o.class.derives(builtinClasses["stdclass"]) && propertyField(o, name, f) == nil {
+		r.diagnose(DiagnosticDynamicProperty)
 	}
 	r.alloc(128)
 	return o.addSlot(k, Null()), typ
@@ -500,23 +520,28 @@ func (r *run) classConstant(v Value, name string, f *frame) Value {
 	if isClass {
 		return String(c.name)
 	}
-	return r.resolveConstant(c, name, f).value.share()
+	val, _ := r.resolveConstant(c, name, f)
+	return val.share()
 }
-func (r *run) resolveConstant(c *class, name string, f *frame) *field {
+
+// Cache only a fixed public name. Enum values belong to the running VM.
+func (r *run) resolveConstant(c *class, name string, f *frame) (*Value, bool) {
 	m := c.lookup(name, true)
 	if m == nil {
 		fail("Error", "undefined constant %s::%s", c.name, name)
 	}
 	checkAccess(m, f)
 	if m.enumCase {
-		r.ensureEnum(c)
-	} else {
-		r.initialize(m)
+		return &r.ensureEnum(m.owner).cases[m.caseIndex].self, m.access == "public"
 	}
-	return m
+	r.initialize(m)
+	return &m.value, m.access == "public"
 }
 func (r *run) text(v Value) string {
 	if v.kind < KindObject {
+		if v.kind == KindArray {
+			r.diagnose(DiagnosticArrayToString)
+		}
 		return v.String()
 	}
 	if v.kind == KindObject && v.obj().class.method("__tostring") != nil {
@@ -571,38 +596,23 @@ func (r *run) toArray(v Value) Value {
 	return a
 }
 
-// A PHP throw already carries its original object and source location.
-// Pass it back to the nearest PHP handler without unwinding the Go stack
-// for each nested call. Host failures and fatal limits still unwind.
-func (f *frame) thrown(v Value) *Error {
-	if v.kind != KindObject || !v.obj().class.throwable {
-		fail("Error", "only Throwable objects can be thrown")
-	}
-	e := &Error{Kind: v.ClassName(), Message: v.obj().message, thrown: v}
-	if f.r.vm.noFast {
-		panic(e)
-	}
-	e.File, e.Line = f.fn.file, f.line
-	return e
-}
-
-func (r *run) exception(e *Error) Value {
-	if e.thrown.kind == KindObject {
-		return e.thrown
-	}
-	c := r.vm.classNamed(lower(e.Kind))
-	if c == nil {
-		c = r.vm.classNamed("error")
-	}
-	v := r.allocate(c)
-	v.obj().message = e.Message
-	e.thrown = v
-	return v
-}
-
 func (r *run) coerce(v Value, typ string, strict bool, f *frame) Value {
 	if typ == "" || typ == v.kind.String() || typ == "mixed" {
 		return v
+	}
+	// Class names can be checked directly without allocating a folded
+	// copy for every typed call. Leave unions and pseudo-types on the
+	// regular path, including special callable and iterable handling.
+	if v.kind == KindObject && !r.vm.noFast && !strings.Contains(typ, "|") {
+		switch {
+		case typ == "self" && f != nil && f.class != nil && f.class == v.obj().class:
+			return v
+		case nameIs(typ, "callable"), nameIs(typ, "iterable"), nameIs(typ, "true"), nameIs(typ, "false"), nameIs(typ, "void"):
+		default:
+			if r.instance(v, typ, f) {
+				return v
+			}
+		}
 	}
 	normalized := lower(typ)
 	types := []string{normalized}

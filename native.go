@@ -43,17 +43,36 @@ func (c *Call) capture(fn func(*run) Value) (v Value, err error) {
 	}
 	defer func() {
 		if x := recover(); x != nil {
-			e := caught(x)
-			if e.fatal() {
-				c.r.aborted = e
-			}
-			err = e
+			err = c.snapshot(caught(x))
 			v = Null()
 		}
 	}()
 	c.r.poll()
 	return fn(c.r).share(), nil
 }
+
+func (c *Call) snapshot(e *Error) *Error {
+	// Only snapshots cross the host boundary. A wrapper returning
+	// this exact error can restore identity until this callback ends.
+	snapshot := e.snapshot()
+	if !e.fatal() {
+		// Nested calls can fail many times in a single callback.
+		// Include the retained error snapshots in its budget.
+		cost := int64(snapshot.snapshotCost())
+		if cost > c.r.memory {
+			e = &Error{Kind: "LimitError", Message: "allocation budget exceeded", Cause: ErrLimit}
+			snapshot = e.snapshot()
+		} else {
+			c.r.memory -= cost
+			table(&c.r.nativeArgs.failures)[snapshot] = e
+		}
+	}
+	if e.fatal() {
+		c.r.aborted = e
+	}
+	return snapshot
+}
+
 func (c *Call) Invoke(callable Value, args ...Value) (Value, error) {
 	return c.capture(func(r *run) Value { r.validate(callable); return r.callValue(callable, r.hostArgs(args), nil) })
 }
@@ -82,12 +101,14 @@ func (c *Call) SetArg(index int, v Value) error {
 	return err
 }
 
-// Only writeback metadata crosses the user callback. Argument values
-// were already copied for the host and need no second reference here.
+// Writeback metadata and nested error identities live only for the
+// callback. Argument values have already been copied for the host.
 type callbackRefs struct {
-	caller *frame
-	meta   []callArg
-	count  int
+	raised   error
+	failures map[*Error]*Error
+	caller   *frame
+	meta     []callArg
+	count    int
 }
 
 type nativeBinding struct {
@@ -126,7 +147,7 @@ func (vm *VM) register(name string, fn NativeFunc, typed any) error {
 // budget panic outside it must retain its own error category.
 func callbackPanic() {
 	if cause := recover(); cause != nil {
-		panic(&Error{Kind: "HostError", Message: fmt.Sprintf("Go callback panic: %v", cause)})
+		panic(hostPanic("HostError", "Go callback panic", cause))
 	}
 }
 func protectedIntCall(fn func(int64) int64, x int64) int64 {
@@ -159,6 +180,7 @@ func (r *run) nativeInt(fn func(int64) int64, x int64) Value {
 	defer r.endNative(prev)
 	result := protectedIntCall(fn, x)
 	r.poll()
+	r.deliverError()
 	return Int(result)
 }
 func (r *run) native(binding *nativeBinding, a arguments) Value {
@@ -170,20 +192,16 @@ func (r *run) native(binding *nativeBinding, a arguments) Value {
 	v, err := r.invokeHost(binding, a)
 	r.poll()
 	if err != nil {
-		if e, ok := err.(*Error); ok && e != nil && (e.thrown.IsNull() || e.thrown.obj().id == r.vm.id) {
-			copyErr := *e
-			panic(&copyErr)
-		}
-		panic(&Error{Kind: "HostError", Message: err.Error(), Cause: err})
+		panic(err)
 	}
 	r.validate(v)
+	r.deliverError()
 	return v.share()
 }
 
-func (r *run) invokeHost(binding *nativeBinding, a arguments) (Value, error) {
-	defer callbackPanic()
+func (r *run) invokeHost(binding *nativeBinding, a arguments) (Value, *Error) {
 	if binding.direct != nil {
-		if v, ok := binding.direct(a.values); ok {
+		if v, ok := invokeDirect(binding.direct, a.values); ok {
 			return v, nil
 		}
 	}
@@ -219,7 +237,72 @@ func (r *run) invokeHost(binding *nativeBinding, a arguments) (Value, error) {
 	c.r = r
 	r.active, r.nativeArgs = c, callbackRefs{caller: a.caller, meta: a.meta, count: len(values)}
 	defer func() { c.r = nil; r.active = nil; r.nativeArgs = prevArgs }()
-	return binding.fn(c, values)
+	v, err := invokeCallback(binding.fn, c, values)
+	// A hard stop cannot be suppressed by a second result. If both
+	// errors are ordinary, prefer an explicit callback return.
+	pending := r.nativeArgs.raised
+	if err == nil {
+		err, pending = pending, nil
+	}
+	if err == nil {
+		return v, nil
+	}
+	failure, charge := r.translateHost(err)
+	if pending != nil && !failure.fatal() {
+		if stop, _ := r.translateHost(pending); stop.fatal() {
+			return Null(), stop
+		}
+	}
+	if charge > 0 {
+		r.alloc(charge)
+	}
+	return Null(), failure
+}
+
+// Restrict panic translation to the actual host operation. Interpreter
+// faults while constructing the exception must retain their category.
+func invokeCallback(fn NativeFunc, c *Call, values []Value) (Value, error) {
+	defer callbackPanic()
+	return fn(c, values)
+}
+func invokeDirect(fn func([]Value) (Value, bool), values []Value) (Value, bool) {
+	defer callbackPanic()
+	return fn(values)
+}
+
+func (r *run) hostException(err error) *Error {
+	e, charge := r.translateHost(err)
+	if charge != 0 {
+		r.alloc(charge)
+	}
+	return e
+}
+
+func (r *run) translateHost(err error) (*Error, int) {
+	// Host-defined Is, As, and Unwrap methods may themselves panic.
+	defer callbackPanic()
+	failure := hostFailure("HostError", "Go callback failed", err)
+	if failure.fatal() {
+		return failure, 0
+	}
+	// A PHP wrapper may have a nested public Go error. Prefer the
+	// actual outer exception returned by the current callback.
+	if len(r.nativeArgs.failures) > 0 {
+		var snapshot *Error
+		if errors.As(err, &snapshot) {
+			if original := r.nativeArgs.failures[snapshot]; original != nil {
+				return original, 0
+			}
+		}
+	}
+	var public *callbackException
+	if errors.As(err, &public) && public != nil && len(public.kind) <= 64 && len(public.message) <= 4096 {
+		if cl := builtinClasses[lower(public.kind)]; cl != nil && cl.throwable && cl.name == public.kind {
+			failure.Kind, failure.Message, failure.Code = cl.name, public.message, public.code
+			return failure, len(public.message)
+		}
+	}
+	return failure, 0
 }
 
 // Specialize common typed bindings once at registration. A mismatch goes

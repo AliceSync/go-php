@@ -155,10 +155,11 @@ func (p *predicate) eval(f *frame) (bool, bool) {
 			return false, false
 		}
 		m := f.class.consts[p.name]
-		if m == nil || !m.enumCase || !m.ready || m.access != "public" {
+		state := f.r.vm.enums[f.class]
+		if m == nil || !m.enumCase || state == nil || m.access != "public" {
 			return false, false
 		}
-		y = m.value
+		y = state.cases[m.caseIndex].self
 	case opReadPlace:
 		v := f.slots[p.receiver].read()
 		if v.kind != KindObject {

@@ -3,6 +3,7 @@ package php_test
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	php "github.com/AliceSync/go-php"
@@ -96,7 +97,7 @@ function ok() { return 42; }
 		for i := 0; i < 5; i++ {
 			_, err = vm.Call(ctx, "caller")
 			var e *php.Error
-			if !errors.As(err, &e) || e.File != "throws.php" || e.Line != 3 || e.Kind != "Exception" || e.Message != "unhandled" {
+			if !errors.As(err, &e) || e.File != "throws.php" || e.Line != 2+strings.Count(throwFixture, "\n") || e.Kind != "Exception" || e.Message != "unhandled" {
 				t.Fatalf("wrong exception origin %v", err)
 			}
 			v, err := vm.Call(ctx, "ok")

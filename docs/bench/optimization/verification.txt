@@ -1,0 +1,88 @@
+go-php runtime verification, 2026-12-29 UTC
+Baseline 0039fb00c07a2acc32138c306b1b500e00d1c71f
+Candidate source and measurements listed in ../source.sha256
+Linux 7.0.0-48-generic amd64, Intel Core Ultra 5 225H, 14 logical CPUs
+Go 1.27.5, GOWORK=off, GOTOOLCHAIN=local, GOPROXY=off
+CGO_ENABLED=0 except race detection (GCC 15.2.0).
+PHP 8.5.4 CLI, 64-bit, -n, no php.ini.
+Ubuntu archive checksums in ../tools.txt. Checked signed repository indexes
+and package digests before extraction. No system package installation.
+
+go test -count=1 -shuffle=on ./...
+PASS 11 packages, 235 top-level tests, 4881 subtests, 10 fuzz targets,
+151 fuzz subtests, 2 examples. Zero skips.
+
+bash scripts/test.sh check
+PASS vet, shuffled tests in 13 packages, 64 x 37 changes on each of four paths.
+go run scripts/checks/arrays.go
+PASS baseline, optimized, opcode, sealed. Each checked 16 cases, 1500
+states and 354451 entries. Repeated entries are included.
+
+bash scripts/test.sh race
+PASS 13 packages.
+Additional go test -race -count=2 -cpu=1,4,8 in root, pool and examples/showcase/rules
+PASS TestEnumPlan*, TestSuspendedArrayOwnership, TestGeneratorFrameReuse,
+TestVMIsolationStress, TestPoolIsolation, TestMixedRequests, TestReuse*,
+TestDirectMethodBudgets, TestSetValueChecks, TestModuleExactAndRelativePaths,
+TestClassPlanIsolation. The VM stress test used 128 VMs per run, 2 epochs,
+128 calls per VM per epoch. Six runs, 196608 calls.
+
+GOARCH=386 go test -count=1 -tags transfer,prepared,embedbench ./...
+PASS 13 packages on the Linux host. Sandbox blocked 32-bit system calls.
+The minimum toolchain declared by go.mod (Go 1.22) was not tested here.
+
+bash scripts/test.sh reference
+PASS 956 / 956 PHP reference results.
+PASS 512 sorting inputs, 26831 rows, 2 functions x 4 directions x 4 paths.
+PASS 512 integer datasets x 4 execution paths.
+PASS 1074 pricing orders, 594 showcase presets and variations.
+
+go test -run='^$' -fuzz='^NAME$' -fuzztime=25s -parallel=2 .
+Four concurrent targets. Total executions include repeats.
+FuzzGeneratorTransitions 353777 PASS
+FuzzRecordExpressions    164621 PASS
+FuzzSpecializations      160424 PASS
+FuzzStatefulPlans         60202 PASS
+
+go test -count=1 -cpu=4 -tags soak -v -run '^TestShowcaseSoak$' ./examples/showcase/rules
+PASS 4 slots, 8 clients, 18 cases. Ordered JSON and VM accounting checked on
+each call. Zero failures, rejections, cancellations or slot rebuilds.
+Process readings taken after forced GC. Data includes Go runtime and testing.
+calls heap_bytes heap_objects gc_cycles goroutines
+0 527712 1831 1 2
+129600 538272 1887 76 2
+259200 549048 1922 151 2
+388800 553176 1940 228 2
+518400 557320 1959 304 2
+648000 559208 1975 380 2
+777600 565320 2014 456 2
+907200 569016 2043 532 2
+1036800 571000 2059 608 2
+
+Separate process with -count=6, fresh pool for each run. End of each run.
+calls heap_bytes heap_objects gc_cycles goroutines
+1036800 568904 2060 606 2
+1036800 586480 2111 1219 2
+1036800 587424 2098 1830 2
+1036800 596016 2128 2439 2
+1036800 598384 2140 3052 2
+1036800 605488 2187 3669 2
+
+The latency suite used 54 processes with 103680 calls each (latency.csv).
+The warm function suite rotated five modes and checked OPcache and JIT
+status in all 144 PHP processes (calls.csv and calls-php.csv).
+
+Offline release rehearsal. New consumer with an empty module cache and an
+isolated file proxy, no replace, no public network or checksum service.
+go mod tidy left go.mod unchanged and generated no go.sum.
+go list -m, go get, go mod verify, go build of the library and pool PASS.
+Both example consumers returned 42. go install and gophp help PASS.
+v0.1.0 used only as a local test version. No tag or publication.
+
+Separate mixed-request profile, 1P, CPU 2, GOGC=100, target 4s.
+Selected flat CPU and alloc_space samples from go tool pprof -top.
+CPU 11.16% (*frame).execFrom, 8.10% runtime.tryDeferToSpanScan,
+4.38% time.runtimeNow, 3.06% rules.field, 2.84% (*frame).call.
+Allocation bytes 43.07% makeArray, 8.14% rules.encode, 7.82% slices.Grow,
+7.09% (*run).ensureEnum, 5.59% (*array).reserveList, 5.27% (*VM).global.
+Profiles were captured outside all timed comparisons.

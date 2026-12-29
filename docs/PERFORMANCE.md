@@ -1,6 +1,6 @@
 # 性能与资源消耗
 
-最近一次复测见[六组规则、50 项脚本和 Web 试算](SHOWCASE_BENCH.md)。下文的计时与“当前”列对应首版 `40ca659`，见[该版源码摘要](bench/v1-source.sha256)。新增的虚拟机池、Web 实测与首版回归对照见[订单试算测试](WEB_BENCH.md)。
+多文件加载见[项目测试](PROJECT_BENCH.md)，单脚本与 Web 见[运行时优化](RUNTIME_BENCH.md)。[`0039fb0` 的报告](SHOWCASE_BENCH.md)含 50 项脚本和原生对照。下文的计时与“当前”列对应首版 `40ca659`，见[该版源码摘要](bench/v1-source.sha256)。新增的虚拟机池、Web 实测与首版回归对照见[订单试算测试](WEB_BENCH.md)。
 
 [逐项耗时](TIMINGS.md) · [订单请求](SERVICE.md) · [Go 数据转换](PREPARED.md) · [复测方法](BENCHMARKING.md) · [原始样本](bench/)
 

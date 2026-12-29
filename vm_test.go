@@ -178,7 +178,7 @@ type shortWriter struct{}
 func (shortWriter) Write([]byte) (int, error) { return 0, nil }
 func TestErrors(t *testing.T) {
 	vm := php.New(php.WithOutput(shortWriter{}))
-	for _, src := range []string{"echo ;", "function bad( {", "include 'abc';", "eval('1');", "$x = ", "\x60whoami\x60;", "class X { abstract function x(); }", "break;", "1=3;", strings.Repeat("(", 1024)} {
+	for _, src := range []string{"echo ;", "function bad( {", "include ;", "eval('1');", "$x = ", "\x60whoami\x60;", "class X { abstract function x(); }", "break;", "1=3;", strings.Repeat("(", 1024)} {
 		_, e := php.Compile(src)
 		var pe *php.Error
 		if !errors.As(e, &pe) || pe.Kind != "ParseError" {

@@ -1,0 +1,25 @@
+go-php host exception tests
+Linux 7.0.0-48-generic amd64, Intel Core Ultra 5 225H, Go 1.27.5
+GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0
+Race tests used CGO_ENABLED=1 and a temporary GCC 15.2 toolchain.
+Ubuntu archive package digests in ../tools.txt checked against the signed index.
+
+PASS go vet ./...
+PASS go test -count=1 -shuffle=on ./...
+PASS GOARCH=386 go test -count=1 ./...
+PASS bash scripts/test.sh check
+  2368 integers, ordered keys and counters for each of four execution modes
+PASS bash scripts/test.sh offline
+  php-src e5e09d06c13e2d280a4c5066ac3d62d88dbf5b03, 24 verified, 0 downloaded
+PASS bash scripts/test.sh race
+PASS CGO_ENABLED=1 go test -count=4 -cpu=1,4,8 -shuffle=on -race -run '^Test(Raise|CallbackWrapped|Inject|Throw|Observe|Quote|Pool(ReportLastError|EntryWithoutObserver|Observer))' . ./pool ./examples/errors
+PASS go run scripts/checks/arrays.go
+  16 cases, 1500 states, 354451 entries in each mode (baseline, optimized, opcode, sealed)
+PASS python3 -I scripts/report.py
+PASS go test -count=10 ./examples/errors
+PASS go run ./examples/errors
+  caught=true type=RuntimeException code=503
+  price=850 source=quote.php:3 cause_matched=true
+
+Native PHP reference and HTTP load tests were not rerun for this change.
+For benchmarks see ../../TESTING.md#error-bridge and the raw samples in this directory.
