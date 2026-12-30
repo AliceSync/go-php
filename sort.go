@@ -6,6 +6,20 @@ import (
 	"strings"
 )
 
+// A hint for immediate sort($a), rsort($a) or usort($a, <closure>)
+// after $a = $source. This never skips the assignment or call.
+func followedBySort(slot int, code []instruction) bool {
+	if len(code) > 0 && code[0].op == opSort {
+		return code[0].b == slot
+	}
+	if len(code) < 3 || code[0].op != opLoad || code[0].b != slot || code[1].op != opClosure || code[2].op != opCall {
+		return false
+	}
+	c := code[2].aux.(*callSite)
+	return c.op == "call" && c.name == "usort" && len(c.args) == 2 &&
+		c.args[0].src == code[0].a && c.args[1].src == code[1].a
+}
+
 func sortArray(r *run, name string, a arguments) Value {
 	user := name[0] == 'u'
 	natural := name == "natsort" || name == "natcasesort"
@@ -51,8 +65,6 @@ func sortArray(r *run, name string, a arguments) Value {
 		a.caller.write(target, r.sortIntegers(v.arr(), reverse, false))
 		return Bool(true)
 	}
-	// Sort a separate copy. A comparator error leaves the original un-reordered.
-	arr := v.arr().copyItems()
 	var pair []Value
 	var plan *comparator
 	if user && !r.vm.noFast && callback.kind == KindClosure {
@@ -95,9 +107,17 @@ func sortArray(r *run, name string, a arguments) Value {
 		}
 		return r.sortCompare(l, h, mode, fold)
 	}
-	if plan != nil && !keys && plan.sort(r, v.arr().items, arr.items, less) {
-		// The same stable comparison order was applied to smaller records.
-	} else if mode == 0 && !user && needsOrdinalSort(arr.items, keys) {
+	// A proved projection sorts only compact keys and indices. Until the
+	// comparisons succeed the result does not exist. Non-projected sorts
+	// still take a snapshot before invoking an arbitrary callback.
+	if plan != nil && !keys {
+		if arr := plan.sorted(r, v.arr(), reset, a.caller.main && r.depth == 1, less); arr != nil {
+			a.caller.write(target, Value{kind: KindArray, data: arr})
+			return Bool(true)
+		}
+	}
+	arr := v.arr().copyItems()
+	if mode == 0 && !user && needsOrdinalSort(arr.items, keys) {
 		r.alloc(8 * len(arr.items))
 		order := make([]int, len(arr.items))
 		for i := range order {
@@ -464,13 +484,18 @@ func plainIntegers(a *array) bool {
 	}
 	return true
 }
+
 func (f *frame) sortVariable(site *callSite, v Value) Value {
 	r := f.r
 	if v.kind == KindArray && v.Len() >= 32 && plainIntegers(v.arr()) {
 		src := v.arr()
 		reuse := src.id == nil && !src.shared.Load()
 		r.entries(v.Len())
-		*f.slots[site.args[0].ref.base].target() = r.sortIntegers(src, site.name == "rsort", reuse)
+		out := r.sortIntegers(src, site.name == "rsort", reuse)
+		if !reuse && f.main && r.depth == 1 && !r.vm.noFast {
+			out.arr().origin = packedScratch
+		}
+		*f.slots[site.args[0].ref.base].target() = out
 		return Bool(true)
 	}
 	return sortArray(r, site.name, arguments{caller: f, meta: site.args, values: []Value{v}})

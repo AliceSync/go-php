@@ -76,7 +76,7 @@ func (k key) at(a *array, index int) *Value {
 	}
 	p := &a.items[index]
 	if k.text {
-		if p.Key.kind != KindString || p.Key.str() != k.s {
+		if !k.textMatches(&p.Key) {
 			return nil
 		}
 	} else if p.Key.kind != KindInt || p.Key.n != k.i {
@@ -86,7 +86,7 @@ func (k key) at(a *array, index int) *Value {
 }
 func (q *rowReduction) run(f *frame, site *iterSite, it, dst, val, key *Value, items []Pair, cost int64) bool {
 	r := f.r
-	n := min(int64(len(items))-it.n, r.steps/cost)
+	n := min(int64(len(items))-it.n, r.loopBudget()/cost)
 	if n < 4 || items[it.n].Value.kind != KindArray {
 		return false
 	}
@@ -169,7 +169,7 @@ func (q *rowReduction) run(f *frame, site *iterSite, it, dst, val, key *Value, i
 		}
 		dst.n = sum
 		commitEach(f, site, it, val, key, &chunk[batch-1], batch)
-		r.step(charge)
+		r.commitLoop(charge)
 		n -= batch
 	}
 	return it.n == int64(len(items))

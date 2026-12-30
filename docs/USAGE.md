@@ -9,6 +9,8 @@
 | 一次性脚本 | `vm.Eval(ctx, src)` | 每次编译。无显式 `return` 时得到 `null` |
 | 重复调用 | `php.Compile(src)` → `vm.Run(ctx, p)` → `vm.Call(ctx, name, args...)` | `Run` 执行顶层代码并注册声明。无显式 `return` 时得到 `null` |
 | 并发处理独立请求 | [`pool.New` → `p.Run(ctx, input, read)`](WEB.md#pool) | 共享只读程序，每次独占一个 VM，返回前重置或丢弃。输入变量为 `$input` |
+| 一次入池，多次调用 | [`p.RunSession(ctx, input, fn)`](SESSION.md) | `fn` 收到 `*php.Call` 和入口返回值。Go 继续调用 PHP，共享预算，退出后清理 |
+| 处理 UTF-8 与 JSON | [字符串和 JSON](TEXT_JSON.md) | 可从 PHP 直接调用，也可用 `vm.Call(ctx, "mb_strlen", php.String("茶"))` |
 | 指定逻辑文件名 | `php.CompileFile(name, src)` | `name` 用于报错、魔术常量和相对路径解析。源码由调用方提供 |
 | 模板 | `php.CompileTemplate(name, src)` | 保留起始标签前的普通文本。用 `php.WithOutput(w)` 收集输出 |
 | 多文件 | `php.CompileModules(files)` 或 `php.CompileFS(fsys, names...)` → `vm.RunFile(ctx, name)` | 使用 `WithModules(m)` 提供已登记模块。无显式 `return` 时得到整数 `1` |
@@ -78,7 +80,7 @@ func square(ctx context.Context) (php.Value, error) {
 }
 ```
 
-回调内用 `c.Call`、`c.Invoke`、`c.CallMethod`、`c.GetProperty`、`c.SetProperty`、`c.Get` 或 `c.Set`，共享外层预算。直接调用忙碌的 VM 通常返回 `php.ErrBusy`。`*php.Call` 和参数切片只在当前回调的 goroutine 内有效。
+回调内用 `c.Call`、`c.Invoke`、`c.CallMethod`、`c.GetProperty`、`c.SetProperty`、`c.Get` 或 `c.Set`，共享外层预算。直接调用忙碌的 VM 通常返回 `php.ErrBusy`。`*php.Call` 和参数切片只在当前回调的 goroutine 内有效。`c.NewObject`、`c.MapInts`、`c.Next`、`c.ThrowInto` 和 `c.CloseGenerator` 也可在回调内使用。[有效期与示例](SESSION.md)
 
 `c.SetArg(0, php.Int(42))` 可以回写第一个 PHP 实参，要求实参是可写变量、数组位置或属性。从 Go 直接传入的 `php.Value` 无法提供 PHP 引用参数所需的变量地址。
 
@@ -135,13 +137,13 @@ func first(ctx context.Context) (err error) {
 - `vm.ThrowInto(ctx, g, err)` 向已经暂停的生成器投递异常，返回值与 `Next` 相同。[生成器投递测试](../throwable_value_test.go)
 - PHP 内可保存生成器方法，例如 `$send = $g->send(...);`，再通过 `$send(42)` 恢复生成器。[可调用语法测试](../generator_callable_test.go)
 - 完整遍历后用 `vm.CallMethod(ctx, g, "getReturn")` 取返回值。提前退出时显式调用 `CloseGenerator`。Go GC 不执行 PHP 的 `finally`。
-- 每次 `Next` 重新计量单次预算。要限制整条流的资源总量，沿用同一个[请求上下文](REQUEST.md)，为清理预留执行次数。[多文件示例](../examples/modules/main.go)包含迭代、结果检查和关闭流程。
+- 每次顶层 `vm.Next` 重新计量单次预算。`c.Next` 共享回调所在执行的预算。要限制整条流的资源总量，沿用同一个[请求上下文](REQUEST.md)，为清理预留执行次数。[多文件示例](../examples/modules/main.go)包含迭代、结果检查和关闭流程。
 
 ## 会话和输出
 
 `*php.Program`、`*php.Modules` 与 `*php.Project` 可跨 goroutine 共享。并发请求可各建一个 VM，也可以从[有界池](WEB.md#pool)独占一个槽位。同一 VM 保留全局变量、声明、静态成员和模块加载记录，不可复制。仅 [`vm.InjectError`](ERRORS.md) 允许与脚本执行并发。
 
-`vm.Reset()` 清空 PHP 状态、SPL 队列、动态文件缓存、自适应缓存、执行与诊断统计和最后的异常记录，保留 Go 绑定、错误观察器、静态模块或项目、虚拟文件系统、目录映射、限制与输出对象。旧的对象、枚举、闭包和生成器失效。保留的 Go 闭包、缓冲区可能仍含上次请求的数据。
+`vm.Reset()` 清空 PHP 状态、SPL 队列、动态文件缓存、自适应缓存、执行与诊断统计、最后的异常和 JSON 错误记录，保留 Go 绑定、错误观察器、静态模块或项目、虚拟文件系统、目录映射、限制与输出对象。旧的对象、枚举、闭包和生成器失效。保留的 Go 闭包、缓冲区可能仍含上次请求的数据。
 
 `vm.ResetForReuse()` 也清除 PHP 状态和统计。区别在于它允许保留[已清空的帧缓冲和小表](ARCHITECTURE.md#pool)，新会话的首轮计费与冷启动相同。两种重置均不可在 VM 执行中调用。
 

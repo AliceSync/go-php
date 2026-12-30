@@ -16,7 +16,7 @@ var operandShape = [...]string{
 	opUnset: "000", opAlias: "000", opAddRef: "t?0", opCall: "t00", opClosure: "t00",
 	opInstance: "ttt", opEcho: "t00", opReturn: "?00", opIter: "t?0", opNext: "jt0",
 	opGlobal: "v00", opStaticLocal: "jv0", opDefine: "t00", opDeclare: "000", opCheck: "vb0",
-	opPromote: "v00", opThrow: "t00", opUnhandled: "000", opTry: "000", opJoin: "t00", opInclude: "ttb", opDeclareType: "000",
+	opPromote: "v00", opThrow: "t00", opUnhandled: "000", opTry: "000", opJoin: "t00", opInclude: "ttb", opDeclareType: "000", opPrepareUnpack: "t00",
 }
 
 func checkInstruction(f *function, pc int, x *instruction, vars []imageSlot, role fnRole) {

@@ -13,6 +13,7 @@ type constantEntry struct {
 const (
 	readField = 1 + iota
 	readConstant
+	readInstance
 	readNested
 	readMatch
 	readPredicates
@@ -35,6 +36,10 @@ func literalRead(x, y *instruction) uint8 {
 			if k, _ := keyOf(v); k.text {
 				return readField
 			}
+		}
+	case opInstance:
+		if y.c == x.a && v.kind == KindString {
+			return readInstance
 		}
 	case opClassConst:
 		if v.kind != KindString || y.b != x.a || strings.EqualFold(y.aux.(string), "class") {
@@ -95,7 +100,7 @@ func (r *run) cachedIndex(a *array, v Value, pc int) Value {
 	hint := &r.columns[pc%len(r.columns)]
 	k := key{i: v.n}
 	if v.kind == KindString {
-		k = key{text: true, s: v.str()}
+		k.text, k.s = true, v.str()
 	}
 	if p := k.at(a, int(*hint)); p != nil {
 		return p.read()
@@ -124,7 +129,23 @@ func (f *frame) literalRead(x, y *instruction, pc int) bool {
 	}
 	r.steps--
 	f.line = y.line
+	if x.read == readInstance {
+		f.slots[y.a] = Bool(f.literalInstance(f.slots[y.b], v.str(), y, pc+1))
+		return true
+	}
 	slot := &r.fixed[pc%len(r.fixed)]
+	if slot.site != nil && slot.site != x {
+		// Instructions in two functions may use the same local PC.
+		// A run has just a few slots. Probe collisions without evicting
+		// the original until the table fills. Site identity is mandatory.
+		for i := range r.fixed {
+			other := &r.fixed[i]
+			if other.site == x || other.site == nil {
+				slot = other
+				break
+			}
+		}
+	}
 	value := slot.value
 	if slot.site != x {
 		var public bool

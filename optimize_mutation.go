@@ -118,7 +118,7 @@ func (q *intMutation) apply(state, arg int64) (next, skipped int64, ok bool) {
 
 func (r *run) mutate(m *field, o *object, a arguments) (Value, bool) {
 	q := m.method.mutation
-	if len(a.values) != 1 || a.values[0].kind != KindInt || a.name(0) != "" ||
+	if len(a.values) != 1 || a.values[0].kind != KindInt || a.named(0) ||
 		!r.warmFrame(m.method) || r.steps&255 <= q.cost {
 		return Null(), false
 	}

@@ -23,7 +23,7 @@ case "$mode" in
             'offline requires a complete cache. reference needs a local, trusted PHP_CLI.'
         exit 0 ;;
     check)
-        go vet -tags "$tags,phpt,fetchtest,phpref,loopback,soak" ./...
+        go vet -tags "$tags,phpt,fetchtest,phpref,loopback,soak,textbench" ./...
         go test -count=1 -shuffle=on -tags "$tags,fetchtest" ./...
         exec go run scripts/checks/inputs.go ;;
     race)
@@ -35,7 +35,7 @@ case "$mode" in
         args=(--php "$PHP_CLI")
         if [[ -n ${PHP_LIBRARY_DIR:-} ]]; then args+=(--library-dir "$PHP_LIBRARY_DIR"); fi
         python3 -I scripts/checks/replay.py "${args[@]}"
-        exec go test -count=1 -tags phpref -run '^TestNative(Sort|Pricing|Showcase|Integers|Autoload|Runtime)$' -v ./scripts ./examples/web ./examples/showcase/rules ;;
+        exec go test -count=1 -tags phpref -run '^TestNative(Sort|Pricing|Showcase|Integers|LinearSums|EnumStream|Autoload|Imports|Types|Strings|MBString|JSON|JSONBoundaries|JSONVectors|JSONDepth|JSONNumbers|JSONObjects|JSONMutation|JSONScope|JSONOptions|JSONEscapes|JSONPreview|Unpack|Runtime)$' -v ./scripts ./examples/json ./examples/web ./examples/showcase/rules ;;
     upstream|fetch|offline) ;;
     *) usage ;;
 esac

@@ -145,9 +145,9 @@ func TestArraySelection(t *testing.T) {
 func TestPeriodicSelection(t *testing.T) {
 	// In a list the key is the loop position. A failed entry may run
 	// normally before re-entering the plan at a nonzero position.
-	for _, cond := range []string{`$key%1`, `$key%7<5`, `$key%67>=29`, `$key%9223372036854775807===8`} {
+	for _, cond := range []string{`$key%1`, `$key%7<5`, `$key%64===63`, `$key%65!==1`, `$key%67>=29`, `$key%9223372036854775807===8`} {
 		p := checkedPlan(t, `$s=-9;foreach($items as $key=>$v){$s+=`+cond+`?$v*5-2:$v*3;}return [$s,$key,$v];`, "foreach.select", true)
-		for _, variant := range []string{"packed", "gap", "negative", "numeric string", "mixed"} {
+		for _, variant := range []string{"packed", "gap", "negative", "numeric string", "mixed", "wide", "overflow"} {
 			items := make([]php.Pair, 73)
 			for i := range items {
 				items[i] = php.Pair{Key: php.Int(int64(i)), Value: php.Int(int64(i - 31))}
@@ -161,6 +161,10 @@ func TestPeriodicSelection(t *testing.T) {
 				items[15].Key = php.String("007")
 			case "mixed":
 				items[29].Value = php.String("6")
+			case "wide":
+				items[29].Value = php.Int(1 << 42)
+			case "overflow":
+				items[63].Value = php.Int(math.MaxInt64)
 			}
 			v, err := php.Array(items...)
 			must(t, err)
@@ -252,5 +256,32 @@ func TestGeneratorCapacity(t *testing.T) {
 	}
 	for _, change := range []string{`$n-=$key;`, `$key-=$v;`, `$v-=$v;`, `$s-=$v;`, `$n+=$v;`, `echo "hit";$n-=$v;`} {
 		checkPlanBudget(t, checkedPlan(t, strings.Replace(src, `$n-=$v;`, change, 1), "foreach.stream", false), in, false)
+	}
+}
+
+func TestGeneratorSeries(t *testing.T) {
+	for _, code := range []string{
+		`function stream($a){for($i=-7;$i<=25;++$i)yield $i*5-2;yield -9;return $i;}
+		function consume($g){$s=22;foreach($g as $k=>$v)$s+=$v;return $s+$k+$v;}`,
+		`function stream($a){for($i=0;$i<41;++$i)yield ($i*7+9)%18;return $i;}
+		function consume($g){$s=0;foreach($g as $v)$s+=$v;return $s;}`,
+	} {
+		checkInterrupted(t, code)
+	}
+	for i, expr := range []string{`$i*5-2`, `($i*53+7)%18`, `($i*6+1)%9`, `($i*4+6)%1`, `($i*9-7)%$m`, `$i*9223372036854775807`, `($i+7)%0`} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			for _, initial := range []string{"0", "9223372036854775719", "-99"} {
+				p := checkedPlan(t, `function numbers($n){$m=-19;for($i=1;$i<=$n;++$i)yield `+expr+`; return $i;}
+				$s=`+initial+`;$g=numbers(513);foreach($g as $key=>$v)$s+=$v;
+				return [$s,$key,$v,$g->getReturn(),$g->valid()];`, "yield.int", true)
+				checkPlanBudget(t, p, nil, false)
+			}
+		})
+	}
+	for _, src := range []string{
+		`function ticks(){for($i=2;$i<=17;++$i)yield $i*3+1;return $i;}$g=ticks();$s=1;foreach($g as $key=>$v)$s+=$v;return [$s,$v,$key,$g->getReturn()];`,
+		`function ticks(){for($i=0;$i<30;++$i)yield ($i*3+2)%7;}$s=10;foreach(ticks() as $key=>$v)$s+=$v;return [$s,$v,$key];`,
+	} {
+		checkPlanBudget(t, checkedPlan(t, src, "yield.int", true), nil, true)
 	}
 }

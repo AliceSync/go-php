@@ -173,21 +173,23 @@ def pairs(args, folder, names):
             print('paired round', block, flush=True)
 
 
-def sample(folder, binary, name, p, core, smoke):
-    pin = ['taskset', '-c', str(core)] if p == 1 else []
+def sample(folder, binary, name, p, core, smoke, methods=False, *, affinity=None, duration='420ms'):
+    cpus = str(core) if p == 1 else affinity
+    pin = ['taskset', '-c', cpus] if cpus else []
     suffix = '' if p == 1 else f'-{p}'
-    pattern = (rf'^Benchmark{name}{suffix}\s+(\d+)\s+([\d.]+) ns/op'
+    extras = r'\s+(\S+) installs/op\s+(\S+) method_hits/op' if methods else ''
+    pattern = (rf'^Benchmark{name}{suffix}\s+(\d+)\s+([\d.]+) ns/op{extras}'
                r'\s+(\d+) B/op\s+(\d+) allocs/op$')
     benchmark = '^Benchmark' + name.replace('/', '$/^') + '$'
     command = [*pin, folder / binary, '-test.run=^$', f'-test.cpu={p}', '-test.benchmem',
                '-test.bench=' + benchmark, '-test.count=1',
-               '-test.benchtime=1x' if smoke else '-test.benchtime=420ms']
-    proc = subprocess.run(command, cwd=ROOT, check=True, text=True, capture_output=True,
+               '-test.benchtime=1x' if smoke else f'-test.benchtime={duration}']
+    proc = subprocess.run(command, cwd=ROOT, text=True, capture_output=True,
                           env={'GOMAXPROCS': str(p), 'GOGC': '100', 'LC_ALL': 'C'},
                           stdin=subprocess.DEVNULL, timeout=60)
     rows = re.findall(pattern, proc.stdout, re.MULTILINE)
-    require(not proc.stderr and proc.stdout.endswith('PASS\n') and len(rows) == 1,
-            f'failed {binary} {name} {p}')
+    require(proc.returncode == 0 and not proc.stderr and proc.stdout.endswith('PASS\n') and len(rows) == 1,
+            f'failed {binary} {name} {p}\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}')
     return rows[0]
 
 
@@ -199,9 +201,11 @@ def build_engine(folder, label, repo):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         work = Path(tmp)
         module = 'github.com/AliceSync/go-php'
+        directive = re.findall(r'^go ([0-9]+\.[0-9]+(?:\.[0-9]+)?)$', (ROOT / 'go.mod').read_text(), re.M)
+        require(len(directive) == 1, 'expected one Go language version')
         path = json.dumps(str(repo.resolve()), ensure_ascii=False)
         (work / 'go.mod').write_text(
-            f'module local.test/showcase\n\ngo 1.22\n\nrequire {module} v0.0.0\n'
+            f'module local.test/showcase\n\ngo {directive[0]}\n\nrequire {module} v0.0.0\n'
             f'replace {module} => {path}\n', encoding='utf-8')
         for src in [source / 'suite.go', source / 'cases.go', source / 'engine_test.go',
                     *source.glob('*.php')]:
@@ -329,6 +333,79 @@ def showcase(args, folder):
             writer.writerows(results)
 
 
+def embedding(args, folder):
+    """Use identical benchmark sources against both reviewed local modules."""
+    groups = {
+        'Run': 'Sum10K Append1K Update1K Foreach1K Sort1K SortShuffled1K CustomSort1K CustomShuffled1K GoNative GoBind',
+        'HostControls': 'Plain Request RequestHandle Diagnostics Profile Breakpoint',
+        'LoopCheckpoints': ' '.join(f'{case}/{mode}' for case in ('sum', 'stream', 'append', 'each', 'rows')
+                                    for mode in ('plain', 'cancel', 'deadline')),
+        'TypedHost': 'Int Price Value Context ContextRead ContextValue ContextLoop',
+        'ObjectLayout': 'Mutable Readonly',
+        'Arguments': 'positional namedArgs referenceArgs callback method handleChannels',
+        'EnumSeries': 'n5 n8 n12 n16 n256 n5000 cancel256 cancel5000',
+        'Polymorphic': ' '.join(f'classes{n}/adaptive{s}' for n in (1, 2, 4, 8) for s in ('false', 'true')),
+    }
+    jobs = ['ClassState64'] + [f'{key}/{item}' for key, values in groups.items() for item in values.split()]
+    drivers = ['benchmark_test.go'] + [f'{key}_benchmark_test.go' for key in
+                                      ('request', 'arguments', 'binding', 'class', 'polymorphic', 'checkpoint')]
+    require(args.before.is_absolute() and (args.before/'go.mod').read_bytes() == (ROOT/'go.mod').read_bytes(),
+            'expected an absolute path to a reviewed local module with the same go.mod')
+    overlay = folder / 'drivers.json'
+    overlay.write_text(json.dumps({'Replace': {str(args.before/name): str(ROOT/name) for name in drivers}}),
+                       encoding='utf-8')
+    for label, repo, package in [('before', args.before, '.'), ('current', ROOT, '.'),
+                                 ('session', ROOT, './pool'), ('invoice', ROOT, './examples/session')]:
+        option = ['-overlay', overlay] if label == 'before' else []
+        subprocess.run(['go', 'test', '-c', *option, '-o', folder / f'{label}.test', package],
+                       cwd=repo, env={**os.environ, **GO}, check=True, timeout=300)
+    rows = []
+
+    def record(label, name, procs, pos):
+        methods = name.startswith('Polymorphic/')
+        row = sample(folder, label + '.test', name, procs, args.core, args.smoke, methods)
+        n, ns, *extra, size, allocs = row
+        rows.append([i + 1, name, procs, pos, label, n, ns, size, allocs, *(extra or ['', ''])])
+
+    for i in range(1 if args.smoke else 8):
+        versions = ('current', 'before') if i % 2 == 0 else ('before', 'current')
+        for name in jobs[i:] + jobs[:i]:
+            for pos, version in enumerate(versions, 1):
+                record(version, name, 1, pos)
+        record('invoice', 'Invoice', 1, 1)
+        variants = ['independent', 'session', 'php']
+        for p in (1, 4, 8):
+            for pos, variant in enumerate(variants[i % 3:] + variants[:i % 3], 1):
+                record('session', 'PoolSession/' + variant, p, pos)
+        print('embedding round', i+1, flush=True)
+    if not args.smoke:
+        with (folder / 'embedding.csv').open('x', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f, lineterminator='\n')
+            writer.writerow(('round,benchmark,procs,position,version,n,ns_op,bytes_op,allocs_op,'
+                             'installs_op,method_hits_op').split(','))
+            writer.writerows(rows)
+
+
+def timing_deadlines(repo, folder, label):
+    """Only for opt-in timing on shared machines with long scheduling stalls."""
+    changes = {
+        'examples/showcase/rules/suite.go': ('100 * time.Millisecond', '1000 * time.Millisecond', 1),
+        'examples/web/pricing.go': ('100 * time.Millisecond', '1000 * time.Millisecond', 1),
+        'examples/web/http.go': ('250*time.Millisecond', '2500*time.Millisecond', 2),
+    }
+    overlay = {}
+    for name, (old, new, count) in changes.items():
+        source = repo / name
+        body = source.read_text(encoding='utf-8')
+        require(body.count(old) == count, f'unexpected deadline in {source}')
+        target = folder / f'{label}-{source.name}'
+        target.write_text(body.replace(old, new), encoding='utf-8')
+        overlay[str(source)] = str(target)
+    config = folder / f'{label}-deadlines.json'
+    config.write_text(json.dumps({'Replace': overlay}), encoding='utf-8')
+    return ['-overlay', config]
+
+
 def runtime_pairs(args, folder):
     """Compare method calls, VM runs and concurrent requests on unchanged inputs."""
     groups = ('ranking', 'stream', 'review', 'freight', 'build', 'stock')
@@ -336,30 +413,73 @@ def runtime_pairs(args, folder):
     jobs.extend(('rules', 'ShowcaseVM/'+g, 1) for g in groups)
     jobs.extend(('rules', 'ShowcaseParallel', p) for p in (1, 2, 4, 8, 14))
     jobs.extend(('web', work, p) for p in (1, 4) for work in ('Quote/Pool', 'HTTPQuote'))
+    # Isolate the effect of affinity without changing slot or worker counts.
+    followup = bool(args.pair_cores)
+    if followup:
+        jobs = [job for job in jobs if job[2] == 4]
+    rounds, duration = (16, '850ms') if followup else (8, '420ms')
+    masks = (None, args.pair_cores) if followup else (None,)
     for label, repo in [('before', args.before), ('current', ROOT)]:
         require(repo.is_absolute() and (repo/'go.mod').read_bytes() == (ROOT/'go.mod').read_bytes(),
                 'expected a reviewed local repository with matching go.mod')
+        flags = timing_deadlines(repo, folder, label) if args.long_deadlines else []
         for target, package in [('methods', ROOT/'method_benchmark_test.go'),
                                 ('rules', './examples/showcase/rules'), ('web', './examples/web')]:
+            if target == 'methods' and followup:
+                continue
             if target != 'methods' and label == 'before':
                 def inputs(base):
                     return {p.relative_to(base): p.read_bytes() for p in (base/package).rglob('*')
                             if p.is_file() and p.suffix in ('.go', '.php', '.html', '.js', '.css', '.svg')}
                 require(inputs(repo) == inputs(ROOT), f'example mismatch: {package}')
-            subprocess.run(['go', 'test', '-c', '-o', folder/f'{label}-{target}.test', package],
+            subprocess.run(['go', 'test', '-c', *flags, '-o', folder/f'{label}-{target}.test', package],
                            cwd=repo, env={**os.environ, **GO}, check=True, timeout=300)
     rows = []
-    for i in range(1 if args.smoke else 8):
+    for i in range(1 if args.smoke else rounds):
         versions = ('current', 'before') if i % 2 == 0 else ('before', 'current')
         for target, name, p in jobs:
-            for pos, version in enumerate(versions, 1):
-                row = sample(folder, f'{version}-{target}.test', name, p, args.core, args.smoke)
-                rows.append([i+1, name, p, pos, version, *row])
+            for mask in masks:
+                label = name
+                if followup:
+                    label += '/fixed' if mask else '/free'
+                for pos, version in enumerate(versions, 1):
+                    row = sample(folder, f'{version}-{target}.test', name, p, args.core, args.smoke,
+                                 affinity=mask, duration=duration)
+                    fields = [i+1, label, p, pos, version, *row, 10 if args.long_deadlines else 1]
+                    if followup:
+                        fields.append(mask or '')
+                    rows.append(fields)
         print('runtime round', i+1, flush=True)
     if not args.smoke:
-        with (folder / 'runtime.csv').open('x', encoding='utf-8', newline='') as f:
+        file = 'runtime-scale.csv' if followup else 'runtime.csv'
+        header = 'round,benchmark,procs,position,version,n,ns_op,bytes_op,allocs_op,deadline_factor'
+        with (folder / file).open('x', encoding='utf-8', newline='') as f:
             writer = csv.writer(f, lineterminator='\n')
-            writer.writerow('round,benchmark,procs,position,version,n,ns_op,bytes_op,allocs_op'.split(','))
+            writer.writerow((header + (',cpus' if followup else '')).split(','))
+            writer.writerows(rows)
+
+
+def preview(args, folder):
+    """Keep the same four slots and limits for both builds and all worker counts."""
+    for label, experiment in [('go', ''), ('simd', 'simd')]:
+        binary = folder / (label + '.test')
+        subprocess.run(['go', 'test', '-c', '-o', binary, './examples/json'],
+                       cwd=ROOT, env={**os.environ, **GO, 'GOEXPERIMENT': experiment},
+                       check=True, timeout=300)
+    rows = []
+    for i in range(1 if args.smoke else 6):
+        for j, name in enumerate(('short', 'mixed', 'escaped')):
+            case = 'Preview/' + name
+            for k, p in enumerate((1, 4, 8, 14)):
+                order = ('go', 'simd') if (i+j+k) % 2 == 0 else ('simd', 'go')
+                for pos, label in enumerate(order, 1):
+                    row = sample(folder, label + '.test', case, p, args.core, args.smoke)
+                    rows.append([i+1, case, p, pos, label, *row])
+        print('preview round', i+1, flush=True)
+    if not args.smoke:
+        with (folder / 'preview.csv').open('x', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f, lineterminator='\n')
+            writer.writerow('round benchmark procs position version n ns_op bytes_op allocs_op'.split())
             writer.writerows(rows)
 
 
@@ -425,7 +545,11 @@ def main():
                     help='repeat one paired job for 24 rounds, can be specified more than once')
     ap.add_argument('--calls', action='store_true', help='benchmark the six warm functions, optionally with PHP')
     ap.add_argument('--showcase', action='store_true', help='benchmark all six PHP examples and array iteration')
-    ap.add_argument('--runtime', action='store_true', help='pair methods, VM and concurrent workloads with --before')
+    ap.add_argument('--embedding', action='store_true', help='compare host calls, classes and sessions')
+    ap.add_argument('--runtime', action='store_true', help='compare methods, VM and requests with --before. Add --pair-cores to retest 4-P jobs only')
+    ap.add_argument('--long-deadlines', action='store_true',
+                    help='--runtime only: 10x example deadlines for both benchmark builds via go -overlay')
+    ap.add_argument('--preview', action='store_true', help='compare default and SIMD builds of the JSON example')
     ap.add_argument('--latency', action='store_true', help='measure queue and VM latency on four shared slots')
     ap.add_argument('--web', action='store_true', help='benchmark the Web example in-process')
     ap.add_argument('--core', type=int, default=min(os.sched_getaffinity(0)))
@@ -435,13 +559,21 @@ def main():
     ap.add_argument('--pair-cores', help='four comma-separated CPU numbers for a paired Go comparison')
     ap.add_argument('--smoke', action='store_true', help='check all results without collecting timings')
     args = ap.parse_args()
-    if args.runtime and (not args.before or args.calls or args.showcase or args.latency or args.web
-                         or args.pair_cores or args.php or args.library_dir):
-        ap.error('--runtime requires --before and accepts only --core and --smoke')
+    if args.long_deadlines and not args.runtime:
+        ap.error('--long-deadlines is only valid with --runtime')
+    if args.embedding and args.runtime:
+        ap.error('choose --embedding or --runtime')
+    if (args.runtime or args.embedding) and (
+            not args.before or args.calls or args.showcase or args.latency or args.web or args.repeat or
+            args.recheck or args.php or args.library_dir or (args.embedding and args.pair_cores)):
+        ap.error('--runtime and --embedding require --before and cannot be combined with another benchmark or PHP flags')
     if args.recheck and args.repeat:
         ap.error('choose either --repeat or --recheck')
     if (args.recheck or args.repeat) and not args.pair_cores:
         ap.error('--repeat and --recheck require --pair-cores and --before')
+    if args.preview and (args.latency or args.calls or args.web or args.showcase or args.before or
+                         args.php or args.pair_cores or args.library_dir or args.embedding or args.runtime):
+        ap.error('--preview accepts only --core and --smoke')
     if args.latency and (args.calls or args.web or args.showcase or args.before or args.php or
                          args.pair_cores or args.library_dir):
         ap.error('--latency runs independently of other benchmarks')
@@ -469,9 +601,13 @@ def main():
     output.mkdir(mode=0o700, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='timing-', dir=output))
     print(folder, flush=True)
-    if args.showcase or args.web or args.calls or args.latency or args.runtime:
-        if args.runtime:
+    if args.showcase or args.web or args.calls or args.latency or args.runtime or args.embedding or args.preview:
+        if args.embedding:
+            embedding(args, folder)
+        elif args.runtime:
             runtime_pairs(args, folder)
+        elif args.preview:
+            preview(args, folder)
         elif args.latency:
             latency(args, folder)
         elif args.calls:

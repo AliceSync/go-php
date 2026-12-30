@@ -93,7 +93,9 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
 | `pool.Report` | 返回槽位、等待与执行耗时及 VM 计量。`LastError` 是最后捕获的异常或最终 VM 错误，即便请求成功也可能有值。未获准执行时槽位为 0。用 `errors.Is(err, pool.ErrFull)` 判断过载。只有返回的错误为 `nil` 才使用读出的数据 |
 | `p.Stats()` | `Idle` 是可借槽位数，含等待重建的空槽。`Waiting` 是当前等待数。`Completed`、`Failed` 统计取得槽位后的成功和失败。`Rejected`、`Canceled` 统计满载拒绝和准入前取消。`Rebuilt` 统计成功重建数。并发读取时各字段可能采自略有差异的时刻 |
 
-可向 `p.Run` 传入[请求预算或一次性句柄上下文](REQUEST.md)。需要预热和发布时使用 [`pool.Deployments`](DEPLOY.md)。诊断、分析、调试都会关闭可选优化。共享分析器会把预热样本计入汇总。
+需要继续操作 PHP 对象或生成器时用 [`p.RunSession(ctx, input, fn)`](SESSION.md)。回调计入执行时间与预算。返回错误或 panic 会丢弃 VM，panic 转为 `php.ErrAborted`。成功后只使用已提取的纯数据。
+
+可向 `p.Run` 和 `p.RunSession` 传入[请求预算或一次性句柄上下文](REQUEST.md)。需要预热和发布时使用 [`pool.Deployments`](DEPLOY.md)。诊断、分析、调试都会关闭可选优化。共享分析器会把预热样本计入汇总。
 
 池可并发使用，不可复制。没有后台工作协程，无需 `Close`。由宿主停止接收新请求并等待现有请求退出。`read` 抛出 panic 时池释放槽位、丢弃 VM，panic 继续传给调用方。已发生的外部副作用不会回滚。
 
@@ -106,4 +108,4 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
 - 两个池的脚本均限 100 ms。订单限 10,000 步、16 层、单数组 32 项、累计计费 256 KiB、输出 128 字节。示例集限 50,000 步、48 层、单数组 512 项、累计计费 1 MiB、输出 256 字节。输出限额是脚本写出的字节数，HTTP 结果另行验证。Go 回调和结果处理需要主动响应取消。运行第三方脚本应使用[进程隔离](../SECURITY.md)。
 - 商用时从授权数据源取得身份和会员等级，配合真实流量做容量与故障演练。结算需在可信服务端重新计价，并处理库存、幂等与事务。
 
-[Web 性能数据](RUNTIME_BENCH.md) · [订单池初版实测](WEB_BENCH.md) · [测试入口](TESTING.md) · [模块换版](RELOAD.md)
+[Web 性能数据](EMBEDDING_BENCH.md#runtime) · [订单池初版实测](WEB_BENCH.md) · [测试入口](TESTING.md) · [模块换版](RELOAD.md)

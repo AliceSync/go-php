@@ -93,9 +93,10 @@ type VM struct {
 	state        run
 	noFast       bool
 	noAdaptive   bool
+	typeRollback bool // failed class or enum initialization may shrink a large map
+	jsonError    jsonCode
 	heat         [16]uint8
 	adaptive     *adaptiveCache
-	typeRollback bool // failed class or enum initialization may shrink a large map
 	id           *owner
 	limits       Limits
 	out          io.Writer
@@ -105,10 +106,11 @@ type VM struct {
 	native       map[string]*nativeBinding
 	classes      map[string]*class
 	enums        map[*class]*enumState
+	fieldValues  map[*field]*fieldState
 	statics      map[staticKey]*Value
 	scratch      []*frame
-	finished     [2]*genFrame // cleared storage from fully finished generators
-	cleared      *[8]*frame   // opt-in, outside the current session and its high-water marks
+	finished     [2]*genFrame  // cleared storage from fully finished generators
+	cleared      *reuseBuffers // opt-in, outside the current session and its high-water marks
 	sortBuf      []int64
 	spare        *array
 	inspect      *inspection
@@ -173,9 +175,15 @@ func (vm *VM) define(name string, v Value) {
 	}
 	table(&vm.consts)[name] = v.share()
 }
+
+// Callers supply a case-folded function name, without a leading slash.
+func (vm *VM) hasFunction(key string) bool {
+	return vm.native[key] != nil || vm.funcs[key] != nil || builtins[key] != nil
+}
+
 func (vm *VM) function(f *function) {
 	n := lower(f.name)
-	if vm.native[n] != nil || vm.funcs[n] != nil || builtins[n] != nil {
+	if vm.hasFunction(n) {
 		fail("Error", "function %s already defined", f.name)
 	}
 	table(&vm.funcs)[n] = f
@@ -373,10 +381,21 @@ func (r *run) eval(src string) Value {
 
 // Run executes a precompiled program with a fresh per-call budget.
 func (vm *VM) Run(ctx context.Context, p *Program) (Value, error) {
+	return vm.runProgram(ctx, p, nil)
+}
+
+func (vm *VM) runProgram(ctx context.Context, p *Program, fn SessionFunc) (Value, error) {
 	if p.IsZero() {
 		return Null(), fmt.Errorf("uninitialized PHP program")
 	}
-	return vm.execute(ctx, func(r *run) Value { r.link(p); return r.invoke(p.main, scope{}, arguments{}, nil, true) })
+	return vm.execute(ctx, func(r *run) Value {
+		r.link(p)
+		v := r.invoke(p.main, scope{}, arguments{}, nil, true)
+		if fn != nil {
+			return r.session(fn, v)
+		}
+		return v
+	})
 }
 func (r *run) link(p *Program) {
 	vm := r.vm
@@ -395,7 +414,7 @@ func (r *run) link(p *Program) {
 			r.poll()
 		}
 		n := lower(fn.name)
-		if vm.native[n] != nil || vm.funcs[n] != nil || builtins[n] != nil {
+		if vm.hasFunction(n) {
 			panic(&Error{Kind: "Error", File: fn.file, Line: fn.line, Message: "function " + fn.name + " already defined"})
 		}
 	}
@@ -430,16 +449,7 @@ func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, erro
 		}
 	}
 	return vm.executeAcquired(ctx, func(r *run) Value {
-		// Keep variadic call sites on the Go stack. Native callbacks are
-		// given their own argument snapshot by invokeHost.
-		var local []Value
-		if len(args) <= len(r.argv) {
-			local = r.argv[:len(args)]
-			copy(local, args)
-		} else {
-			local = append([]Value(nil), args...)
-		}
-		a := r.hostArgs(local)
+		a := r.hostArgs(args)
 		// Declarations cannot be replaced in a session. Only an exact
 		// spelling can reuse this pointer. Other spellings use PHP name
 		// resolution as usual. Reset discards the entry with the table.
@@ -476,7 +486,17 @@ func (vm *VM) CallMethod(ctx context.Context, obj Value, name string, args ...Va
 
 // NewObject instantiates a loaded PHP class and runs its constructor.
 func (vm *VM) NewObject(ctx context.Context, name string, args ...Value) (Value, error) {
-	return vm.execute(ctx, func(r *run) Value { a := r.hostArgs(args); return r.newObject(r.resolve(String(name), nil), a, nil) })
+	return vm.execute(ctx, func(r *run) Value { return r.construct(name, args) })
+}
+
+// NewObject instantiates a PHP class within the active callback's budget.
+func (c *Call) NewObject(name string, args ...Value) (Value, error) {
+	return c.capture(func(r *run) Value { return r.construct(name, args) })
+}
+
+func (r *run) construct(name string, args []Value) Value {
+	a := r.hostArgs(args)
+	return r.newObject(r.resolve(String(name), nil), a, nil)
 }
 func (vm *VM) execute(ctx context.Context, fn func(*run) Value) (v Value, err error) {
 	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
@@ -564,7 +584,7 @@ func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value, req *Reques
 		}
 	}()
 	r.deadline = contextDeadline(ctx)
-	if req != nil {
+	if req != nil && (vm.limits.Timeout > 0 || !req.directContext(ctx)) {
 		r.request = req
 		if end := contextDeadline(req.ctx); !end.IsZero() && (r.deadline.IsZero() || end.Before(r.deadline)) {
 			r.deadline = end
@@ -609,9 +629,14 @@ type run struct {
 	regions                  int
 	current                  *frame
 	aborted                  *Error
+	replay                   *pollReplay
 	lastCaught               *Error
 	request                  *Request
 	observerFailed           bool
+	argvBusy                 bool
+	jsonNesting              uint16 // bounded by maxJSONNesting
+	activeSerializer         *object
+	nestedSerializers        map[*object]bool
 }
 
 // PHP polls the absolute deadline directly. Only compilation and Go
@@ -619,7 +644,7 @@ type run struct {
 // A nested callback must see the original deadline, never a fresh timeout.
 func (r *run) context() context.Context {
 	if r.vm.limits.Timeout > 0 && r.cancel == nil {
-		r.ctx, r.cancel = context.WithDeadline(r.ctx, r.deadline)
+		r.ctx, r.cancel = requestctx.WithDeadline(r.ctx, r.deadline)
 	}
 	return r.ctx
 }
@@ -629,13 +654,33 @@ func (r *run) mustPoll() bool {
 }
 
 func (r *run) poll() {
+	if p := r.replay; p != nil {
+		p.left--
+		if p.left == 0 {
+			r.replay = nil
+			if p.err != nil {
+				panic(p.err)
+			}
+		}
+		return
+	}
+	if e := r.pollFailure(); e != nil {
+		panic(e)
+	}
+}
+
+func (r *run) pollFailure() *Error {
 	if r.aborted != nil {
-		panic(r.aborted)
+		return r.aborted
 	}
-	checkContext(r.ctx, r.deadline)
-	if r.request != nil && r.ctx != r.request.ctx {
-		checkContext(r.request.ctx, r.deadline)
+	err := contextStatusAt(r.ctx, r.deadline)
+	if err == nil && r.request != nil {
+		err = contextStatusAt(r.request.ctx, r.deadline)
 	}
+	if err != nil {
+		return &Error{Kind: "Cancelled", Message: err.Error(), Cause: err}
+	}
+	return nil
 }
 
 // The time returned by a custom Context has no meaning when ok is false.
@@ -750,8 +795,8 @@ func (vm *VM) reset(reuse bool) error {
 	}
 	defer vm.release()
 	vm.last = Stats{}
-	vm.heat = [16]uint8{}
-	vm.adaptive = nil
+	vm.resetAdaptive(reuse)
+	vm.jsonError = jsonOK
 	vm.lastError = nil
 	if vm.diagnostics != nil {
 		vm.diagnostics.stats = DiagnosticStats{}
@@ -788,6 +833,7 @@ func (vm *VM) reset(reuse bool) error {
 		vm.cleared = nil
 		clear(vm.finished[:])
 	}
+	vm.resetFields()
 	vm.sortBuf = nil
 	vm.spare = nil
 	vm.memoBuf = nil
@@ -805,16 +851,23 @@ func resetTable[K comparable, V any](m map[K]V, reuse bool) map[K]V {
 	return m
 }
 
+// Only ResetForReuse creates this storage. A VM used for a single
+// session pays for neither idle frame pointers nor a free field list.
+type reuseBuffers struct {
+	frames [8]*frame
+	fields []*fieldState
+}
+
 // Keep only inert allocation buffers. Generators own separate suspended
 // frames. Neither an active frame nor a pointer to session data is cached.
 func (vm *VM) keepFrames() {
 	if vm.cleared == nil {
-		vm.cleared = new([8]*frame)
+		vm.cleared = new(reuseBuffers)
 	}
 	// A shallow invocation may leave deeper buffers untouched. Count
 	// those against the same bound as the frames returned by this run.
 	remaining := 1024
-	for i, f := range vm.cleared {
+	for i, f := range vm.cleared.frames {
 		if i < len(vm.scratch) && vm.scratch[i] != nil {
 			f = vm.scratch[i]
 		}
@@ -822,14 +875,14 @@ func (vm *VM) keepFrames() {
 			continue
 		}
 		if f.r != nil || f.fn != nil || len(f.slots) != 0 || cap(f.slots) > min(remaining, 256) {
-			vm.cleared[i] = nil
+			vm.cleared.frames[i] = nil
 			continue
 		}
-		// invokePHP clears the frame and its live slots on every exit,
-		// including panic. No writing to the unused tail is permitted.
+		// invokePHP clears the frame, live slots and argument scratch
+		// space on every exit, including panic.
 		remaining -= cap(f.slots)
 		f.charged = 0
-		vm.cleared[i] = f
+		vm.cleared.frames[i] = f
 	}
 	if cap(vm.scratch) <= 8 {
 		clear(vm.scratch)

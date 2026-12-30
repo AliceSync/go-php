@@ -20,16 +20,39 @@ import (
 // Supply test data as JSON on stdin, never in harness or file.
 func Run(t *testing.T, harness string, file, data []byte) *json.Decoder {
 	t.Helper()
-	var sources map[string][]byte
-	if file != nil {
-		sources = map[string][]byte{"program.php": file}
+	return RunFiles(t, harness, programFile(file), data)
+}
+
+func programFile(file []byte) map[string][]byte {
+	if file == nil {
+		return nil
 	}
-	return RunFiles(t, harness, sources, data)
+	return map[string][]byte{"program.php": file}
 }
 
 // RunFiles loads a closed set of reviewed files into a fresh directory.
 // Both their names and contents must be fixed by the caller, never input.
 func RunFiles(t *testing.T, harness string, sources map[string][]byte, data []byte) *json.Decoder {
+	t.Helper()
+	return runCLI(t, harness, sources, data, "")
+}
+
+// RunMB is Run with an explicitly reviewed, local mbstring extension.
+// It is never searched for automatically.
+func RunMB(t *testing.T, harness string, file, data []byte) *json.Decoder {
+	t.Helper()
+	path := os.Getenv("PHP_MBSTRING")
+	if path == "" {
+		t.Skip("set PHP_MBSTRING to a reviewed local mbstring extension for this optional test")
+	}
+	info, err := os.Stat(path)
+	if err != nil || !filepath.IsAbs(path) || !info.Mode().IsRegular() || strings.ContainsAny(path, "\r\n") {
+		t.Fatal("expected an absolute path to a reviewed mbstring extension")
+	}
+	return runCLI(t, harness, programFile(file), data, path)
+}
+
+func runCLI(t *testing.T, harness string, sources map[string][]byte, data []byte, extension string) *json.Decoder {
 	t.Helper()
 	exe := os.Getenv("PHP_CLI")
 	info, err := os.Stat(exe)
@@ -62,8 +85,13 @@ if (PHP_VERSION_ID < 80500 || PHP_VERSION_ID >= 80600 || PHP_INT_SIZE !== 8 || P
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-n", "-d", "allow_url_fopen=0", "-d", "allow_url_include=0",
+	args := []string{"-n"}
+	if extension != "" {
+		args = append(args, "-d", "extension="+extension)
+	}
+	args = append(args, "-d", "allow_url_fopen=0", "-d", "allow_url_include=0",
 		"-d", "memory_limit=128M", "-d", "max_execution_time=10", "-d", "open_basedir="+dir, "-r", code)
+	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir, cmd.Env, cmd.Stdin = dir, env, bytes.NewReader(data)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

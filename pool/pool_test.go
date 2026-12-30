@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	php "github.com/AliceSync/go-php"
@@ -114,6 +115,84 @@ func TestPoolIsolation(t *testing.T) {
 	if s := p.Stats(); s.Completed != workers*requests || s.Failed+s.Rebuilt+s.Rejected+s.Canceled != 0 || s.Idle != 4 || s.Waiting != 0 || bindings.Load() != 4 {
 		t.Fatal(s, bindings.Load())
 	}
+}
+
+// Hold the only slot until all contenders have either queued or been
+// rejected. Exercise the cancellation path and the nil Done path with
+// the same admission limit. No scheduler sleeps or timing assumptions.
+func TestConcurrentQueueBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 11
+		const calls = 96
+		p := newPool(t, pool.Config{Size: 1, MaxWaiting: limit, Program: program(t, "return 7;")})
+		release := make(chan struct{})
+		entered := make(chan struct{})
+		first := make(chan error, 1)
+		go func() {
+			_, err := p.Run(nil, php.Null(), func(php.Value) error { close(entered); <-release; return nil })
+			first <- err
+		}()
+		<-entered
+		defer func() {
+			if release != nil {
+				close(release)
+			}
+		}()
+		var rejected, canceled uint64
+		for pass := range 3 {
+			var ctx context.Context = context.Background()
+			var cancel context.CancelFunc
+			if pass < 2 {
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+			}
+			results := make(chan error, calls)
+			for range calls {
+				go func() {
+					_, err := p.Run(ctx, php.Null(), nil)
+					results <- err
+				}()
+			}
+			synctest.Wait()
+			rejected += calls - limit
+			stats := p.Stats()
+			if stats.Waiting != limit || stats.MaxWaiting != limit || stats.Idle != 0 ||
+				stats.Rejected != rejected || len(results) != calls-limit {
+				if cancel != nil {
+					cancel()
+				}
+				t.Fatalf("pass %d: queued %+v, %d returned", pass, stats, len(results))
+			}
+			for range calls - limit {
+				if err := <-results; err != pool.ErrFull {
+					t.Fatalf("rejection: %v", err)
+				}
+			}
+			var want error
+			if cancel != nil {
+				cancel()
+				canceled += limit
+				want = context.Canceled
+			} else {
+				close(release)
+				if err := <-first; err != nil {
+					t.Fatal(err)
+				}
+				release = nil
+			}
+			for range limit {
+				if err := <-results; err != want {
+					t.Fatalf("pass %d: got %v, want %v", pass, err, want)
+				}
+			}
+			if s := p.Stats(); s.Waiting != 0 || s.Canceled != canceled || s.Rejected != rejected {
+				t.Fatal(s)
+			}
+		}
+		if s := p.Stats(); s.Completed != limit+1 || s.Idle != 1 || s.Failed+s.Rebuilt != 0 {
+			t.Fatal(s)
+		}
+	})
 }
 
 func TestBoundedWaiting(t *testing.T) {

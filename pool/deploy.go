@@ -28,11 +28,12 @@ type Version struct {
 }
 
 // Probe runs the real entry with one plain input on every candidate slot.
-// Check must validate the result. Caught exceptions fail a probe unless
-// AllowCaught is set. Only use probes whose external effects are safe.
+// Set exactly one of Check (Run) and Session (RunSession). Caught exceptions
+// fail a probe unless AllowCaught is set. Only use safe external effects.
 type Probe struct {
 	Input       php.Value
 	Check       func(php.Value) error
+	Session     php.SessionFunc
 	AllowCaught bool
 }
 
@@ -68,16 +69,16 @@ func (d *Deployments) Versions() (current, previous Version) {
 // Publish checks a strictly increasing number, builds a private pool and
 // warms every slot. A failure leaves the live pool untouched. A concurrent
 // rollback supersedes an in-progress publication even if its number is lower.
-// Bind and Check run synchronously and must cooperate with cancellation.
+// Bind and probe callbacks run synchronously and must cooperate with cancellation.
 func (d *Deployments) Publish(ctx context.Context, number uint64, cfg Config, probe Probe) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := contextError(ctx); err != nil {
 		return err
 	}
-	if probe.Check == nil {
-		return errors.New("PHP deployment requires a probe check")
+	if (probe.Check == nil) == (probe.Session == nil) {
+		return errors.New("PHP deployment requires exactly one of probe Check or Session")
 	}
 	if !d.building.CompareAndSwap(false, true) {
 		return ErrPublishing
@@ -98,7 +99,7 @@ func (d *Deployments) Publish(ctx context.Context, number uint64, cfg Config, pr
 	// Never retain the publishing context on a rebuilt production slot.
 	bind := cfg.Bind
 	cfg.Bind = func(vm *php.VM) error {
-		if err := ctx.Err(); err != nil {
+		if err := contextError(ctx); err != nil {
 			return err
 		}
 		if bind != nil {
@@ -114,7 +115,7 @@ func (d *Deployments) Publish(ctx context.Context, number uint64, cfg Config, pr
 	// No other goroutine can acquire from this private pool. The FIFO
 	// returns each initially filled slot once before a slot is reused.
 	for i := 1; i <= cfg.Size; i++ {
-		report, err := p.Run(ctx, probe.Input, probe.Check)
+		report, err := p.run(ctx, probe.Input, probe.Check, probe.Session)
 		if err == nil && !probe.AllowCaught && report.LastError != nil {
 			err = report.LastError
 		}
@@ -125,7 +126,7 @@ func (d *Deployments) Publish(ctx context.Context, number uint64, cfg Config, pr
 			return errors.New("unexpected PHP probe slot order")
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := contextError(ctx); err != nil {
 		return err
 	}
 	p.ok.Store(0) // probes are not production requests
@@ -144,7 +145,7 @@ func (d *Deployments) Publish(ctx context.Context, number uint64, cfg Config, pr
 // publication number must be strictly higher than the active one.
 func (d *Deployments) Rollback(ctx context.Context, number, target uint64) error {
 	if ctx != nil {
-		if err := ctx.Err(); err != nil {
+		if err := contextError(ctx); err != nil {
 			return err
 		}
 	}
@@ -168,6 +169,19 @@ func (r release) busy() bool { return r.users != nil && r.users.Load() != 0 }
 // Run pins one version before admission to the pool.
 // A request already queued keeps its version even across a rollback.
 func (d *Deployments) Run(ctx context.Context, input php.Value, read func(php.Value) error) (Version, Report, error) {
+	return d.run(ctx, input, read, nil)
+}
+
+// RunSession pins one publication across queuing, entry and all nested
+// calls. The lifetime and error rules are the same as Pool.RunSession.
+func (d *Deployments) RunSession(ctx context.Context, input php.Value, fn php.SessionFunc) (Version, Report, error) {
+	if fn == nil {
+		return Version{}, Report{}, php.ErrNilSession
+	}
+	return d.run(ctx, input, nil, fn)
+}
+
+func (d *Deployments) run(ctx context.Context, input php.Value, read func(php.Value) error, fn php.SessionFunc) (Version, Report, error) {
 	var r release
 	for {
 		s := d.active.Load()
@@ -182,13 +196,13 @@ func (d *Deployments) Run(ctx context.Context, input php.Value, read func(php.Va
 		// Publication won the race. The stale pool is not entered.
 		r.users.Add(-1)
 		if ctx != nil {
-			if err := ctx.Err(); err != nil {
+			if err := contextError(ctx); err != nil {
 				return Version{}, Report{}, err
 			}
 		}
 	}
 	defer r.users.Add(-1)
-	report, err := r.pool.Run(ctx, input, read)
+	report, err := r.pool.run(ctx, input, read, fn)
 	return r.version, report, err
 }
 

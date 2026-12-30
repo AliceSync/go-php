@@ -358,7 +358,7 @@ func (q *recordPlan) evalRow(row *array, in *recordInputs) (int64, int64, bool) 
 // by value are copied and no register lives beyond this call.
 func (r *run) recordCall(fn *function, captures []Value, a arguments, o *object, owner *class) (Value, bool) {
 	q := fn.record
-	if len(a.values) != 1 || a.name(0) != "" || a.values[0].kind != KindArray ||
+	if len(a.values) != 1 || a.named(0) || a.values[0].kind != KindArray ||
 		fn.thisSlot != 0 && o == nil || len(captures) != len(fn.captures) ||
 		q.maxCost >= r.steps&255 || !r.warmFrame(fn) {
 		return Null(), false
@@ -431,7 +431,7 @@ func (q *recordPlan) run(f *frame, site *iterSite, it, dst, val, k *Value, a *ar
 	cost := loop.cost + q.maxCost
 	width := min(16, 256/cost)
 	for it.n < int64(len(a.items)) {
-		count := min(int64(len(a.items))-it.n, width, r.steps/cost, r.memory/unit)
+		count := min(int64(len(a.items))-it.n, width, r.loopBudget()/cost, r.memory/unit)
 		if out != nil {
 			count = min(count, int64(r.vm.limits.MaxArray-len(out.items)))
 		}
@@ -470,7 +470,7 @@ func (q *recordPlan) run(f *frame, site *iterSite, it, dst, val, k *Value, a *ar
 		commitEach(f, site, it, val, k, &items[count-1], count)
 		r.alloc(int(unit * count))
 		r.peak = max(r.peak, r.depth+1)
-		r.step(bill)
+		r.commitLoop(bill)
 	}
 	return true
 }

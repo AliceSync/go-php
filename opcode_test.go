@@ -202,6 +202,11 @@ func TestOpcodeGuards(t *testing.T) {
 	reject(checkedPayload(append(bytes.Clone(b[imageHeader:len(b)-imageTrailer]), 0)))
 	for _, bad := range []instruction{
 		{op: opReturn, a: p.main.vars["a"], line: 1},
+		{op: opPrepareUnpack, a: p.main.vars["a"], line: 1},
+		{op: opPrepareUnpack, a: -1, line: 1},
+		{op: opPrepareUnpack, a: p.main.size, line: 1},
+		{op: opPrepareUnpack, a: 1, b: 1, line: 1},
+		{op: opPrepareUnpack, a: 1, c: 1, line: 1},
 		{op: opJump, a: 991, line: 1}, {op: opJump, a: -1, line: 1},
 		{op: opLoad, a: 0, b: 2, line: 1}, {op: opReturn, a: 44, line: 1},
 		{op: opIncSlot, a: 0, b: 0, line: 1}, {op: opYield, a: 1, b: -1, c: -1, line: 1},
@@ -229,8 +234,59 @@ func checkedPayload(src []byte) []byte {
 	return append(b, h[:]...)
 }
 
+func TestOpcodeRequiredTypes(t *testing.T) {
+	for _, src := range []string{
+		`class Box{public A&B $x;}`,
+		`class Box{public const (A&B)|null X=null;}`,
+		`function f(A&B $x){}`,
+		`function f():(A&B)|C{}`,
+		`$f=fn(A&B $x)=>$x;`,
+	} {
+		p, err := Compile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := p.MarshalBinary()
+		if err != nil || b[7] != imageIntersections {
+			t.Fatalf("%s missing feature: %v", src, err)
+		}
+		if _, err = LoadProgram(b); err != nil {
+			t.Fatal(err)
+		}
+		unmarked := checkedPayload(b[imageHeader : len(b)-imageTrailer])
+		if _, err = LoadProgram(unmarked); !errors.Is(err, ErrOpcode) {
+			t.Fatalf("missing feature accepted: %v", err)
+		}
+		b[7] = 0x80
+		if _, err = LoadProgram(b); !errors.Is(err, ErrOpcodeVersion) {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range []string{"", "(A&B)", "(A)|B", "A&B|C", "(A&int)|B", "A&(B&C)", "A&", "&B", "A&&B", "A&\\B", "(A&B)|"} {
+		p, err := Compile(`function f():Z{}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bad != "" {
+			p.funcs[0].ret = bad
+		}
+		b, err := p.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bad == "" {
+			b[7] = imageIntersections
+			sum := sha256.Sum256(b[:len(b)-imageTrailer])
+			copy(b[len(b)-imageTrailer:], sum[:])
+		}
+		if _, err = LoadProgram(b); !errors.Is(err, ErrOpcode) {
+			t.Errorf("bad marker or type %q: %v", bad, err)
+		}
+	}
+}
+
 func FuzzOpcode(f *testing.F) {
-	for _, src := range []string{imageFixture, `return 1;`, `for($i=0;$i<19;$i++)$a[]=$i;sort($a);`, `function g(){yield 3;}foreach(g() as $v)echo $v;`} {
+	for _, src := range []string{imageFixture, `return 1;`, `for($i=0;$i<19;$i++)$a[]=$i;sort($a);`, `function g(){yield 3;}foreach(g() as $v)echo $v;`, `function g(){yield 1;} function f(...$x){return $x;} return f(...g(),...g());`} {
 		p, e := Compile(src)
 		if e != nil {
 			f.Fatal(e)

@@ -10,7 +10,7 @@ import (
 )
 
 func TestDisassemble(t *testing.T) {
-	if len(mnemonics) != int(opDeclareType)+1 {
+	if len(mnemonics) != int(opPrepareUnpack)+1 {
 		t.Fatal("incomplete instruction table")
 	}
 	src, err := os.ReadFile("testdata/workloads.php")

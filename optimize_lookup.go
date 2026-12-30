@@ -52,7 +52,7 @@ func planLookup(body []instruction, val, end int) *lookupReduction {
 }
 func (q *lookupReduction) run(f *frame, site *iterSite, it, dst, val, key *Value, items []Pair, cost int64) bool {
 	r, s := f.r, f.slots
-	n := min(int64(len(items))-it.n, r.steps/cost)
+	n := min(int64(len(items))-it.n, r.loopBudget()/cost)
 	table := s[q.table].target()
 	if n < 8 || table.kind != KindArray || table == dst || table == val || table == key {
 		return false
@@ -109,7 +109,7 @@ func (q *lookupReduction) run(f *frame, site *iterSite, it, dst, val, key *Value
 		dst.n = sum
 		commitEach(f, site, it, val, key, &chunk[batch-1], batch)
 		n -= batch
-		r.step(charge)
+		r.commitLoop(charge)
 	}
 	return it.n == int64(len(items))
 }

@@ -4,8 +4,8 @@ import "context"
 
 // A closed group can share immutable method/field descriptors. Instance
 // storage and function-local statics are still allocated by their own VM.
-// Only enum case initializers have separate, per-session state. Other lazy
-// initializers, constants and static properties cannot share descriptors.
+// No initializer is executed by the planner. Constants, property defaults,
+// enum cases and writable static properties have separate session state.
 type classPlan struct {
 	types         map[string]*class
 	singleKey     string
@@ -55,7 +55,7 @@ func (p *Program) shareable(localOnly bool) bool {
 			}
 		}
 		for _, m := range d.members {
-			if len(m.name) > 128 || !m.enumCase && (m.init != nil || m.constant || m.method == nil && m.static) {
+			if len(m.name) > 128 {
 				return false
 			}
 		}

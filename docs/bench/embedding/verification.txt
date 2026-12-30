@@ -1,0 +1,216 @@
+2026-12-29 UTC | Linux 7.0.0-48-generic amd64 | Intel Core Ultra 5 225H, 14 logical CPUs
+Baseline 83c7515bc450df1210b3888e2cf7dad09d1e2740. Source lists are in the parent directory.
+Go 1.27.5 and Go 1.26.8. GOAMD64=v1 unless specified. No PGO. No third-party Go modules.
+GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOENV=off CGO_ENABLED=0 except race.
+PHP 8.5.4 CLI and mbstring. GCC 15.2 for race. Ubuntu packages in ../tools.txt.
+Checked Ubuntu archive InRelease signatures, package index hashes and package SHA-256.
+Archive signing key F6ECB3762474EDA9D21B7022871920D1991BC93C. No system package installation.
+
+Both Go versions
+PASS go test -count=1 -json ./... with and without GOEXPERIMENT=simd
+     Per build 17 packages, 5368 subtests, 13 fuzz targets, 6 executable examples, no skips.
+     Ordinary: 465 top-level tests. SIMD: 466 on Go 1.26.8, 471 on Go 1.27.5.
+PASS go test -count=1 -tags soak -run '^TestEnum(ScheduleModel|StreamAllCheckpoints|StreamCheckpoints)$' -v .
+     Each build: 179200 schedules and 2546488 checks against a per-instruction model.
+     Additional script comparisons: 40 cases x 256 alignments x 14 triggers x 2 events
+     = 286720 pairs with and without optimization. Verified cancellation and injection.
+PASS go run ./examples/NAME with and without GOEXPERIMENT=simd
+     json session embed project runtime errors modules opcode showcase
+PASS GOAMD64=v3 GOEXPERIMENT=simd text, pool, array and dispatch checks
+     AVX2=true on this CPU. Also repeated bash scripts/test.sh reference with this build.
+PASS Documentation checks with ordinary and SIMD builds
+     19 Go snippets compiled in a temporary module. Ran README, arrays and showcase programs.
+     Six PHP snippets checked against seven expected results in PHP CLI and go-php.
+PASS Offline module rehearsal using a private temporary file:// proxy and a fresh consumer module
+     go get, go mod verify, external client with a two-slot pool, Go binding and multibyte JSON.
+     Installed cmd/gophp, packaged and inspected an encrypted script. Wrong associated data rejected.
+     Trial version v0.1.0 was local only. No tag or publication.
+PASS GPHO/GPHS migration, both directions between 83c7515 (Go 1.26.8) and this build (Go 1.27.5 SIMD)
+     Wrote plain and sealed images of the legacy opcode test fixture, six PHP workload files
+     and a two-file module. Verified byte-identical reserialization of each plaintext image.
+     Executed the fixture and the module with a Go binding. Wrong AAD rejected.
+     Final generator unpack: old reader accepted the image, execution threw TypeError as expected.
+     Unpack followed by a named argument and a DNF type: old reader rejected both new images.
+PASS go mod tidy -diff
+PASS go vet -tags transfer,prepared,embedbench,fetchtest,phpref,soak,loopback,phpt,textbench ./...
+PASS GOEXPERIMENT=simd go test -count=1 -run '^Test(AVX2|VectorCase|VectorUTF16|VectorMB|VectorPrefix|VectorUTF8)Dispatch$' -v .
+     Both versions, GODEBUG unset, cpu.avx2=off, cpu.avx=off,cpu.avx2=off and cpu.all=off.
+     AVX2 active only in first configuration. Go 1.27.5 portable SIMD width 32 then 16 bytes,
+     emulated on the last two configurations (scalar fallback).
+PASS bash scripts/test.sh check (ordinary and GOEXPERIMENT=simd)
+PASS GOEXPERIMENT=simd GODEBUG=cpu.avx2=off go test -count=1 ./...
+PASS GOEXPERIMENT=simd go test -count=1 -tags purego ./...
+PASS python3 -I scripts/bench-text.py --core 2 --simd --php ... --mbstring ... --smoke
+     91 workloads x 3 engines. Verified GOEXPERIMENT on each binary and compared result bytes.
+
+Go 1.27.5 unless otherwise specified
+PASS python3 -I scripts/bench-text.py --core 2 --simd --no-avx2 --smoke
+     91 workloads x 2 engines, GODEBUG=cpu.avx2=off. Verified all five portable dispatch tests.
+PASS GOEXPERIMENT=simd GODEBUG=cpu.avx2=off bash scripts/test.sh reference
+PASS GOEXPERIMENT=simd GODEBUG=cpu.avx2=off CGO_ENABLED=1 go test -race -count=1 -run '^Test(JSON|MB|Vector|MalformedVector|DenseUTF8|ScanBoundaries|CaseAfterLong|PoolContext|ConcurrentQueueBound|BoundedWaiting|ConcurrentPreviews)' . ./pool ./examples/json
+PASS GOEXPERIMENT=simd GODEBUG=cpu.avx=off,cpu.avx2=off go test -count=1 ./...
+PASS GOARCH=386 GOOS=linux go test -count=1 ./... (native execution)
+PASS Compile-only tests using go test -exec=/usr/bin/true -run '^$' ./...
+     linux/arm64 linux/riscv64 windows/amd64 darwin/arm64, each with the ordinary and SIMD builds.
+PASS bash scripts/test.sh offline (ordinary and SIMD)
+     24 selected PHPT files, 0 downloads, two optimization modes.
+PASS go run scripts/checks/arrays.go
+     4 paths x 16 cases, 1500 states and 354451 entries per path.
+PASS bash scripts/test.sh reference (explicit local PHP_CLI, PHP_MBSTRING and PHP_LIBRARY_DIR)
+     Both Go versions, ordinary and SIMD. No skipped reference tests with mbstring enabled.
+     956 fixed expectations. 512 integer sets. 512 sort sets, 26831 rows, 32 combinations.
+     1074 pricing orders. 6 showcase groups x 99 inputs. 128 runtime sets x 64 operations x 5 paths.
+     16384 linear sums x 2 formulas x 4 execution paths. Compared value, type, key and exception.
+     1024 generator inputs compared enum-backed amounts, integer promotion, last key, case and return.
+     SPL, mixed group imports, intersection types, DNF, magic constants and generator unpacking.
+     4688 byte string inputs x 8 results, plus 100 weak/strict calls and 18 function name lookups.
+     4951 inputs x 26 names and 65536 byte pairs x 13 encodings = 980694 lengths.
+     89118 substrings plus 4896 boundary ranges, including 544 invalid limits.
+     12921 ordinary + 240896 grammar and byte boundaries + 4941 long text boundaries + 234 numeric
+     = 258992 JSON inputs x 14 outcomes.
+     3625888 outcomes with zero differences. 131072 numeric strings x 3 encodings = 393216 results.
+     20480 mixed-validity inputs x 7 depths x 2 flag settings x 3 operations = 860160 additional
+     checks of validation and error precedence in object and array modes. No differences.
+     68 short escape option combinations, 68 malformed cases and 63 mixed Unicode sequences.
+     All 256 byte choices at each of 4 hex positions in the second consecutive escape.
+     Standalone VM tests decode and validate 1112064 Unicode scalars and check error code 4
+     for each of the 936 malformed escape inputs. Additional object, enum, cycle, reentry and
+     parent mutation comparisons.
+     20 inputs to the pinned preview.php: 8 responses and 12 errors, with 12 rebuilt slots.
+PASS Negative control without PHP_MBSTRING, only TestNativeMBString and TestNativeJSONPreview skipped.
+PASS GOEXPERIMENT=simd go test -count=1 -v -tags loopback -run '^TestLoopback(Examples)?$' ./examples/web
+     16384 pricing calls. Mixed run with 9216 examples and 512 pricing calls. Localhost only.
+
+Statement coverage on Go 1.27.5, with PHP_CLI, PHP_MBSTRING and PHP_LIBRARY_DIR set
+mod=github.com/AliceSync/go-php
+GOEXPERIMENT=simd go test -count=1 -covermode=set -coverpkg="$mod,$mod/pool,$mod/internal/requestctx" -tags phpref -coverprofile=coverage.out . ./pool ./internal/requestctx ./scripts ./examples/...
+go tool cover -func=coverage.out
+PASS Function declarations: 15466 / 16255 (95.1%). The full profile additionally includes
+     50 / 50 statements in function literals used to initialize package variables.
+     After merging identical profile ranges across packages: 15516 / 16305 statements (95.2%). Root 15241 / 16014, pool 232 / 248, internal/requestctx 43 / 43.
+     json.go + json_encode.go + json_decode.go 1085 / 1089. decimal.go 62 / 62.
+     builtin_strings.go 176 / 177, mbstring.go 354 / 357, scan_portable.go 183 / 188.
+     Statement coverage does not measure PHP feature compatibility.
+
+GC stress, ordinary and GOEXPERIMENT=simd, GOMAXPROCS=4
+PASS GOGC=25 and 200, each with three shuffled passes
+go test -p 3 -short -count=3 -cpu=4 -shuffle=on -gcflags='github.com/AliceSync/go-php/...=-d=checkptr=2' -tags=transfer,prepared,embedbench,fetchtest ./...
+
+Race detector, both ordinary and GOEXPERIMENT=simd, CGO_ENABLED=1
+PASS bash scripts/test.sh race
+PASS go test -race -count=2 -cpu=1,2,4,8,14 -shuffle=on -run '^Test(GC|VMIsolationStress|VMHandleIsolation|BusyVMIsolation|VMBudgetIsolation|ProjectSessionGC|ClassStateIsolation|PoolSessionIsolation|PoolJSONState|SharedStatefulPlans|ConcurrentPreviews)' -v . ./pool ./examples/json
+     VMIsolationStress per build: 128 VMs x 2 epochs x 128 calls x 5 settings x 2 runs = 327680.
+PASS go test -race -count=2 -cpu=1,4,8 -shuffle=on -run '^Test(Request|Execution|Adaptive|Analyze|Deployments|Diagnostics|Profile|Debugger|Runtime|PoolRuntime|PoolProfiler|PoolContext|PoolSession|Session|RunSession|ContextAsync|Deployment|Polymorphic|NewRequestParent|TextCancellation|GatheredCall)' . ./pool ./scripts ./examples/runtime
+
+Fuzzing with both builds and two additional targets with AVX2 disabled, GOMAXPROCS=3. Counts include repeats and coverage warmup.
+Two interrupted ordinary runs (FuzzTextScan and FuzzGeneratorTransitions) were repeated
+for the full duration. Only the completed runs are counted.
+go test -run '^$' -parallel=2 -count=1 -fuzz '^NAME$' -fuzztime=SECONDS -fuzzminimizetime=1s -timeout=8m PACKAGE
+ordinary
+PASS FuzzCompileImage            60s    925516  .
+PASS FuzzEval                    60s   1097795  .
+PASS FuzzGeneratorTransitions    60s    773266  .
+PASS FuzzIntegerBlocks           60s    461262  .
+PASS FuzzLoopCheckpoints         90s    262319  .
+PASS FuzzOpcode                  60s   1129876  .
+PASS FuzzOrder                   60s    764721  ./examples/web
+PASS FuzzPHPJSON                120s   2547589  .
+PASS FuzzRecordExpressions       60s    476433  .
+PASS FuzzResultString            60s   1527189  ./examples/showcase/rules
+PASS FuzzSpecializations         60s    445366  .
+PASS FuzzStatefulPlans           60s    202357  .
+PASS FuzzTextScan               120s   1735757  .
+Total 12349446 executions over 13 targets.
+GOEXPERIMENT=simd
+PASS FuzzCompileImage            60s    832685  .
+PASS FuzzEval                    60s   1053097  .
+PASS FuzzGeneratorTransitions    60s    735248  .
+PASS FuzzIntegerBlocks           60s    460302  .
+PASS FuzzLoopCheckpoints         90s    347177  .
+PASS FuzzOpcode                  60s   1073336  .
+PASS FuzzOrder                   60s    707627  ./examples/web
+PASS FuzzPHPJSON                120s   1982040  .
+PASS FuzzRecordExpressions       60s    467973  .
+PASS FuzzResultString            60s   1257208  ./examples/showcase/rules
+PASS FuzzSpecializations         60s    437839  .
+PASS FuzzStatefulPlans           60s    214825  .
+PASS FuzzTextScan               120s   1373258  .
+Total 10942615 executions over 13 targets.
+GOEXPERIMENT=simd GODEBUG=cpu.avx2=off
+PASS FuzzPHPJSON                120s   2136985  .
+PASS FuzzTextScan               120s   1680272  .
+Total 3817257 executions over 2 targets.
+Combined 27109318 executions.
+
+Soak runs, GOGC=100 GOMAXPROCS=4. One package at a time, ordinary and SIMD.
+go test -count=1 -cpu=4 -v -tags soak -run '^Test(Pricing|Showcase|Preview)Soak$' ./examples/json ./examples/web ./examples/showcase/rules
+Each build checked 100000 successful previews and 40 expected JsonException errors with 40 rebuilt slots,
+10000000 order calculations and 1036800 rotating rule calls plus 18 initial probes.
+HeapAlloc after forced GC is process-wide. Timing under concurrent checks is not a speed comparison.
+PASS go json completed=100000 expected_failures=40 rebuilt=40 heap=263216 objects=951 allocated=1457684512 gc=466 goroutines=2 live=0
+PASS go web completed=10000000 heap_bytes=323992 heap_objects=1277 gc=2707 forced=10
+PASS go rules calls=1036800 heap_bytes=405312 objects=1875 gc_cycles=736 goroutines=2
+PASS simd json completed=100000 expected_failures=40 rebuilt=40 heap=265416 objects=925 allocated=1457686664 gc=475 goroutines=2 live=0
+PASS simd web completed=10000000 heap_bytes=328768 heap_objects=1329 gc=2703 forced=10
+PASS simd rules calls=1036800 heap_bytes=418784 objects=1943 gc_cycles=735 goroutines=2
+
+Retention follow-up on the preview workload, GOGC=100 GOMAXPROCS=4, ordinary and SIMD
+PASS go test -count=1 -cpu=4 -v -tags soak -run '^TestPreviewRetention$/^persistent$' ./examples/json
+PASS go test -count=1 -cpu=4 -v -tags soak -run '^TestPreviewRetention$/^fresh$' ./examples/json
+     Four fresh processes. Each checked 1280000 successful calls, 512 malformed messages,
+     512 slot rebuilds and 1536 weak context markers. Two forced collections per sample.
+PASS Short mode on both Go versions and both builds. Race check on Go 1.27.5, both builds
+CGO_ENABLED=1 go test -race -count=3 -cpu=1,4,8 -short -tags soak -run '^TestPreview(Retention|Soak)$' ./examples/json
+
+Additional single-CPU application comparison
+PASS TestTextBenchmarkCases and TestNativeJSONPreview on both Go versions, default and SIMD
+PASS python3 -I scripts/bench-text.py --preview-php --core 2 --php "$PHP_CLI" --mbstring "$PHP_MBSTRING" --library-dir "$PHP_LIBRARY_DIR" --smoke
+     Go 1.26.8 and Go 1.27.5. Negative controls rejected a mismatching file digest,
+     missing PHP paths and --no-avx2 combined with --preview-php before measurement.
+PASS All four message IDs verified on each workload in the preview warmup.
+PASS python3 -I scripts/bench.py --core 2 --preview
+
+Extended diagnostic on the same sources in a separate working copy
+Go 1.27.5. Only examples/json/soak_test.go changed for this check:
+128 -> 512 batches, test context timeout 4 -> 12 minutes. Same workload and assertions.
+Each row is a new process with GOGC=100, GOMAXPROCS=4 and two forced collections per batch.
+Other correctness tests were running concurrently. No timing comparison.
+build clients completed errors rebuilt live/observed median_HeapAlloc_bytes_by_64_batches
+go persistent 5120000 2048 2048 0/6144 295512 297640 298704 297696 299040 295064 301056 301280
+go fresh 5120000 2048 2048 0/6144 330504 354072 361304 362872 377048 378504 378168 377192
+simd persistent 5120000 2048 2048 0/6144 293504 300168 301176 305152 304144 303640 305600 308400
+simd fresh 5120000 2048 2048 0/6144 322624 353912 358560 370336 375200 384248 380720 381392
+
+Heap profiles after the ordinary 128-batch tests exited their test functions.
+Separate processes without the test edits above. No warmup reuse between profiles.
+go test -tags soak -c -o preview.test ./examples/json
+GOMAXPROCS=4 GOGC=100 ./preview.test -test.cpu=4 -test.count=1 -test.run="^TestPreviewRetention$/^$mode$" -test.memprofilerate=256 -test.memprofile="$mode.pprof"
+go tool pprof -top -cum -inuse_space -unit=bytes -nodecount=70 preview.test "$mode.pprof"
+Estimated live bytes, cumulative by call site. Counts can overlap.
+clients total runtime.newproc1 runtime.malg pool.(*Pool).acquire
+persistent 51521 6073 6801 20860
+fresh 103197 57858 57826 26549
+
+Offline import inventory, both toolchains, default and SIMD
+PASS go list -m all: only github.com/AliceSync/go-php
+PASS go list -deps -test -tags transfer,prepared,embedbench,fetchtest,phpt,phpref,loopback,soak,textbench ./...
+     All non-standard package paths belong to this module.
+
+Go 1.27.5 root package, one SIMD test binary. Three independent processes, shuffled test order.
+GOEXPERIMENT=simd go test -c -covermode=set -cover -o root.test .
+GODEBUG="$mode" GOMAXPROCS=3 ./root.test -test.count=1 -test.shuffle=on -test.coverprofile=profile.out
+Including the additional unpaired-vector tail checks in TestVectorPrefixDispatch.
+mode    scan_portable.go    scan_simd_amd64.go    (covered/total statements)
+unset 183/188 147/153
+cpu.avx2=off 184/188 15/153
+cpu.all=off 14/188 15/153
+union 184/188 153/153
+
+PASS Repeat of Go 1.27.5 SIMD go test -count=1 -json ./... with the same counts, go vet,
+     root test builds on all four cross-build targets, and dispatch checks with GOAMD64=v3
+     and the four CPU feature configurations on v1. Production sources unchanged.
+
+Timing series
+The initial six-round 64-workload pairing stopped by signal after two rounds.
+The 256 samples from the incomplete timing series are excluded. The same script
+and settings restarted this suite from round one before selecting the slow cases.

@@ -1,6 +1,8 @@
 # 请求控制和自适应执行的性能
 
-[原始样本](bench/control/) · [验证记录](bench/control/verification.txt) · [新版清单](bench/source.sha256) · [旧版清单](bench/errors-source.sha256) · [复测说明](BENCHMARKING.md)
+[原始样本](bench/control/) · [验证记录](bench/control/verification.txt) · [该轮清单](bench/control-source.sha256) · [旧版清单](bench/errors-source.sha256) · [复测说明](BENCHMARKING.md)
+
+本页保留请求控制发布时的测试。当前版本见[会话、类和字符串性能](EMBEDDING_BENCH.md)。
 
 Linux amd64，Intel Core Ultra 5 225H，Go 1.27.5，关闭 cgo。绑定逻辑 CPU 2，`GOMAXPROCS=1`、`GOGC=100`，未锁频。表中列出样本中位数。计时只比较 Go VM 路径。原生 PHP 8.5.4 用于[结果对照](DIFFERENTIAL.md)，未测量新旧版本相对原生 PHP 的吞吐。
 

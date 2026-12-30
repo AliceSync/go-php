@@ -2,11 +2,51 @@
 // and pool admission, including across context.WithoutCancel.
 package requestctx
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type Key struct{}
 type owner interface{ Context() context.Context }
 type guarded struct{ context.Context }
+
+// Cancellation from a timer or an AfterFunc runs on a separate goroutine.
+// A custom parent's stop hook must run only during synchronous cleanup,
+// where the VM or pool can turn a panic into a host error.
+func isolateStop(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.(interface{ AfterFunc(func()) func() bool }); ok {
+		return context.WithCancel(ctx)
+	}
+	return ctx, nil
+}
+
+// If a deadline query fails after registering an AfterFunc, unregister
+// it synchronously. A secondary stop panic cannot mask the original one.
+func derive(ctx context.Context, deadline time.Time, timed bool) (child context.Context, cancel, release context.CancelFunc) {
+	ctx, release = isolateStop(ctx)
+	if release != nil {
+		defer func() {
+			if child == nil {
+				Stop(release)
+			}
+		}()
+	}
+	if timed {
+		child, cancel = context.WithDeadline(ctx, deadline)
+	} else {
+		child, cancel = context.WithCancel(ctx)
+	}
+	return
+}
+
+func WithDeadline(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	child, cancel, release := derive(ctx, deadline, true)
+	if release == nil {
+		return child, cancel
+	}
+	return child, func() { cancel(); release() }
+}
 
 // Guard keeps the caller's values and deadline while enforcing the
 // original request cancellation. A nil release needs no cleanup.
@@ -19,17 +59,11 @@ func Guard(ctx context.Context) (context.Context, context.CancelFunc) {
 		return ctx, nil
 	}
 	parent := req.Context()
-	if ctx.Done() == parent.Done() {
+	if ctx == parent || ctx.Done() == parent.Done() {
 		return ctx, nil
 	}
-	var merged context.Context
-	var cancel context.CancelFunc
 	deadline, hasDeadline := parent.Deadline()
-	if hasDeadline {
-		merged, cancel = context.WithDeadline(ctx, deadline)
-	} else {
-		merged, cancel = context.WithCancel(ctx)
-	}
+	merged, cancel, release := derive(ctx, deadline, hasDeadline)
 	// When the request deadline fires the merged timer supplies exactly
 	// DeadlineExceeded. Forwarding it as a cancel would change its cause.
 	propagate := func() {
@@ -41,7 +75,13 @@ func Guard(ctx context.Context) (context.Context, context.CancelFunc) {
 		propagate()
 	}
 	stop := context.AfterFunc(parent, propagate)
-	return guarded{merged}, func() { stop(); cancel() }
+	return guarded{merged}, func() {
+		stop()
+		cancel()
+		if release != nil {
+			release()
+		}
+	}
 }
 
 // Stop contains failures from a custom Context.AfterFunc stop hook.

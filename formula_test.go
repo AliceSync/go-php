@@ -28,7 +28,12 @@ func TestArgumentFormula(t *testing.T) {
 		{`function f($x,$y):float{return $x*$y;}`, false},
 		{`function f($x,float $y){return $x*$y;}`, false},
 		{`function f($x,$y){return $x+$unused;}`, false},
-		{`function f($x,$y){return ($x+$y)*$x;}`, false},
+		{`function f($x,$y){return ($x+$y)*$x;}`, true},
+		{`function f($x,$y,$z){return $x+$y+$z;}`, true},
+		{`function f(int $x, int $y,int $z):int{return $x-$z-$y;}`, true},
+		{`function f($x,$y,$z){return ($x%$y)*$z;}`, true},
+		{`function f($x,$y){return ($x+$y)*($x-$y);}`, false},
+		{`function f($x,$y){return ($x+$y)+$unused;}`, false},
 		{`function f($x,$y){return $x+($y=5);}`, false},
 		{`function f($x,$y){return $x/$y;}`, false},
 	} {
@@ -84,6 +89,9 @@ func TestArgumentFormula(t *testing.T) {
 		})
 	}
 	for _, src := range []string{
+		`function f($a,$b,$c){return $a+$b+$c;}return [f(2,3,4),f(c:1,a:5,b:4),f(8,c:1,b:-3),f(a:7,b:PHP_INT_MAX,c:-11)];`,
+		`function f(int $a,int $b,int $c){return ($a-$b)*$c;}return [f(2,3,4),f(...["b"=>3,"a"=>9,"c"=>5]),f(1,2,b:7)];`,
+		`function f($a,$b){return ($a+$b)*$a;}return [f(2,1),f(1,b:4),f(b:2,typo:6)];`,
 		`function f(int $a,int $b){return $a-$b;}return [f(2,1),f(15,6),f(b:3,a:8),f(...[9,8])];`,
 		`function f($a,$b,$c){return ($a*$b+$c)%$b;}return [f(2,3,4),f(7,4,6),f(c:6,a:7,b:4),f(1,0,2)];`,
 		`function f($a,$b){return $a*$b+3;}return [f(1,2),f(9223372036854775807,2),f(7,4),f('x',4)];`,

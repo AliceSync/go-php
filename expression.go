@@ -99,7 +99,7 @@ func (p *parser) expression(minPrec int) *expr {
 func (p *parser) args() []item {
 	p.expect("(")
 	var args []item
-	named := false
+	named, unpacked := false, false
 	for !p.eat(")") {
 		a := item{spread: p.eat("...")}
 		if !a.spread && p.peek().is("#id") && p.at(1).is(":") {
@@ -108,6 +108,10 @@ func (p *parser) args() []item {
 			named = true
 		} else if named {
 			p.err("positional argument after named argument")
+		} else if a.spread {
+			unpacked = true
+		} else if unpacked {
+			p.err("positional argument after unpacking")
 		}
 		a.value = p.expression(0)
 		args = append(args, a)
@@ -249,7 +253,8 @@ func (p *parser) prefix() *expr {
 				e.name = "static"
 				return e
 			}
-			e.op = p.take().word()
+			t = p.take()
+			e.op = t.word()
 		}
 		e.fn = p.signature(t.line, "", e.op == "fn", static, false)
 		e.op = "closure"
@@ -308,8 +313,10 @@ func (p *parser) interpolate(t token) *expr {
 			if end < 0 {
 				syntax(t.line, t.col, "unclosed interpolation")
 			}
-			q := parser{guard: p.guard, ns: p.ns, tokens: lex(p.guard, s[i+1:end], false, t.line), depth: p.depth}
+			q := *p
+			q.tokens, q.pos = lex(p.guard, s[i+1:end], false, t.line), 0
 			x := q.expression(0)
+			p.nameBytes = q.nameBytes
 			if !q.peek().is("#end") {
 				q.err("invalid interpolation")
 			}

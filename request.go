@@ -45,7 +45,12 @@ type Request struct {
 }
 
 // NewRequest starts the wall clock immediately. Close the request when done.
-func NewRequest(parent context.Context, limits RequestLimits) (*Request, error) {
+func NewRequest(parent context.Context, limits RequestLimits) (out *Request, err error) {
+	defer func() {
+		if x := recover(); x != nil {
+			out, err = nil, hostPanic("HostError", "Go request context panic", x)
+		}
+	}()
 	if limits.MaxSteps < 0 || limits.MaxMemory < 0 || limits.MaxOutput < 0 || limits.Timeout < 0 || limits.MaxExecutions < 0 {
 		return nil, errors.New("negative PHP request limit")
 	}
@@ -56,16 +61,28 @@ func NewRequest(parent context.Context, limits RequestLimits) (*Request, error) 
 		return nil, errors.New("nested PHP request budgets are not supported")
 	}
 	req := &Request{limits: limits}
+	// Keep the marker between the timer and any host-defined AfterFunc.
+	// The standard value context exposes only Context's four methods.
+	// Cancellation still follows Done; no custom stop runs on our timer.
+	parent = context.WithValue(parent, requestKey{}, req)
 	if limits.Timeout > 0 {
 		req.ctx, req.cancel = context.WithTimeout(parent, limits.Timeout)
 	} else {
 		req.ctx, req.cancel = context.WithCancel(parent)
 	}
-	req.ctx = context.WithValue(req.ctx, requestKey{}, req)
 	return req, nil
 }
 
 func (req *Request) Context() context.Context { return req.ctx }
+
+// These contexts delegate Err and Deadline to the exact same parent.
+// A wrapped or detached context still needs independent budget checks.
+func (req *Request) directContext(ctx context.Context) bool {
+	if direct, ok := ctx.(*executionContext); ok {
+		ctx = direct.Context
+	}
+	return ctx == req.ctx
+}
 
 // Close cancels this request and any in-flight execution cooperatively.
 func (req *Request) Close() { req.cancel() }
@@ -123,10 +140,54 @@ type executionKey struct{}
 // Execution targets exactly one admitted top-level call. It can be kept
 // after a VM is returned to a pool. Its token is never reused. Do not copy.
 type Execution struct {
-	used          atomic.Bool
-	vm            atomic.Pointer[VM]
-	marker        errorRequest
+	vm     atomic.Pointer[VM]
+	marker errorRequest
+	used   atomic.Bool
+
+	// A caller that only needs InjectError never has to allocate channels.
+	// Keep the channel identity stable even for the first subscriber after exit.
+	mu            sync.Mutex
+	stage         uint8
 	started, done chan struct{}
+}
+
+const (
+	executionStarted = 1
+	executionDone    = 2
+)
+
+// Keep the parent on the context, never on the long-lived handle.
+type executionContext struct {
+	context.Context
+	target *Execution
+}
+
+func (ctx *executionContext) Value(key any) any {
+	if _, ok := key.(executionKey); ok {
+		return ctx.target
+	}
+	return ctx.Context.Value(key)
+}
+
+func (e *Execution) subscribe(ch *chan struct{}, stage uint8) <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if *ch == nil {
+		*ch = make(chan struct{})
+		if e.stage >= stage {
+			close(*ch)
+		}
+	}
+	return *ch
+}
+
+func (e *Execution) signal(ch *chan struct{}, stage uint8) {
+	e.mu.Lock()
+	e.stage = stage
+	if *ch != nil {
+		close(*ch)
+	}
+	e.mu.Unlock()
 }
 
 // WithExecution binds a one-shot target to a context. Pass the returned
@@ -136,16 +197,16 @@ func WithExecution(ctx context.Context) (context.Context, *Execution) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	e := &Execution{started: make(chan struct{}), done: make(chan struct{})}
-	return context.WithValue(ctx, executionKey{}, e), e
+	e := new(Execution)
+	return &executionContext{ctx, e}, e
 }
 
 // Started closes when this call can accept injections. Wait for the
 // invocation result too, since an operation can fail before admission.
-func (e *Execution) Started() <-chan struct{} { return e.started }
+func (e *Execution) Started() <-chan struct{} { return e.subscribe(&e.started, executionStarted) }
 
 // Done closes on VM exit, before a pool reads the returned value.
-func (e *Execution) Done() <-chan struct{} { return e.done }
+func (e *Execution) Done() <-chan struct{} { return e.subscribe(&e.done, executionDone) }
 
 // InjectError cannot reach a later invocation, even on the very same VM.
 func (e *Execution) InjectError(cause error) error {
@@ -161,7 +222,7 @@ func (e *Execution) InjectError(cause error) error {
 
 func (e *Execution) finish() {
 	e.vm.Store(nil)
-	close(e.done)
+	e.signal(&e.done, executionDone)
 }
 
 // Inspect custom contexts before opening admission. A faulty host Context
@@ -172,10 +233,15 @@ func (vm *VM) admit(ctx context.Context) (bound context.Context, release context
 			err = hostPanic("HostError", "Go context panic", x)
 		}
 	}()
-	req, _ = ctx.Value(requestKey{}).(*Request)
-	e, _ = ctx.Value(executionKey{}).(*Execution)
+	parent := ctx
+	if direct, ok := ctx.(*executionContext); ok {
+		parent, e = direct.Context, direct.target
+	} else {
+		e, _ = ctx.Value(executionKey{}).(*Execution)
+	}
+	req, _ = parent.Value(requestKey{}).(*Request)
 	bound = ctx
-	if req != nil {
+	if req != nil && parent != req.ctx {
 		bound, release = requestctx.Guard(ctx)
 	}
 	if e != nil && !e.used.CompareAndSwap(false, true) {
@@ -194,7 +260,7 @@ func (vm *VM) admit(ctx context.Context) (bound context.Context, release context
 	} else {
 		vm.gate.Store(&e.marker)
 		e.vm.Store(vm)
-		close(e.started)
+		e.signal(&e.started, executionStarted)
 	}
 	return bound, release, req, e, nil
 }

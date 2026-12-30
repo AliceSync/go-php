@@ -3,6 +3,7 @@
 package php
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"strconv"
@@ -63,9 +64,23 @@ func Bool(b bool) Value {
 	}
 	return Value{kind: KindBool}
 }
-func Int(i int64) Value      { return Value{kind: KindInt, n: i} }
-func Float(f float64) Value  { return Value{kind: KindFloat, n: int64(math.Float64bits(f))} }
-func String(s string) Value  { return Value{kind: KindString, data: s} }
+func Int(i int64) Value     { return Value{kind: KindInt, n: i} }
+func Float(f float64) Value { return Value{kind: KindFloat, n: int64(math.Float64bits(f))} }
+
+// For short labels the unused integer field holds the exact bytes and
+// length. No hashes or extra references. Longer strings and the empty
+// string use zero and must be compared by their string value.
+func shortText(s string) int64 {
+	if len(s) > 7 {
+		return 0
+	}
+	var b [8]byte
+	copy(b[:], s)
+	b[7] = byte(len(s))
+	return int64(binary.LittleEndian.Uint64(b[:]))
+}
+
+func String(s string) Value  { return Value{kind: KindString, n: shortText(s), data: s} }
 func (v Value) Kind() Kind   { return v.kind }
 func (v Value) IsNull() bool { return v.kind == KindNull }
 func (v Value) str() string  { return v.data.(string) }
@@ -214,7 +229,9 @@ func space(c byte) bool { return c == ' ' || c >= '\t' && c <= '\r' }
 // numeric recognizes PHP decimal strings. Go's ParseFloat accepts additional
 // formats (hex, NaN, underscores) which PHP must treat as nonnumeric.
 func numeric(s string, prefix bool) (Value, bool) {
+	var trailingSpace bool
 	if len(s) > 0 && (space(s[0]) || space(s[len(s)-1])) {
+		trailingSpace = space(s[len(s)-1])
 		s = strings.Trim(s, " \n\t\r\v\f")
 	}
 	if len(s) == 0 {
@@ -274,13 +291,20 @@ func numeric(s string, prefix bool) (Value, bool) {
 	if !prefix && i != len(s) {
 		return Null(), false
 	}
-	s = s[:i]
 	if !fl {
-		if n, e := strconv.ParseInt(s, 10, 64); e == nil {
+		if n, ok := decimalInteger(s[start:i], s[0] == '-'); ok {
+			// The negative endpoint fits PHP's integer range only when
+			// its final digit is followed by NUL or the end of the string.
+			if n == math.MinInt64 && (i == len(s) && trailingSpace || i < len(s) && s[i] != 0) {
+				return Float(float64(n)), true
+			}
 			return Int(n), true
 		}
 	}
-	f, _ := strconv.ParseFloat(s, 64)
+	if i > decimalDigits {
+		return Float(longDecimal(s[:i])), true
+	}
+	f, _ := strconv.ParseFloat(s[:i], 64)
 	return Float(f), true
 }
 
@@ -299,7 +323,8 @@ func fromGo(x any, depth int) (Value, error) {
 	case bool:
 		return Bool(v), nil
 	case string:
-		return String(v), nil
+		// Keep the original boxed string. Reboxing v allocates a second header.
+		return Value{kind: KindString, n: shortText(v), data: x}, nil
 	case []byte:
 		return String(string(v)), nil
 	case int:
@@ -337,6 +362,8 @@ func fromGo(x any, depth int) (Value, error) {
 		return fromIntegers(v, depth)
 	case []string:
 		return fromSlice(v, depth)
+	case []map[string]any:
+		return fromRecords(v, depth)
 	case []any:
 		return fromSlice(v, depth)
 	case []Value:

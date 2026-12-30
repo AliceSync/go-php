@@ -40,15 +40,24 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 	r.enter()
 	vm := r.vm
 	initialMemory := r.memory
-	for index >= len(vm.scratch) {
-		vm.scratch = append(vm.scratch, nil)
+	if index >= len(vm.scratch) {
+		// A new VM commonly runs the main script and a nested call.
+		// Reserve just the two pointers. Each frame is still charged
+		// and allocated only when its depth is reached.
+		if vm.scratch == nil && index < 2 {
+			vm.scratch = make([]*frame, index+1, 2)
+		} else {
+			for index >= len(vm.scratch) {
+				vm.scratch = append(vm.scratch, nil)
+			}
+		}
 	}
 	f := vm.scratch[index]
 	if f == nil {
 		r.alloc(192)
 		r.frameBytes += 192
-		if vm.cleared != nil && index < len(vm.cleared) && vm.cleared[index] != nil {
-			f, vm.cleared[index] = vm.cleared[index], nil
+		if vm.cleared != nil && index < len(vm.cleared.frames) && vm.cleared.frames[index] != nil {
+			f, vm.cleared.frames[index] = vm.cleared.frames[index], nil
 		} else {
 			f = new(frame)
 		}
@@ -62,9 +71,12 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 		r.frameBytes += int64(32 * fn.size)
 		charged = fn.size
 	}
+	// This tail never contains a PHP variable and is not addressable
+	// from an opcode. Each invocation has a distinct, zeroed backing.
+	space := fn.size + int(fn.argWidth)
 	slots := f.slots
-	if cap(slots) < fn.size {
-		slots = make([]Value, fn.size)
+	if cap(slots) < space {
+		slots = make([]Value, fn.size, space)
 	} else {
 		slots = slots[:fn.size]
 	}
@@ -92,7 +104,7 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 		if !f.main && (f.fn.hasBorrows) {
 			f.releaseBindings()
 		}
-		clear(slots)
+		clear(slots[:space])
 		*f = frame{}
 		if cap(slots) <= 4096 {
 			f.slots = slots[:0]
@@ -221,10 +233,7 @@ func (f *frame) iter(s *iterSite, v Value) Value {
 func (f *frame) next(s *iterSite, it *Value) bool {
 	if gen, ok := it.data.(*generator); ok {
 		if it.n == 0 {
-			if gen.status == genDone {
-				fail("Exception", "cannot traverse an already closed generator")
-			}
-			f.r.rewind(gen)
+			f.r.startIteration(gen)
 		} else {
 			f.r.resume(gen, Null(), nil, false)
 		}
@@ -322,6 +331,39 @@ func (f *frame) protect(t *tryBlock) (int, *Error) {
 	}
 	return pc, err
 }
+
+// execFrom debits an opcode before polling at multiples of 256.
+// A fused suffix must leave the opcode at that boundary in dispatch,
+// even if it would be the last one in the batch. This differs from
+// run.step, which charges native work without PHP instruction dispatch.
+func (r *run) beforeCheckpoint(n int64) bool {
+	return n <= r.steps && n <= (r.steps-1)&255
+}
+
+func (r *run) pending() bool {
+	q := r.vm.gate.Load()
+	return q != nil && q.cause != nil
+}
+
+// With a deadline, a custom context or an execution handle, leave
+// the next periodic checkpoint in dispatch. At an exact multiple keep
+// the first iteration too: native and opcode work poll differently.
+func (r *run) loopBudget() int64 {
+	if r.pending() {
+		return 0
+	}
+	if r.mustPoll() {
+		return max(0, (r.steps&255)-1)
+	}
+	return r.steps
+}
+
+// Called only after publishing the state of a complete loop batch.
+func (r *run) commitLoop(n int64) {
+	r.step(n)
+	r.deliverError()
+}
+
 func (f *frame) exec(pc, end int) (int, *Error) { return f.execFrom(pc, pc, end) }
 func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 	r := f.r
@@ -349,6 +391,9 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 		a, b, c := ins.a, ins.b, ins.c
 		switch ins.op {
 		case opConst:
+			if ins.reclaim {
+				r.vm.dropTemporary(s[a])
+			}
 			s[a] = ins.aux.(Value)
 			if ins.read != 0 && !r.vm.noFast && pc < end && r.steps > 0 && r.steps&255 != 1 {
 				if ins.read == readMatch {
@@ -374,7 +419,11 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 		case opLoad:
 			s[a] = s[b].read().share()
 		case opMove:
-			*s[a].target() = s[b]
+			target := s[a].target()
+			if ins.reclaim && target.kind == KindArray && s[b].kind == KindArray && f.main && r.depth == 1 && !r.vm.noFast {
+				r.vm.recycleOverwritten(*target, s[b])
+			}
+			*target = s[b]
 		case opIsset:
 			s[a] = Bool(!s[b].IsNull())
 		case opReadPlace:
@@ -559,25 +608,9 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			}
 			ar.putKey(k, s[b], s[c])
 		case opSpread:
-			if s[b].kind != KindArray {
-				fail("TypeError", "array unpack requires an array")
-			}
-			ar := s[a].arr()
-			r.step(int64(s[b].Len()))
-			for _, p := range s[b].arr().items {
-				value := p.Value.copyMember()
-				if value.kind == kindRef {
-					ar.id = r.vm.id
-				}
-				if p.Key.kind == KindInt {
-					r.grow(ar, key{i: ar.next})
-					ar.append(value)
-				} else {
-					k := mustKey(p.Key)
-					r.grow(ar, k)
-					ar.putKey(k, p.Key, value)
-				}
-			}
+			r.spreadArray(s[a].arr(), s[b])
+		case opPrepareUnpack:
+			s[a] = r.prepareUnpack(s[a])
 		case opIndex:
 			s[a] = r.indexValue(s[b], s[c], ins.aux == true).share()
 		case opPropTest:
@@ -648,7 +681,7 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 				f.rebind(dst.base, ref)
 			} else {
 				addr := f.addressOf(dst, false)
-				if addr.setter != nil || addr.typ != "" || addr.isString {
+				if addr.setter != nil || addr.typed != nil || addr.isString {
 					fail("Error", "cannot bind reference to typed property or string")
 				}
 				*addr.p = ref
@@ -687,9 +720,20 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 					continue
 				}
 			}
+			// Resolve before invoking a fallback: a host call or an
+			// autoload may install a function and return a saved generator.
+			var producer *function
+			if ins.reclaim && !r.vm.noFast && pc < end {
+				producer = r.vm.funcs[site.name]
+			}
 			v, err := f.call(site, ins, pc)
 			if err != nil {
 				return 0, err
+			}
+			if producer != nil && producer.generator && !producer.hasBorrows && r.steps > 0 && r.steps&255 != 1 &&
+				f.temporaryIterator(producer, ins, &code[pc], v) {
+				pc++
+				continue
 			}
 			s[a] = v
 		case opClosure:
@@ -766,6 +810,17 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 					pc += int(ins.tuple)
 				} else {
 					s[site.val].share()
+					if n := int(ins.moves); n != 0 && !r.vm.noFast && pc+n <= end && r.beforeCheckpoint(int64(n)) {
+						op := &code[pc]
+						*s[op.a].target() = s[op.b]
+						if n == 2 {
+							op = &code[pc+1]
+							*s[op.a].target() = s[op.b]
+						}
+						f.line = op.line
+						r.steps -= int64(n)
+						pc += n
+					}
 				}
 			}
 		case opGlobal:

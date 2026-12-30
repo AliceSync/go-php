@@ -126,7 +126,7 @@ func (q *guardedSum) run(f *frame, site *iterSite, it *Value) bool {
 		return false
 	}
 	r := f.r
-	n := min(int64(len(a.items))-it.n, r.steps/q.cost)
+	n := min(int64(len(a.items))-it.n, r.loopBudget()/q.cost)
 	if n < 4 {
 		return false
 	}
@@ -169,7 +169,7 @@ func (q *guardedSum) run(f *frame, site *iterSite, it *Value) bool {
 		}
 		s.n = sum
 		commitEach(f, site, it, v, k, &chunk[done-1], done)
-		r.step(bill)
+		r.commitLoop(bill)
 		if done != size {
 			return false
 		}

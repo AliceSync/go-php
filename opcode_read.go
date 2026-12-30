@@ -94,6 +94,36 @@ func (d *imageReader) name() string {
 	requireImage(s != "" && !strings.ContainsRune(s, 0), "empty or invalid symbol")
 	return s
 }
+func (d *imageReader) typeName() string {
+	s := d.str()
+	if s == "" {
+		return s
+	}
+	// v1 previously allowed two 1024-byte paths to be joined, plus
+	// a separator and the implicit null suffix for default arguments.
+	requireImage(len(s) <= 2*maxTypeName+8 && !strings.ContainsRune(s, 0), "invalid type name")
+	if !strings.ContainsAny(s, "&()") {
+		return s
+	}
+	requireImage(len(s) <= maxTypeName+7, "compound type too long")
+	d.features |= imageIntersections
+	union := strings.Contains(s, "|")
+	for alt := range strings.SplitSeq(s, "|") {
+		if strings.Contains(alt, "&") {
+			if union {
+				requireImage(len(alt) >= 5 && alt[0] == '(' && alt[len(alt)-1] == ')', "invalid intersection")
+				alt = alt[1 : len(alt)-1]
+			}
+			for atom := range strings.SplitSeq(alt, "&") {
+				requireImage(qualifiedName(atom) && classAtom(lower(atom)), "invalid intersection type")
+			}
+		} else {
+			requireImage(qualifiedName(alt), "invalid union type")
+		}
+	}
+	return s
+}
+
 func (d *imageReader) line() int {
 	n := d.num()
 	requireImage(n > 0, "invalid line")
@@ -162,7 +192,7 @@ func (d *imageReader) class(depth int) *classDef {
 		} else {
 			m = new(member)
 		}
-		*m = member{name: d.name(), typ: d.str(), access: d.name(), line: d.line()}
+		*m = member{name: d.name(), typ: d.typeName(), access: d.name(), line: d.line()}
 		requireImage(m.access == "private" || m.access == "protected" || m.access == "public", "invalid visibility")
 		fl := d.flags(8)
 		m.static, m.constant, m.final = fl&1 != 0, fl&2 != 0, fl&4 != 0
@@ -256,7 +286,7 @@ const (
 func (d *imageReader) fn(depth int, role fnRole) *function {
 	requireImage(depth < maxImageDepth, "declarations too deep")
 	d.bill(1, 320)
-	f := &function{file: d.file, name: d.str(), ret: d.str(), line: d.line()}
+	f := &function{file: d.file, name: d.str(), ret: d.typeName(), line: d.line()}
 	fl := d.flags(2)
 	f.strict, f.generator = fl&1 != 0, fl&2 != 0
 	f.size = d.num()
@@ -286,7 +316,7 @@ func (d *imageReader) fn(depth int, role fnRole) *function {
 	d.variables(f, vars, n)
 	f.params = make([]parameter, d.count(128))
 	for i := range f.params {
-		p := parameter{name: d.name(), typ: d.str(), slot: d.num()}
+		p := parameter{name: d.name(), typ: d.typeName(), slot: d.num()}
 		bits := d.flags(3)
 		p.ref, p.optional, p.variadic = bits&1 != 0, bits&2 != 0, bits&4 != 0
 		reg, ok := f.vars[p.name]
@@ -408,8 +438,11 @@ func (d *imageReader) instruction(f *function, x *instruction, depth int) {
 		x.aux = d.access(f)
 	case opIndex:
 		x.aux = d.flags(1) != 0
-	case opUnary, opBinary, opStatic, opClassConst, opGlobal, opDefine, opCheck, opPromote:
+	case opUnary, opBinary, opStatic, opClassConst, opGlobal, opDefine, opPromote:
 		x.aux = d.name()
+	case opCheck:
+		x.aux = d.typeName()
+		requireImage(x.aux != "", "empty type check")
 	case opAdd:
 		x.aux = "+"
 	case opSub:

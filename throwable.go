@@ -91,6 +91,9 @@ func (r *run) initThrowable(o *object, a arguments, f *frame) {
 		param := i
 		switch name := a.name(i); name {
 		case "":
+			if a.named(i) {
+				fail("Error", "unknown empty named parameter")
+			}
 			if named {
 				fail("Error", "positional argument after named argument")
 			}

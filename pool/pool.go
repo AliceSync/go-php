@@ -70,7 +70,7 @@ type Pool struct {
 	options  []php.Option
 	diagnose bool
 	idle     chan *slot
-	waiters  chan struct{}
+	waiting  atomic.Int64
 	ok       atomic.Uint64
 	failed   atomic.Uint64
 	full     atomic.Uint64
@@ -84,7 +84,8 @@ type slot struct {
 }
 
 // Report describes a single attempt. Slot is one-based, or zero if the
-// request never acquired a slot. Execution only measures VM.Run or VM.RunFile.
+// request never acquired a slot. Execution measures the VM entry, including
+// any RunSession callback. A Run result reader is outside that measurement.
 type Report struct {
 	Slot      int
 	Wait      time.Duration
@@ -101,7 +102,8 @@ type Report struct {
 }
 
 // Stats is a concurrent snapshot. Failed counts acquired slots that did
-// not complete successfully. Canceled only counts pre-admission cancellation.
+// not complete successfully. Canceled counts pre-admission cancellation
+// and context failures.
 type Stats struct {
 	Size, Idle, Waiting, MaxWaiting                int
 	Completed, Failed, Rejected, Canceled, Rebuilt uint64
@@ -169,7 +171,7 @@ func New(cfg Config) (*Pool, error) {
 		opts = append(opts, o)
 	}
 	cfg.PSR4 = nil // Keep only the private snapshot, including for rebuilt VMs.
-	p := &Pool{cfg: cfg, options: opts, diagnose: diagnose, idle: make(chan *slot, cfg.Size), waiters: make(chan struct{}, cfg.MaxWaiting)}
+	p := &Pool{cfg: cfg, options: opts, diagnose: diagnose, idle: make(chan *slot, cfg.Size)}
 	for i := 1; i <= cfg.Size; i++ {
 		vm, err := p.newVM()
 		if err != nil {
@@ -198,13 +200,34 @@ func (p *Pool) newVM() (*php.VM, error) {
 // slightly different instants while other goroutines are running.
 func (p *Pool) Stats() Stats {
 	return Stats{
-		Size: cap(p.idle), Idle: len(p.idle), Waiting: len(p.waiters), MaxWaiting: cap(p.waiters),
+		Size: cap(p.idle), Idle: len(p.idle), Waiting: int(p.waiting.Load()), MaxWaiting: p.cfg.MaxWaiting,
 		Completed: p.ok.Load(), Failed: p.failed.Load(), Rejected: p.full.Load(),
 		Canceled: p.canceled.Load(), Rebuilt: p.rebuilt.Load(),
 	}
 }
 
-func (p *Pool) acquire(ctx context.Context) (*slot, error) {
+// Contain failures only around host-supplied context methods. In
+// particular, a panic in the result reader must still reach its caller.
+func contextFailure(err *error) {
+	if x := recover(); x != nil {
+		cause, _ := x.(error)
+		*err = php.Abort(cause)
+	}
+}
+
+func contextError(ctx context.Context) (err error) {
+	defer contextFailure(&err)
+	return ctx.Err()
+}
+
+func guardRequest(ctx context.Context) (bound context.Context, cleanup context.CancelFunc, err error) {
+	defer contextFailure(&err)
+	bound, cleanup = requestctx.Guard(ctx)
+	return
+}
+
+func (p *Pool) acquire(ctx context.Context) (selected *slot, err error) {
+	defer contextFailure(&err)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -213,19 +236,37 @@ func (p *Pool) acquire(ctx context.Context) (*slot, error) {
 		return s, nil
 	default:
 	}
-	select {
-	case p.waiters <- struct{}{}:
-		defer func() { <-p.waiters }()
-	case s := <-p.idle:
-		return s, nil
-	default:
-		return nil, ErrFull
+	// Reserve only after the fast receive fails. The counter limits
+	// blocked callers. The channel still transfers exclusive slot ownership.
+	for {
+		n := p.waiting.Load()
+		if n >= int64(p.cfg.MaxWaiting) {
+			// A slot could have been returned while checking the bound.
+			select {
+			case s := <-p.idle:
+				return s, nil
+			default:
+				return nil, ErrFull
+			}
+		}
+		if p.waiting.CompareAndSwap(n, n+1) {
+			break
+		}
+	}
+	defer p.waiting.Add(-1) // also release on a panic in ctx.Done or ctx.Err
+	done := ctx.Done()
+	if done == nil {
+		return <-p.idle, nil
 	}
 	select {
 	case s := <-p.idle:
 		return s, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// A nonconforming Context must never produce a nil slot and nil error.
+		return nil, context.Canceled
 	}
 }
 
@@ -238,24 +279,60 @@ func (p *Pool) acquire(ctx context.Context) (*slot, error) {
 //
 // On an execution, decoding or reset failure the VM is discarded. The next
 // borrower rebuilds the slot. A panic in read propagates after releasing it.
-func (p *Pool) Run(ctx context.Context, input php.Value, read func(php.Value) error) (report Report, err error) {
+func (p *Pool) Run(ctx context.Context, input php.Value, read func(php.Value) error) (Report, error) {
+	return p.run(ctx, input, read, nil)
+}
+
+// RunSession gives fn synchronous access to objects and functions loaded
+// by the entry. Entry and fn belong to one execution on the same VM.
+// Do not reenter the pool or retain the Call or any session handles.
+// Callback errors follow php.VM.RunSession. Panic becomes php.ErrAborted.
+// Results are usable only after RunSession has returned nil.
+func (p *Pool) RunSession(ctx context.Context, input php.Value, fn php.SessionFunc) (Report, error) {
+	if fn == nil {
+		return Report{}, php.ErrNilSession
+	}
+	return p.run(ctx, input, nil, fn)
+}
+
+func (p *Pool) run(ctx context.Context, input php.Value, read func(php.Value) error, fn php.SessionFunc) (report Report, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var cleanup context.CancelFunc
 	if ctx != context.Background() && ctx != context.TODO() {
-		var cleanup context.CancelFunc
-		ctx, cleanup = requestctx.Guard(ctx)
-		if cleanup != nil {
-			defer func() {
-				if failure := requestctx.Stop(cleanup); failure != nil {
-					cause, _ := failure.(error)
-					err = php.Abort(errors.Join(err, cause))
-				}
-			}()
+		ctx, cleanup, err = guardRequest(ctx)
+		if err != nil {
+			p.canceled.Add(1)
+			return report, err
 		}
 	}
+	var s *slot
+	complete := false
+	defer func() {
+		if cleanup != nil {
+			if failure := requestctx.Stop(cleanup); failure != nil {
+				cause, _ := failure.(error)
+				err = php.Abort(errors.Join(err, cause))
+			}
+		}
+		if s == nil {
+			return
+		}
+		switch {
+		case report.Slot == 0:
+			// Cancellation won just after acquisition. The VM is clean.
+			p.canceled.Add(1)
+		case complete && err == nil:
+			p.ok.Add(1)
+		default:
+			s.vm = nil
+			p.failed.Add(1)
+		}
+		p.idle <- s
+	}()
 	start := time.Now()
-	s, err := p.acquire(ctx)
+	s, err = p.acquire(ctx)
 	report.Wait = time.Since(start)
 	if err != nil {
 		if err == ErrFull {
@@ -265,23 +342,10 @@ func (p *Pool) Run(ctx context.Context, input php.Value, read func(php.Value) er
 		}
 		return report, err
 	}
-	// If a slot and cancellation became ready together, keep the clean VM.
-	if err = ctx.Err(); err != nil {
-		p.idle <- s
-		p.canceled.Add(1)
+	if err = contextError(ctx); err != nil {
 		return report, err
 	}
 	report.Slot = s.id
-	complete := false
-	defer func() {
-		if complete {
-			p.ok.Add(1)
-		} else {
-			s.vm = nil
-			p.failed.Add(1)
-		}
-		p.idle <- s
-	}()
 	if s.vm == nil {
 		s.vm, err = p.newVM()
 		if err != nil {
@@ -294,9 +358,14 @@ func (p *Pool) Run(ctx context.Context, input php.Value, read func(php.Value) er
 	}
 	start = time.Now()
 	var result php.Value
-	if p.cfg.Program != nil {
+	switch {
+	case fn != nil && p.cfg.Program != nil:
+		err = s.vm.RunSession(ctx, p.cfg.Program, fn)
+	case fn != nil:
+		err = s.vm.RunFileSession(ctx, p.cfg.Entry, fn)
+	case p.cfg.Program != nil:
 		result, err = s.vm.Run(ctx, p.cfg.Program)
-	} else {
+	default:
 		result, err = s.vm.RunFile(ctx, p.cfg.Entry)
 	}
 	report.Execution = time.Since(start)
@@ -325,7 +394,7 @@ func (p *Pool) Run(ctx context.Context, input php.Value, read func(php.Value) er
 			return report, err
 		}
 	}
-	if err = ctx.Err(); err != nil {
+	if err = contextError(ctx); err != nil {
 		return report, err
 	}
 	if p.cfg.DiscardBuffers {

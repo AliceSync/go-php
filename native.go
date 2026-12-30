@@ -11,13 +11,15 @@ import (
 // Call is valid only for the duration of this invocation, on this goroutine.
 type NativeFunc func(call *Call, args []Value) (Value, error)
 
-// Call enables synchronous, budget-sharing PHP calls from a registered Go function.
+// Call enables synchronous, budget-sharing PHP operations from a registered
+// Go function or SessionFunc. It cannot be copied, retained or used concurrently.
 type Call struct{ r *run }
 
 // A saved (or copied) Call cannot regain access on the next invocation.
 func (c *Call) valid() bool { return c != nil && c.r != nil && c.r.active == c }
 
-var errExpired = errors.New("PHP native call expired")
+// ErrCallExpired also rejects copied Calls and suspended outer callbacks.
+var ErrCallExpired = errors.New("PHP native call expired")
 
 func (c *Call) Context() context.Context {
 	if !c.valid() {
@@ -33,22 +35,35 @@ func (c *Call) Get(name string) (Value, bool) {
 }
 func (c *Call) Set(name string, x any) error {
 	if !c.valid() {
-		return errExpired
+		return ErrCallExpired
 	}
 	return c.r.vm.set(name, x)
 }
 func (c *Call) capture(fn func(*run) Value) (v Value, err error) {
 	if !c.valid() {
-		return Null(), errExpired
+		return Null(), ErrCallExpired
 	}
+	// Suspend access even inside host code reached indirectly through a
+	// writer, virtual filesystem or context. Only the active callback may reenter.
+	r := c.r
+	r.active = nil
+	busy := r.argvBusy
 	defer func() {
+		if !busy && r.argvBusy {
+			clear(r.argv[:])
+			r.argvBusy = false
+		}
+		r.active = c
 		if x := recover(); x != nil {
 			err = c.snapshot(caught(x))
 			v = Null()
 		}
 	}()
-	c.r.poll()
-	return fn(c.r).share(), nil
+	r.poll()
+	r.deliverError()
+	v = fn(r).share()
+	r.poll()
+	return v, nil
 }
 
 func (c *Call) snapshot(e *Error) *Error {
@@ -77,7 +92,9 @@ func (c *Call) Invoke(callable Value, args ...Value) (Value, error) {
 	return c.capture(func(r *run) Value { r.validate(callable); return r.callValue(callable, r.hostArgs(args), nil) })
 }
 func (c *Call) Call(name string, args ...Value) (Value, error) {
-	return c.Invoke(String(name), args...)
+	return c.capture(func(r *run) Value {
+		return mustResult(r.indirectName(name, r.hostArgs(args), nil))
+	})
 }
 func (c *Call) CallMethod(obj Value, name string, args ...Value) (Value, error) {
 	return c.capture(func(r *run) Value { r.validate(obj); return r.callMethod(obj, name, r.hostArgs(args), nil) })
@@ -86,7 +103,7 @@ func (c *Call) CallMethod(obj Value, name string, args ...Value) (Value, error) 
 // SetArg writes back through a writable PHP call argument. Index is zero based.
 func (c *Call) SetArg(index int, v Value) error {
 	if !c.valid() {
-		return errExpired
+		return ErrCallExpired
 	}
 	if index < 0 || index >= c.r.nativeArgs.count {
 		return fmt.Errorf("invalid argument index")
@@ -114,6 +131,7 @@ type callbackRefs struct {
 type nativeBinding struct {
 	fn       NativeFunc
 	direct   func([]Value) (Value, bool)
+	checked  *checkedBinding
 	intUnary func(int64) int64
 	intPair  func(int64, int64) int64
 }
@@ -128,7 +146,7 @@ func (vm *VM) register(name string, fn NativeFunc, typed any) error {
 	if !qualifiedName(n) || fn == nil {
 		return fmt.Errorf("invalid function binding %q", name)
 	}
-	if vm.native[n] != nil || vm.funcs[n] != nil || builtins[n] != nil {
+	if vm.hasFunction(n) {
 		return fmt.Errorf("duplicate function %s", name)
 	}
 	i64, _ := typed.(func(int64) int64)
@@ -139,7 +157,11 @@ func (vm *VM) register(name string, fn NativeFunc, typed any) error {
 	if word, ok := typed.(func(int, int) int); ok && ^uint(0)>>32 != 0 {
 		pair = func(x, y int64) int64 { return int64(word(int(x), int(y))) }
 	}
-	table(&vm.native)[n] = &nativeBinding{fn: fn, direct: directBinding(typed), intUnary: i64, intPair: pair}
+	binding := &nativeBinding{fn: fn, direct: directBinding(typed), intUnary: i64, intPair: pair}
+	if !vm.noFast && binding.direct == nil {
+		binding.checked = checkedAdapter(typed)
+	}
+	table(&vm.native)[n] = binding
 	return nil
 }
 
@@ -205,6 +227,19 @@ func (r *run) invokeHost(binding *nativeBinding, a arguments) (Value, *Error) {
 			return v, nil
 		}
 	}
+	if b := binding.checked; b != nil && b.accepts(a.values) {
+		v, err := b.call(r, a.values)
+		if err == nil {
+			return v, nil
+		}
+		// This host function never owned a Call. A suspended caller's
+		// nested exception identities do not belong to this invocation.
+		failure, charge := translateCallback(err, nil)
+		if charge != 0 {
+			r.alloc(charge)
+		}
+		return Null(), failure
+	}
 	// Keep the exposed arguments independent from the VM register file.
 	// Co-allocate common small argument lists with their unique Call token.
 	var c *Call
@@ -237,7 +272,16 @@ func (r *run) invokeHost(binding *nativeBinding, a arguments) (Value, *Error) {
 	c.r = r
 	r.active, r.nativeArgs = c, callbackRefs{caller: a.caller, meta: a.meta, count: len(values)}
 	defer func() { c.r = nil; r.active = nil; r.nativeArgs = prevArgs }()
-	v, err := invokeCallback(binding.fn, c, values)
+	var v Value
+	var err error
+	if r.argvBusy {
+		v, err = r.reentrantCallback(binding.fn, c, values)
+	} else {
+		v, err = invokeCallback(binding.fn, c, values)
+	}
+	// The callback is over. A custom error's Is/As/Unwrap methods must
+	// not regain control of the VM during error translation.
+	r.active = nil
 	// A hard stop cannot be suppressed by a second result. If both
 	// errors are ordinary, prefer an explicit callback return.
 	pending := r.nativeArgs.raised
@@ -257,6 +301,16 @@ func (r *run) invokeHost(binding *nativeBinding, a arguments) (Value, *Error) {
 		r.alloc(charge)
 	}
 	return Null(), failure
+}
+
+// An autoloader or error handler can call Go before an outer method
+// binds its arguments. Save that window on the Go stack, once per host
+// callback, so its nested PHP calls can all reuse the same three slots.
+func (r *run) reentrantCallback(fn NativeFunc, c *Call, values []Value) (Value, error) {
+	saved := r.argv
+	r.argvBusy = false
+	defer func() { r.argv = saved; r.argvBusy = true }()
+	return invokeCallback(fn, c, values)
 }
 
 // Restrict panic translation to the actual host operation. Interpreter
@@ -279,6 +333,10 @@ func (r *run) hostException(err error) *Error {
 }
 
 func (r *run) translateHost(err error) (*Error, int) {
+	return translateCallback(err, r.nativeArgs.failures)
+}
+
+func translateCallback(err error, failures map[*Error]*Error) (*Error, int) {
 	// Host-defined Is, As, and Unwrap methods may themselves panic.
 	defer callbackPanic()
 	failure := hostFailure("HostError", "Go callback failed", err)
@@ -287,10 +345,10 @@ func (r *run) translateHost(err error) (*Error, int) {
 	}
 	// A PHP wrapper may have a nested public Go error. Prefer the
 	// actual outer exception returned by the current callback.
-	if len(r.nativeArgs.failures) > 0 {
+	if len(failures) > 0 {
 		var snapshot *Error
 		if errors.As(err, &snapshot) {
-			if original := r.nativeArgs.failures[snapshot]; original != nil {
+			if original := failures[snapshot]; original != nil {
 				return original, 0
 			}
 		}

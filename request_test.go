@@ -240,3 +240,93 @@ func TestExecutionSecondInjection(t *testing.T) {
 		t.Fatal("late injection")
 	}
 }
+
+func TestExecutionConcurrentSubscribers(t *testing.T) {
+	// Exercise all three timings, including the first channel read after exit.
+	program, err := php.Compile("return 9;")
+	must(t, err)
+	vm := php.New()
+	req := newRequest(t, php.RequestLimits{})
+	timeout := time.NewTimer(10 * time.Second)
+	defer timeout.Stop()
+	for i := 0; i < 300; i++ {
+		c, e := php.WithExecution(req.Context())
+		type pair struct{ start, done <-chan struct{} }
+		waits := make(chan pair, 8)
+		watch := func() {
+			a, b := e.Started(), e.Done()
+			<-a
+			<-b
+			waits <- pair{a, b}
+		}
+		if i%3 == 0 {
+			if e.Started() == e.Done() {
+				t.Fatal("aliased signals")
+			}
+			select {
+			case <-e.Started():
+				t.Fatal("premature start")
+			case <-e.Done():
+				t.Fatal("premature end")
+			default:
+			}
+		}
+		for j := 0; j < cap(waits); j++ {
+			if i%3 != 2 {
+				go watch()
+			}
+		}
+		v, err := vm.Run(c, program)
+		want(t, v, err, php.Int(9))
+		for j := 0; j < cap(waits); j++ {
+			if i%3 == 2 {
+				go watch()
+			}
+			select {
+			case w := <-waits:
+				if w.start != e.Started() || w.done != e.Done() || w.done == w.start {
+					t.Fatal("channel identity changed")
+				}
+			case <-timeout.C:
+				t.Fatal("missed close")
+			}
+		}
+		if !errors.Is(e.InjectError(context.Canceled), php.ErrNotRunning) {
+			t.Fatal("stale execution")
+		}
+	}
+}
+
+func TestExecutionRejectedThenRetried(t *testing.T) {
+	r := newRequest(t, php.RequestLimits{MaxExecutions: 2})
+	parent, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	current, handle := php.WithExecution(parent)
+	vm := php.New()
+	other := php.New()
+	must(t, vm.Bind("check_busy", func() error {
+		if _, err := other.Eval(current, "return 10;"); !errors.Is(err, php.ErrRequestBusy) {
+			return errors.New("concurrent call admitted")
+		}
+		select {
+		case <-handle.Started():
+			return errors.New("rejected call started")
+		case <-handle.Done():
+			return errors.New("rejected call completed")
+		default:
+			return nil
+		}
+	}))
+	_, err := vm.Eval(r.Context(), "check_busy();")
+	must(t, err)
+	result, err := other.Eval(current, "return 10;")
+	want(t, result, err, php.Int(10))
+	if r.Stats().Executions != 2 {
+		t.Fatal(r.Stats())
+	}
+	cause := errors.New("private timeout detail")
+	cancel(cause)
+	if !errors.Is(context.Cause(current), cause) {
+		t.Fatal(context.Cause(current))
+	}
+}

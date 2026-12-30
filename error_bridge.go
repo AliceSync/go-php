@@ -52,7 +52,7 @@ func (vm *VM) LastError() (*Error, error) {
 // both. Raise is useful for Bind callbacks with no error return.
 func (c *Call) Raise(cause error) error {
 	if !c.valid() {
-		return errExpired
+		return ErrCallExpired
 	}
 	if cause == nil {
 		return ErrNilError
@@ -113,7 +113,7 @@ func (vm *VM) inject(open *errorRequest, cause error) error {
 // Only deliver at interpreter boundaries where it is safe to transfer
 // control to PHP. A budget poll inside a mutation is not such a boundary.
 func (r *run) deliverError() {
-	if q := r.vm.gate.Load(); q != nil && q.cause != nil {
+	if q := r.vm.gate.Load(); q != nil && q.cause != nil && r.replay == nil {
 		r.raisePending(q)
 	}
 }

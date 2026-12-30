@@ -312,7 +312,7 @@ func (r *run) resolveDeps(file *Program, defs []*classDef) *classPlan {
 				if file != nil {
 					for _, fn := range file.funcs {
 						key := lower(fn.name)
-						if r.vm.native[key] != nil || r.vm.funcs[key] != nil || builtins[key] != nil {
+						if r.vm.hasFunction(key) {
 							return nil
 						}
 					}

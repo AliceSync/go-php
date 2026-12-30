@@ -105,3 +105,54 @@ func TestGCGeneratorPopulation(t *testing.T) {
 		t.Fatal("retired generator was accepted")
 	}
 }
+
+type sessionError struct{ marker *gcMarker }
+
+func (*sessionError) Error() string { return "request marker" }
+
+//go:noinline
+func retainOnlySessionShell(t *testing.T, ch chan<- string) (*php.VM, *php.Call, *php.Execution) {
+	t.Helper()
+	vm := php.New()
+	code, e := php.Compile(`class Cache { public static $reason; }
+        function remember($error){Cache::$reason=$error;}
+        return 1;`)
+	must(t, e)
+	ctx, target := php.WithExecution(context.WithValue(ctx, gcKey{}, gcSignal(ch, "session context")))
+	var used *php.Call
+	must(t, vm.RunSession(ctx, code, func(c *php.Call, _ php.Value) error {
+		used = c
+		issue, e := c.NewThrowable(&sessionError{gcSignal(ch, "field error")})
+		if e != nil {
+			return e
+		}
+		_, e = c.Call("remember", issue)
+		return e
+	}))
+	must(t, vm.ResetForReuse())
+	return vm, used, target
+}
+
+func TestGCSessionHandles(t *testing.T) {
+	ch := make(chan string, 2)
+	vm, used, target := retainOnlySessionShell(t, ch)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	pending := map[string]bool{"session context": true, "field error": true}
+	for len(pending) > 0 {
+		runtime.GC()
+		select {
+		case label := <-ch:
+			delete(pending, label)
+		case <-deadline.C:
+			t.Fatal("retained session values", pending)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if used.Context() != nil {
+		t.Fatal("callback still active")
+	}
+	runtime.KeepAlive(target)
+	runtime.KeepAlive(vm)
+	runtime.KeepAlive(used)
+}

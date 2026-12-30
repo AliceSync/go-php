@@ -1,7 +1,5 @@
 package php
 
-import "strconv"
-
 // A single left-associated .= expression over the current key, value,
 // literal bytes or scalar columns. A guard can skip a row. An optional
 // local can hold a literal choice or an integer expression over that row.
@@ -151,7 +149,7 @@ func (p *formatLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value,
 		return false
 	}
 	r := f.r
-	n := min(int64(len(a.items))-it.n, r.steps/cost)
+	n := min(int64(len(a.items))-it.n, r.loopBudget()/cost)
 	if n < 4 {
 		return false
 	}
@@ -272,7 +270,7 @@ func (p *formatLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value,
 					if cap(line)-len(line) < 20 {
 						break outer
 					}
-					line = strconv.AppendInt(line, item.n, 10)
+					line = appendDecimal(line, item.n)
 				} else {
 					s := part.text
 					if part.kind != formatLiteral {
@@ -281,7 +279,11 @@ func (p *formatLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value,
 					if len(s) > cap(line)-len(line) {
 						break outer
 					}
-					line = append(line, s...)
+					if len(s) == 1 {
+						line = append(line, s[0])
+					} else {
+						line = append(line, s...)
+					}
 				}
 				if i != 0 {
 					charge += int64(len(line))
@@ -318,7 +320,7 @@ func (p *formatLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value,
 				}
 			}
 			commitEach(f, site, it, val, iterKey, &items[used-1], used)
-			r.step(bill)
+			r.commitLoop(bill)
 		}
 		if used != count {
 			return false

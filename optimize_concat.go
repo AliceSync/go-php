@@ -76,7 +76,7 @@ func (f *frame) concat(code []instruction) bool {
 	r := f.r
 	more := int64(len(code) - 1)
 	// Leave cancellation checkpoints and partial-limit errors in dispatch.
-	if r.steps < more || r.steps>>8 != (r.steps-more)>>8 {
+	if !r.beforeCheckpoint(more) {
 		return false
 	}
 	s := f.slots

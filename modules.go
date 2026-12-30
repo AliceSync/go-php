@@ -74,12 +74,14 @@ func WithModules(m *Modules) Option { return func(vm *VM) { vm.project = nil; vm
 // RunFile loads a named entry point from WithModules or WithFS. As with require, a
 // module that completes without an explicit return produces integer 1.
 func (vm *VM) RunFile(ctx context.Context, name string) (Value, error) {
-	return vm.execute(ctx, func(r *run) Value {
-		if !validFile(name) {
-			fail("Error", "invalid module name")
-		}
-		return r.load(nil, name, false)
-	})
+	return vm.execute(ctx, func(r *run) Value { return r.runFile(name) })
+}
+
+func (r *run) runFile(name string) Value {
+	if !validFile(name) {
+		fail("Error", "invalid module name")
+	}
+	return r.load(nil, name, false)
 }
 func (r *run) load(caller *frame, name string, once bool) Value {
 	return r.loadModule(caller, name, once, false)

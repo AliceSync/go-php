@@ -210,7 +210,7 @@ func (a *decisionArm) matches(x int64) bool {
 
 func (d *decision) run(f *frame, site *iterSite, it, dst, val, key *Value, items []Pair) bool {
 	r := f.r
-	n := min(int64(len(items))-it.n, r.steps/d.maxCost)
+	n := min(int64(len(items))-it.n, r.loopBudget()/d.maxCost)
 	if n < 4 {
 		return false
 	}
@@ -259,7 +259,7 @@ func (d *decision) run(f *frame, site *iterSite, it, dst, val, key *Value, items
 		f.slots[site.val] = last.Value
 		it.n += batch
 		n -= batch
-		r.step(charge)
+		r.commitLoop(charge)
 	}
 	return it.n == int64(len(items))
 }

@@ -3,6 +3,7 @@ package php
 import (
 	"encoding/binary"
 	"sort"
+	"strings"
 )
 
 // All lengths and integers use the standard library's varint encoding.
@@ -13,6 +14,12 @@ type imageWriter struct {
 	buf []byte
 }
 
+func (w *imageWriter) typeName(s string) {
+	if strings.Contains(s, "&") {
+		w.features |= imageIntersections
+	}
+	w.str(s)
+}
 func (w *imageWriter) room(n int) {
 	if n > MaxOpcodeSize-imageTrailer-len(w.buf) {
 		invalid("image too large")
@@ -69,7 +76,7 @@ func (w *imageWriter) class(c *classDef, depth int) {
 	w.count(len(c.members), 144)
 	for _, m := range c.members {
 		w.str(m.name)
-		w.str(m.typ)
+		w.typeName(m.typ)
 		w.str(m.access)
 		w.num(m.line)
 		w.flags(m.static, m.constant, m.final, m.abstract, m.readonly, m.enumCase, m.method != nil, m.init != nil)
@@ -85,7 +92,7 @@ func (w *imageWriter) fn(f *function, depth int) {
 	requireImage(depth < maxImageDepth, "declarations too deep")
 	w.bill(1, 320)
 	w.str(f.name)
-	w.str(f.ret)
+	w.typeName(f.ret)
 	w.num(f.line)
 	w.flags(f.strict, f.generator)
 	w.count(f.size, 32)
@@ -103,7 +110,7 @@ func (w *imageWriter) fn(f *function, depth int) {
 	w.count(len(f.params), 128)
 	for _, p := range f.params {
 		w.str(p.name)
-		w.str(p.typ)
+		w.typeName(p.typ)
 		w.num(p.slot)
 		w.flags(p.ref, p.optional, p.variadic)
 	}
@@ -173,8 +180,10 @@ func (w *imageWriter) instruction(x instruction, depth int) {
 		w.access(x.aux.(access))
 	case opIndex:
 		w.flags(x.aux == true)
-	case opUnary, opBinary, opStatic, opClassConst, opGlobal, opDefine, opCheck, opPromote:
+	case opUnary, opBinary, opStatic, opClassConst, opGlobal, opDefine, opPromote:
 		w.str(x.aux.(string))
+	case opCheck:
+		w.typeName(x.aux.(string))
 	case opSort:
 		w.str(x.aux.(*callSite).name)
 	case opCall:
@@ -236,6 +245,6 @@ func (w *imageWriter) instruction(x instruction, depth int) {
 	case opAdd, opSub, opMul, opLT, opLE:
 		// Operator text is unambiguous and is reconstructed from the opcode.
 	default:
-		requireImage(x.aux == nil && x.op <= opDeclareType, "unknown opcode data")
+		requireImage(x.aux == nil && x.op <= opPrepareUnpack, "unknown opcode data")
 	}
 }

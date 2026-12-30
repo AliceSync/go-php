@@ -12,29 +12,30 @@ type arguments struct {
 }
 
 func (r *run) hostArgs(args []Value) arguments {
-	a := arguments{values: args}
-	for _, v := range args {
+	// A synchronous host invocation borrows this run's private slice.
+	// Nested calls during class loading, error conversion or callbacks
+	// must never replace an outer call's arguments before binding.
+	var a arguments
+	if n := len(args); n != 0 {
+		if n <= len(r.argv) && !r.argvBusy {
+			r.argvBusy = true
+			a.values = r.argv[:n:n]
+			copy(a.values, args)
+		} else {
+			a.values = append([]Value(nil), args...)
+		}
+	}
+	for _, v := range a.values {
 		r.validate(v)
 		v.share()
 	}
 	return a
 }
-func (f *frame) arguments(site *callSite) arguments {
-	a := arguments{caller: f, meta: site.args}
-	if len(site.args) == 0 {
-		return a
-	}
+
+// Complex calls need a separate slice. Unpacking also expands the
+// metadata. The caller already charged for explicit arguments.
+func (f *frame) expandArgs(site *callSite, a *arguments) {
 	r := f.r
-	r.alloc(len(site.args) * 32)
-	// Non-spread arguments commonly occupy adjacent temporaries. They
-	// are read-only for the duration of the call. Host callbacks receive
-	// their own copy and cannot modify or retain a VM register.
-	if site.contiguous {
-		base := site.args[0].src
-		end := base + len(site.args)
-		a.values = f.slots[base:end:end]
-		return a
-	}
 	a.values = make([]Value, 0, len(site.args))
 	expanded := false
 	for i, arg := range site.args {
@@ -47,7 +48,7 @@ func (f *frame) arguments(site *callSite) arguments {
 			continue
 		}
 		if v.kind != KindArray {
-			fail("TypeError", "argument unpack requires array")
+			v = r.prepareUnpack(v)
 		}
 		if !expanded {
 			a.meta = append([]callArg{}, site.args[:i]...)
@@ -58,12 +59,12 @@ func (f *frame) arguments(site *callSite) arguments {
 			m := callArg{}
 			if p.Key.kind == KindString {
 				m.name = p.Key.str()
+				m.emptyName = m.name == ""
 			}
 			a.meta = append(a.meta, m)
 			a.values = append(a.values, p.Value.read().share())
 		}
 	}
-	return a
 }
 func (a arguments) ref(i int) *place {
 	if a.caller == nil || i >= len(a.meta) || a.meta[i].ref == nil {
@@ -71,6 +72,8 @@ func (a arguments) ref(i int) *place {
 	}
 	return a.meta[i].ref
 }
+func (m callArg) named() bool        { return m.name != "" || m.emptyName }
+func (a arguments) named(i int) bool { return i < len(a.meta) && a.meta[i].named() }
 func (a arguments) name(i int) string {
 	if i < len(a.meta) {
 		return a.meta[i].name
@@ -111,7 +114,25 @@ func (f *frame) call(site *callSite, ins *instruction, pc int) (Value, *Error) {
 			return v, nil
 		}
 	}
-	a := f.arguments(site)
+	a := arguments{caller: f, meta: site.args}
+	if n := len(site.args); n > 0 {
+		r.alloc(n * 32)
+		if site.contiguous {
+			// Borrow a read-only register window for the duration of
+			// the call. Host callbacks receive a separate copy.
+			base := site.args[0].src
+			a.values = f.slots[base : base+n : base+n]
+		} else if site.gather && !r.vm.noFast {
+			start := len(f.slots)
+			end := start + n
+			a.values = f.slots[start:end:end]
+			for i, arg := range site.args {
+				a.values[i] = f.slots[arg.src]
+			}
+		} else {
+			f.expandArgs(site, &a)
+		}
+	}
 	name := site.name
 	if site.dynamic >= 0 {
 		name = r.text(f.slots[site.dynamic])
@@ -168,9 +189,8 @@ func (r *run) named(name string, a arguments, f *frame) (Value, *Error) {
 }
 func (r *run) builtinOrHost(name string, a arguments) Value {
 	for _, m := range a.meta {
-		if m.name != "" {
-			a = autoloadNamed(name, a)
-			break
+		if m.named() {
+			return r.namedBuiltin(name, a)
 		}
 	}
 	if fn := r.vm.native[name]; fn != nil {
@@ -293,6 +313,18 @@ func (r *run) staticCall(v Value, raw, name string, a arguments, f *frame) (Valu
 	}
 	return r.invokePHP(m.method, sc, a, f, false)
 }
+
+// Function strings are literal, independent of the caller's namespace.
+// This lookup must never invoke an autoloader or resolve a class method.
+func (r *run) functionExists(raw string) bool {
+	if len(raw) > 1024 {
+		// Go bindings may exceed the source identifier limit. Keep
+		// folding bounded by the string allocation and polling policy.
+		return r.vm.hasFunction(r.asciiCase(Null(), raw, false).str())
+	}
+	return r.vm.hasFunction(lower(raw))
+}
+
 func (r *run) callable(v Value) bool {
 	switch v.kind {
 	case KindClosure:
@@ -301,7 +333,6 @@ func (r *run) callable(v Value) bool {
 		return v.obj().class.method("__invoke") != nil
 	case KindString:
 		raw := strings.TrimPrefix(v.str(), "\\")
-		n := lower(raw)
 		if c, m, ok := strings.Cut(raw, "::"); ok {
 			m = lower(m)
 			key := lower(c)
@@ -318,7 +349,7 @@ func (r *run) callable(v Value) bool {
 			fn := cl.method(m)
 			return fn != nil && !fn.abstract && fn.static && fn.access == "public"
 		}
-		return r.vm.funcs[n] != nil || r.vm.native[n] != nil || builtins[n] != nil
+		return r.functionExists(raw)
 	case KindArray:
 		if v.Len() != 2 {
 			return false
@@ -343,16 +374,18 @@ func (r *run) callable(v Value) bool {
 func (r *run) callValue(v Value, a arguments, f *frame) Value {
 	return mustResult(r.indirect(v, a, f))
 }
+func (r *run) indirectName(name string, a arguments, f *frame) (Value, *Error) {
+	raw := strings.TrimPrefix(name, "\\")
+	if c, m, ok := strings.Cut(raw, "::"); ok {
+		return r.staticCall(String(c), lower(m), "", a, f)
+	}
+	return r.named(lower(raw), a, f)
+}
+
 func (r *run) indirect(v Value, a arguments, f *frame) (Value, *Error) {
 	switch v.kind {
 	case KindString:
-		raw := strings.TrimPrefix(v.str(), "\\")
-		n := lower(raw)
-		if c, m, ok := strings.Cut(raw, "::"); ok {
-			m = lower(m)
-			return r.staticCall(String(c), m, "", a, f)
-		}
-		return r.named(n, a, f)
+		return r.indirectName(v.str(), a, f)
 	case KindClosure:
 		cl := v.data.(*closure)
 		if !cl.target.IsNull() {
@@ -398,7 +431,7 @@ func (f *frame) bindArgs(a arguments) {
 	if (f.fn.positional || f.fn.directRefs) && len(params) == len(a.values) && !f.r.vm.noFast {
 		plain := true
 		for i := range a.meta {
-			if a.meta[i].name != "" {
+			if a.meta[i].named() {
 				plain = false
 				break
 			}
@@ -431,7 +464,7 @@ func (f *frame) bindArgs(a arguments) {
 	for i, v := range a.values {
 		idx := i
 		name := a.name(i)
-		if name != "" {
+		if a.named(i) {
 			named = true
 			idx = n
 			if f.fn.paramIndex != nil {
@@ -454,8 +487,8 @@ func (f *frame) bindArgs(a arguments) {
 				if len(variadic.items) >= f.r.vm.limits.MaxArray {
 					limit("variadic arguments exceed array size")
 				}
-				if name != "" {
-					k := key{text: true, s: name}
+				if a.named(i) {
+					k := stringKey(name)
 					if _, ok := variadic.find(k); ok {
 						fail("Error", "duplicate named argument")
 					}
@@ -463,7 +496,7 @@ func (f *frame) bindArgs(a arguments) {
 				} else {
 					variadic.append(v.share())
 				}
-			} else if name != "" {
+			} else if a.named(i) {
 				fail("Error", "unknown named argument $%s", name)
 			}
 			continue

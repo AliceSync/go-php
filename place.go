@@ -111,7 +111,7 @@ type address struct {
 	setter   *object
 	name     string
 	p        *Value
-	typ      string
+	typed    *field
 	strIndex int
 	isString bool
 }
@@ -121,7 +121,7 @@ type address struct {
 func (f *frame) addressOf(l *place, unset bool) address {
 	r := f.r
 	p := f.slots[l.base].target()
-	var typ string
+	var typed *field
 	for i, a := range l.path {
 		last := i == len(l.path)-1
 		switch a.op {
@@ -135,8 +135,8 @@ func (f *frame) addressOf(l *place, unset bool) address {
 				}
 				return address{p: p, isString: true, strIndex: offset(f.slots[a.key], p.Len(), false)}
 			}
-			if (p.kind == KindNull || p.kind == kindUndefined || p.kind == KindBool && p.n == 0) && typ != "" && !matchesArray(typ) {
-				fail("TypeError", "cannot use %s as array", typ)
+			if (p.kind == KindNull || p.kind == kindUndefined || p.kind == KindBool && p.n == 0) && typed != nil && !matchesArray(typed.typ) {
+				fail("TypeError", "cannot use %s as array", typed.typ)
 			}
 			arr := r.writable(p)
 			j := len(arr.items)
@@ -174,12 +174,12 @@ func (f *frame) addressOf(l *place, unset bool) address {
 			if !last {
 				p = p.target()
 			}
-			typ = ""
+			typed = nil
 		case "static":
 			if last && unset {
 				fail("Error", "cannot unset a static property")
 			}
-			p, typ = r.staticAddress(p.read(), a.name, f)
+			p, typed = r.staticAddress(p.read(), a.name, f)
 		default:
 			obj := p.read()
 			name := f.memberName(a)
@@ -204,13 +204,13 @@ func (f *frame) addressOf(l *place, unset bool) address {
 					fail("Error", "cannot modify readonly property %s", name)
 				}
 			}
-			p, typ = r.propertyAddress(o, name, f)
+			p, typed = r.propertyAddress(o, name, f)
 			if !last {
 				p = p.target()
 			}
 		}
 	}
-	return address{p: p, typ: typ}
+	return address{p: p, typed: typed}
 }
 func matchesArray(typ string) bool {
 	for _, t := range strings.Split(lower(typ), "|") {
@@ -267,8 +267,8 @@ func (f *frame) write(l *place, v Value) {
 		*a.p = String(string(buf))
 		return
 	}
-	if a.typ != "" {
-		v = f.r.coerce(v, a.typ, f.fn.strict, f)
+	if a.typed != nil {
+		v = f.r.coerceField(v, a.typed, f.fn.strict)
 	}
 	*a.p.target() = v
 }
@@ -280,7 +280,7 @@ func (f *frame) ref(l *place) Value {
 		return reference(&f.slots[l.base])
 	}
 	a := f.addressOf(l, false)
-	if a.setter != nil || a.isString || a.typ != "" {
+	if a.setter != nil || a.isString || a.typed != nil {
 		fail("Error", "reference to string offset or typed property unsupported")
 	}
 	return reference(a.p)

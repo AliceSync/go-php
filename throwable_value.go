@@ -17,7 +17,7 @@ func (vm *VM) NewThrowable(ctx context.Context, cause error) (Value, error) {
 // budget. A hard stop aborts the execution even if the callback ignores it.
 func (c *Call) NewThrowable(cause error) (Value, error) {
 	if !c.valid() {
-		return Null(), errExpired
+		return Null(), ErrCallExpired
 	}
 	if cause == nil {
 		return Null(), ErrNilError
@@ -89,22 +89,22 @@ func (vm *VM) ThrowInto(ctx context.Context, gen Value, cause error) (key, value
 		return Null(), Null(), false, ErrNilError
 	}
 	_, err = vm.execute(ctx, func(r *run) Value {
-		g := r.generator(gen)
-		if g.status != genPaused {
-			fail("Error", "ThrowInto requires a paused generator")
-		}
-		e := r.hostException(cause)
-		if e.fatal() {
-			panic(e)
-		}
-		r.resume(g, Null(), e, false)
-		if g.status == genPaused {
-			key, value, ok = g.key.share(), g.value.share(), true
-		}
+		key, value, ok = r.next(gen, cause)
 		return Null()
 	})
 	if err != nil {
 		return Null(), Null(), false, err
 	}
 	return
+}
+
+// ThrowInto delivers a Go error to a paused generator within this callback.
+func (c *Call) ThrowInto(gen Value, cause error) (key, value Value, ok bool, err error) {
+	if !c.valid() {
+		return Null(), Null(), false, ErrCallExpired
+	}
+	if cause == nil {
+		return Null(), Null(), false, ErrNilError
+	}
+	return c.advance(gen, cause)
 }

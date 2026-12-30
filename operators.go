@@ -137,7 +137,7 @@ func (r *run) compare(a, b Value, strict bool, depth int) int {
 			for _, slot := range x.order {
 				r.step(1)
 				u, v := slot.cell, y.slot(slot.name)
-				if v == nil {
+				if v == nil || (u.kind == kindUndefined) != (v.kind == kindUndefined) {
 					return 1
 				}
 				if c := r.compare(u.read(), v.read(), false, depth+1); c != 0 {

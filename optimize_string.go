@@ -81,7 +81,7 @@ func (q *stringLoop) run(r *run, dst, i *Value, n, cost int64) {
 	b.WriteString(base)
 	var pending int64
 	for k := int64(0); k < n; k++ {
-		digits := strconv.AppendInt(buf[:0], i.n, 10)
+		digits := appendDecimal(buf[:0], i.n)
 		add := fixed + len(digits)
 		if add > int(^uint(0)>>1)-b.Len() {
 			break
@@ -105,12 +105,29 @@ func (q *stringLoop) run(r *run, dst, i *Value, n, cost int64) {
 		// Keep state visible if cancellation is observed at this checkpoint.
 		if r.steps>>8 != (r.steps-pending)>>8 {
 			*dst = String(b.String())
-			r.step(pending)
+			r.commitLoop(pending)
 			pending = 0
 		}
 	}
 	if pending != 0 {
 		*dst = String(b.String())
-		r.step(pending)
+		r.commitLoop(pending)
 	}
+}
+
+// Append small nonnegative integers without an intermediate formatted
+// string. Use strconv for signs and longer values, including MinInt64.
+func appendDecimal(dst []byte, n int64) []byte {
+	u := uint64(n)
+	switch {
+	case u < 10:
+		return append(dst, '0'+byte(u))
+	case u < 100:
+		return append(dst, '0'+byte(u/10), '0'+byte(u%10))
+	case u < 1000:
+		return append(dst, '0'+byte(u/100), '0'+byte(u/10%10), '0'+byte(u%10))
+	case u < 10000:
+		return append(dst, '0'+byte(u/1000), '0'+byte(u/100%10), '0'+byte(u/10%10), '0'+byte(u%10))
+	}
+	return strconv.AppendInt(dst, n, 10)
 }

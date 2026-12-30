@@ -85,6 +85,7 @@ const (
 	opJoin
 	opInclude
 	opDeclareType
+	opPrepareUnpack
 )
 
 type instruction struct {
@@ -92,8 +93,10 @@ type instruction struct {
 	read     uint8
 	quiet    bool // derived LOAD flag, never stored in an image
 	tuple    uint8
+	moves    uint8 // adjacent foreach key/value assignments
 	concat   uint8 // local execution hint, never stored in an image
 	growFrom uint8 // preceding iterator distance for the first list append
+	reclaim  bool  // private packed assignment, or a direct foreach temporary
 	a, b, c  int
 	line     int
 	aux      any
@@ -106,6 +109,7 @@ type function struct {
 	generator       bool
 	module          bool
 	strict          bool
+	argWidth        uint8 // extra register space for short nonadjacent argument lists
 	order           *comparator
 	leaf            *intLeaf
 	record          *recordPlan
@@ -157,15 +161,17 @@ type place struct {
 	path []access
 }
 type callArg struct {
-	src    int
-	ref    *place
-	spread bool
-	name   string
+	src       int
+	ref       *place
+	spread    bool
+	emptyName bool // runtime-only, from an unpacked empty string key
+	name      string
 }
 type callSite struct {
 	genOp           uint8 // a fixed Generator call, rechecked on each receiver
 	firstClass      bool
 	contiguous      bool // argument registers can be borrowed as a window
+	gather          bool // copy nonadjacent arguments to the private frame tail
 	fallback        string
 	op, name        string
 	methodKey       string // derived ASCII-folded spelling, never serialized
@@ -263,7 +269,7 @@ func build(ctx context.Context, name, src string, html bool) (program *Program, 
 	if len(src) > maxSource {
 		limit("source exceeds 1 MiB")
 	}
-	p := parser{guard: g, tokens: lex(g, src, html, 1)}
+	p := parser{guard: g, fileName: name, tokens: lex(g, src, html, 1)}
 	g.poll()
 	body := p.file()
 	g.poll()
@@ -381,8 +387,8 @@ func (c *compiler) compileFunction(s *funcSyntax) *function {
 	for _, a := range s.params {
 		slot := sub.slot(a.name)
 		typ := a.typ
-		if typ != "" && a.def != nil && a.def.op == "lit" && a.def.val.IsNull() {
-			typ += "|null"
+		if typ != "" && typ != "mixed" && a.def != nil && a.def.op == "lit" && a.def.val.IsNull() {
+			typ = implicitNullable(typ)
 		}
 		f.params = append(f.params, parameter{a.name, typ, slot, a.ref, a.def != nil, a.variadic})
 		if a.def != nil {
@@ -416,7 +422,14 @@ func (c *compiler) compileFunction(s *funcSyntax) *function {
 			syntax(s.line, 0, "constructor cannot be a generator")
 		}
 		allowed := s.ret == ""
-		for _, t := range strings.Split(lower(s.ret), "|") {
+		// PHP 8.5 also accepts a standalone intersection containing
+		// Generator, Iterator or Traversable. Inside a union only a
+		// standalone compatible alternative counts.
+		sep := "|"
+		if !strings.Contains(s.ret, "|") {
+			sep = "&"
+		}
+		for _, t := range strings.Split(lower(s.ret), sep) {
 			switch t {
 			case "generator", "traversable", "iterator", "mixed", "object", "iterable":
 				allowed = true

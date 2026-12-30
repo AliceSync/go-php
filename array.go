@@ -19,9 +19,14 @@ type key struct {
 	text bool
 }
 
+func stringKey(s string) key { return key{s: s, i: shortText(s), text: true} }
+func (k key) textMatches(v *Value) bool {
+	return v.kind == KindString && v.n == k.i && (k.i != 0 || v.str() == k.s)
+}
+
 func (k key) value() Value {
 	if k.text {
-		return String(k.s)
+		return Value{kind: KindString, n: k.i, data: k.s}
 	}
 	return Int(k.i)
 }
@@ -30,7 +35,7 @@ func keyOf(v Value) (key, bool) {
 	case KindInt, KindBool, KindFloat:
 		return key{i: v.Int()}, true
 	case KindNull:
-		return key{text: true}, true
+		return stringKey(""), true
 	case KindString:
 		s := v.str()
 		if len(s) > 0 && len(s) <= 20 && (s == "0" || s[0] >= '1' && s[0] <= '9' || s[0] == '-' && len(s) > 1 && s[1] != '0') {
@@ -38,7 +43,7 @@ func keyOf(v Value) (key, bool) {
 				return key{i: i}, true
 			}
 		}
-		return key{s: s, text: true}, true
+		return key{s: s, i: v.n, text: true}, true
 	}
 	return key{}, false
 }
@@ -157,9 +162,18 @@ type array struct {
 	hasInt bool
 	small  bool
 	byRef  bool
-	// Go constructors already shared every child. A clone starts unmarked.
-	sharedChildren bool
+	origin arrayOrigin
 }
+
+// A clone always starts unmarked. Origin is only an eligibility hint.
+// In particular, a read still permanently disables scratch reuse.
+type arrayOrigin uint8
+
+const (
+	ordinaryArray arrayOrigin = iota
+	hostArray                 // Go constructors already shared every child
+	packedScratch             // private sort result or indexed copy at the top level
+)
 
 // A reference traversal has a live cursor, even across nested loops or
 // suspended generators. Once a deletion compacts the slice, store stable
@@ -350,11 +364,19 @@ func (a *array) resetPacked() bool {
 	if a.shared.Load() || a.id != nil || !a.packed() || cap(a.items) > 4096 {
 		return false
 	}
-	clear(a.items)
+	a.truncatePacked(len(a.items) >= 32 && plainIntegers(a))
+	return true
+}
+func (a *array) truncatePacked(integers bool) {
+	// Integer-only packed pairs have no pointers to retain. All users
+	// of spare capacity overwrite each complete pair before publishing.
+	if !integers {
+		clear(a.items)
+	}
 	a.items = a.items[:0]
+	a.origin = ordinaryArray
 	a.next = 0
 	a.hasInt = false
-	return true
 }
 func (a *array) find(k key) (int, bool) {
 	if a.extra != nil && a.extra.dense != nil {
@@ -372,7 +394,7 @@ func (a *array) find(k key) (int, bool) {
 		if k.text {
 			for i := range a.items {
 				p := &a.items[i].Key
-				if p.kind == KindString && p.str() == k.s {
+				if k.textMatches(p) {
 					return i, true
 				}
 			}
@@ -456,7 +478,7 @@ func (a *array) copyItems() *array {
 	b.items = b.items[:len(a.items)]
 	b.id, b.small, b.next, b.hasInt = a.id, a.small, a.next, a.hasInt
 	copy(b.items, a.items)
-	if !a.sharedChildren {
+	if a.origin != hostArray {
 		for i := range b.items {
 			b.items[i].Value = b.items[i].Value.copyMember()
 		}
@@ -601,7 +623,7 @@ func (s dataShape) add(v Value) dataShape {
 
 func (v Value) publish(shape dataShape) Value {
 	a := v.arr()
-	a.sharedChildren = true
+	a.origin = hostArray
 	a.shape.Store(uint64(shape))
 	return v.share()
 }
@@ -774,4 +796,54 @@ func fromContainer(x any, depth int) (Value, error) {
 		return a.publish(shape), nil
 	}
 	return Null(), fmt.Errorf("unsupported Go type %T", x)
+}
+
+// A slice of small records often repeats the same field names. Check
+// all keys before converting any child: a changed schema must still
+// report errors in sorted order. Reuse only the immutable string keys.
+func fromRecords(rows []map[string]any, depth int) (Value, error) {
+	if depth >= 64 && len(rows) != 0 {
+		return Null(), fmt.Errorf("Go value nesting exceeds 64")
+	}
+	result := makeList(len(rows))
+	var previous *array
+	shape := dataShape(1)
+	for i, row := range rows {
+		v, err := fromRecord(row, previous, depth+1)
+		if err != nil {
+			return Null(), err
+		}
+		previous = v.arr()
+		shape = shape.add(v)
+		result.arr().items[i] = Pair{Int(int64(i)), v}
+	}
+	return result.publish(shape), nil
+}
+
+func fromRecord(row map[string]any, prev *array, depth int) (Value, error) {
+	if prev == nil || prev.hasInt || len(row) != len(prev.items) || len(row) > smallMapLimit {
+		return fromStringMap(row, depth)
+	}
+	var fields [smallMapLimit]any
+	for i := range prev.items {
+		v, ok := row[prev.items[i].Key.str()]
+		if !ok {
+			return fromStringMap(row, depth)
+		}
+		fields[i] = v
+	}
+	result := makeArray(len(row))
+	a := result.arr()
+	a.small = len(row) > 0
+	a.items = a.items[:len(row)]
+	shape := dataShape(1)
+	for i, x := range fields[:len(row)] {
+		v, err := fromGo(x, depth+1)
+		if err != nil {
+			return Null(), err
+		}
+		shape = shape.add(v)
+		a.items[i] = Pair{prev.items[i].Key, v}
+	}
+	return result.publish(shape), nil
 }

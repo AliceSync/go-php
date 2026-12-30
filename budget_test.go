@@ -180,3 +180,73 @@ func TestSpecializedCallbackReentry(t *testing.T) {
 	v, e := vm.Eval(ctx, `return outer();`)
 	want(t, v, e, php.Int(2))
 }
+
+func TestTextCancellation(t *testing.T) {
+	repeated := php.String(strings.Repeat("abc🙂", 1<<16))
+	quoted := php.String(`"` + repeated.String() + `"`)
+	for _, tc := range []struct {
+		name string
+		args []php.Value
+	}{
+		{"str_contains", []php.Value{repeated, php.String("missing")}},
+		{"str_starts_with", []php.Value{repeated, repeated}},
+		{"str_ends_with", []php.Value{repeated, repeated}},
+		{"strpos", []php.Value{repeated, php.String("missing")}},
+		{"mb_strlen", []php.Value{repeated}},
+		{"mb_substr", []php.Value{repeated, php.Int(0)}},
+		{"strtoupper", []php.Value{repeated}},
+		{"strtolower", []php.Value{repeated}},
+		{"json_validate", []php.Value{quoted}},
+		{"json_validate", []php.Value{php.String(strings.Repeat(" ", 1<<19) + "0")}},
+		{"strtolower", []php.Value{php.String(strings.Repeat("a", 1<<19) + "B")}},
+		{"json_decode", []php.Value{quoted}},
+		{"json_encode", []php.Value{repeated, php.Int(512)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(ctx)
+			defer cancel()
+			cc := &checkedContext{Context: parent, cancel: cancel}
+			vm := php.New()
+			if _, err := vm.Call(cc, tc.name, tc.args...); !errors.Is(err, context.Canceled) {
+				t.Fatalf("polls %d: %v", cc.checks.Load(), err)
+			}
+			if v, e := vm.Call(ctx, "strlen", php.String("ok")); e != nil || v != php.Int(2) {
+				t.Fatal(v, e)
+			}
+		})
+	}
+}
+
+func TestLongStringWindows(t *testing.T) {
+	vm := php.New()
+	c, cancel := context.WithCancel(ctx)
+	defer cancel()
+	big := strings.Repeat("x", 1<<17)
+	miss := php.String("z" + big[1:])
+	for _, fn := range []string{"strpos", "str_contains", "str_starts_with", "str_ends_with"} {
+		v, e := vm.Call(c, fn, php.String(big+"x"), miss)
+		want(t, v, e, php.Bool(false))
+	}
+	v, e := vm.Call(c, "strtolower", php.String(big+"B"))
+	want(t, v, e, php.String(big+"b"))
+	for _, length := range []int{1, 7, 31, 32767, 32768, 32769, 64000} {
+		word := strings.Repeat("x", length-1) + "y"
+		for _, pos := range []int{0, 32760, 32767, 32768, 32769, 65535, 65536} {
+			s := strings.Repeat(".", pos) + word + strings.Repeat(".", 32768)
+			x, e := vm.Call(c, "strpos", php.String(s), php.String(word))
+			if e != nil || x != php.Int(int64(pos)) {
+				t.Fatalf("size %d offset %d: %v %v", length, pos, x, e)
+			}
+		}
+	}
+	for _, prefix := range []int{32765, 32766, 32767, 32768} {
+		for _, tail := range []string{"🙂", "🙂\xff", "\x80\x80\x80\x80"} {
+			text := php.String(strings.Repeat("a", prefix) + tail + strings.Repeat("b", 100))
+			actual, e := vm.Call(c, "json_encode", text, php.Int(512))
+			reference, refErr := vm.Call(ctx, "json_encode", text, php.Int(512))
+			if e != nil || refErr != nil || actual != reference {
+				t.Fatalf("prefix %d tail %x: %v %v", prefix, tail, e, refErr)
+			}
+		}
+	}
+}

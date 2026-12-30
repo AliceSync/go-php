@@ -2,6 +2,7 @@ package php
 
 import (
 	"math"
+	"math/bits"
 	"strings"
 )
 
@@ -60,9 +61,9 @@ type fieldPair struct {
 }
 
 type sortColumn struct {
-	hint                   int
-	kind                   Kind
-	text, numeric, general bool
+	hint                         int
+	kind                         Kind
+	text, numeric, general, long bool
 }
 
 func (c *sortColumn) prepare(row *array, k key, out *fieldPair, col int) bool {
@@ -91,6 +92,14 @@ func (c *sortColumn) prepare(row *array, k key, out *fieldPair, col int) bool {
 	if !ok {
 		c.text = true
 		c.general = c.numeric
+		if len(v.str()) > 7 {
+			c.long = true
+		} else {
+			// Big-endian bytes followed by length give exact lexical
+			// order, even for zero-padded prefixes. Flip the sign bit
+			// for signed comparison. Numeric and mixed columns bypass it.
+			out.value[col] = int64(bits.ReverseBytes64(uint64(v.n))) ^ math.MinInt64
+		}
 		return true
 	}
 	c.numeric = true
@@ -124,7 +133,7 @@ func (c *sortColumn) compareText(src []Pair, entries []fieldPair, a, b int64, co
 	return strings.Compare(x, y)
 }
 
-func (q *fieldOrder) sort(r *run, src, dst []Pair, compare func(Pair, Pair) int, cost int64) bool {
+func (q *fieldOrder) positions(r *run, src []Pair, compare func(Pair, Pair) int, cost int64) []int64 {
 	n := len(src)
 	order := r.vm.sortScratch(n)
 	entries := r.vm.orderBuf
@@ -145,7 +154,7 @@ func (q *fieldOrder) sort(r *run, src, dst []Pair, compare func(Pair, Pair) int,
 		if v.kind != KindArray || v.arr().mayHaveRefs() ||
 			!first.prepare(v.arr(), q.first.key, &entries[i], 0) ||
 			q.tie && !second.prepare(v.arr(), q.next.key, &entries[i], 1) {
-			return false
+			return nil
 		}
 		order[i] = int64(i)
 		if q.first.reverse {
@@ -155,8 +164,8 @@ func (q *fieldOrder) sort(r *run, src, dst []Pair, compare func(Pair, Pair) int,
 			entries[i].value[1] = ^entries[i].value[1]
 		}
 	}
-	words := first.text || first.general
-	more := second.text || second.general
+	words := first.long || first.general
+	more := second.long || second.general
 	warmed := false
 	stableSort(order, func(a, b int64) int {
 		if !warmed || r.steps < cost+4 {
@@ -170,17 +179,14 @@ func (q *fieldOrder) sort(r *run, src, dst []Pair, compare func(Pair, Pair) int,
 			c = cmp(entries[a].value[0], entries[b].value[0])
 		}
 		if c == 0 && q.tie {
-			r.step(cost + 4)
+			r.comparisonStep(cost + 4)
 			if more {
 				return second.compareText(src, entries, a, b, 1, q.next.reverse)
 			}
 			return cmp(entries[a].value[1], entries[b].value[1])
 		}
-		r.step(cost)
+		r.comparisonStep(cost)
 		return c
 	})
-	for i, k := range order {
-		dst[i] = src[k]
-	}
-	return true
+	return order
 }

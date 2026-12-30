@@ -62,7 +62,7 @@ func (r *run) recursive(fn *function, a arguments, f *frame) Value {
 		defer func() { r.memo = nil; clear(r.vm.memoBuf[:]) }()
 		return r.invoke(fn, scope{}, a, f, false)
 	}
-	if r.memo != fn || len(a.values) != 1 || a.values[0].kind != KindInt || a.name(0) != "" {
+	if r.memo != fn || len(a.values) != 1 || a.values[0].kind != KindInt || a.named(0) {
 		return r.invoke(fn, scope{}, a, f, false)
 	}
 	key := a.values[0].n

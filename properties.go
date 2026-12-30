@@ -47,7 +47,8 @@ func missing(o *object, name string, f *frame) bool {
 	}
 	m := propertyField(o, name, f)
 	if m != nil {
-		return !visible(m, f) || o.slot(m.storage) == nil
+		p := o.slot(m.storage)
+		return !visible(m, f) || p == nil || unsetCell(p)
 	}
 	return o.slot(name) == nil
 }
@@ -91,8 +92,8 @@ func (r *run) overload(m *field, sc scope, name string, a arguments, f *frame) V
 	r.entries(len(a.values))
 	list := makeArray(len(a.values))
 	for i, v := range a.values {
-		if k := a.name(i); k != "" {
-			list.arr().put(key{text: true, s: k}, v.share())
+		if k := a.name(i); a.named(i) {
+			list.arr().put(stringKey(k), v.share())
 		} else {
 			list.arr().append(v.share())
 		}

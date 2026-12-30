@@ -318,7 +318,7 @@ func (p *intBlock) run(f *frame, site *iterSite, it *Value) bool {
 		return false
 	}
 	r := f.r
-	n := min(int64(len(a.items))-it.n, r.steps/p.cost)
+	n := min(int64(len(a.items))-it.n, r.loopBudget()/p.cost)
 	if n < 4 {
 		return false
 	}
@@ -421,7 +421,7 @@ func (p *intBlock) run(f *frame, site *iterSite, it *Value) bool {
 			}
 		}
 		commitEach(f, site, it, cells[p.item], key, &items[count-1], count)
-		r.step(bill)
+		r.commitLoop(bill)
 		n -= count
 	}
 	return it.n == int64(len(a.items))

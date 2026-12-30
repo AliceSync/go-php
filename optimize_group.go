@@ -127,7 +127,7 @@ func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, 
 	}
 	width := min(int64(16), 256/cost)
 	for it.n < int64(len(a.items)) {
-		count := min(int64(len(a.items))-it.n, width, r.steps/cost)
+		count := min(int64(len(a.items))-it.n, width, r.loopBudget()/cost)
 		if count == 0 {
 			return false
 		}
@@ -237,7 +237,7 @@ func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, 
 				*match.level = match.choices[lastArm]
 			}
 			commitEach(f, site, it, val, iterKey, &a.items[it.n+used-1], used)
-			r.step(total)
+			r.commitLoop(total)
 		}
 		if used != count {
 			return false
@@ -252,7 +252,7 @@ func (q *groupLoop) run(f *frame, site *iterSite, it, dst, val, iterKey *Value, 
 // exit, so its key order, append cursor and error state stay observable.
 func (q *groupLoop) dense(f *frame, site *iterSite, it *Value, out *array, val, iterKey *Value, items []Pair, cost int64) bool {
 	r := f.r
-	n := min(int64(len(items))-it.n, r.steps/cost)
+	n := min(int64(len(items))-it.n, r.loopBudget()/cost)
 	if n < 8 {
 		return false
 	}
@@ -303,7 +303,7 @@ func (q *groupLoop) dense(f *frame, site *iterSite, it *Value, out *array, val, 
 		}
 		if used > 0 {
 			commitEach(f, site, it, val, iterKey, &chunk[used-1], used)
-			r.step(bill)
+			r.commitLoop(bill)
 		}
 		if used != count {
 			return false

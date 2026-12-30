@@ -2,13 +2,13 @@
 
 在 Go 进程内执行 **PHP 8 语法子集**。Go 提供函数和数据，PHP 编写规则、操作对象、排序并返回结果。只依赖 Go 标准库，无需安装 PHP 或启用 cgo。[MIT 许可](LICENSE)
 
-[六组 PHP 示例](docs/SHOWCASE.md) · [Web 示例与虚拟机池](docs/WEB.md) · [使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/CONTROL_BENCH.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
+[六组 PHP 示例](docs/SHOWCASE.md) · [Web 示例与虚拟机池](docs/WEB.md) · [使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/EMBEDDING_BENCH.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
 
 **适用范围**　适合经过审核的规则脚本。没有完整的 PHP 标准库、Composer 自动加载或 Web 请求环境。支持 SPL 自动加载。`require` 和 `include` 只访问宿主提供的模块或虚拟文件系统。运行不可信代码需要[进程隔离](SECURITY.md)。
 
 ## 快速开始
 
-在仓库根目录执行。模块声明 Go 1.22，已验证的工具链为 Go 1.27.5。
+在仓库根目录执行。模块要求 Go 1.26 或更高版本。已验证 Go 1.26.8 和 1.27.5。
 
 ```sh
 GOTOOLCHAIN=local GOPROXY=off GOWORK=off go test ./...
@@ -21,6 +21,15 @@ go run ./examples/embed
 小林 / 53
 小余 / 53
 ```
+
+## JSON、字符串与 Go 会话
+
+| 示例 | 运行方式 | 行为 |
+| --- | --- | --- |
+| [消息预览](examples/json/) | `go run ./examples/json` | 解码 JSON，把超过整数范围的编号保留为字符串，用 `mb_strlen` 和 `mb_substr` 按码点截取，使用 `JsonSerializable` 限定输出字段 |
+| [订单开票](examples/session/) | `go run ./examples/session` | Go 从池里借用一个 VM，构造 PHP 对象、调用方法，读取生成器，再归还槽位。账单合计 3,885 美分 |
+
+普通构建无需额外开关。按需用 `GOEXPERIMENT=simd go test ./...` 验证实验向量实现。收益取决于 CPU 和输入长度。[支持的编码、JSON 选项和限制](docs/TEXT_JSON.md) · [会话回调与错误处理](docs/SESSION.md) · [实测数据](docs/EMBEDDING_BENCH.md)
 
 ## 多文件项目
 
@@ -38,12 +47,13 @@ go run ./examples/project
 
 | 需求 | 接口 |
 | --- | --- |
+| 入口返回后继续调用 PHP，复用同一次执行的预算 | [`VM.RunSession`、`VM.RunFileSession`、`Pool.RunSession`](docs/SESSION.md) |
 | 跨多次调用限制步数、分配、输出、时间和执行次数 | [`php.NewRequest`](docs/REQUEST.md) |
 | 检查依赖，预热并原子切换版本 | [`Modules.Analyze`、`Modules.Prepare`、`pool.Deployments`](docs/DEPLOY.md) |
 | 统计缺键、未定义变量等问题，按需转为异常 | [`php.WithDiagnostics`](docs/DIAGNOSTICS.md) |
 | 按函数、类或文件分析，断点和单步检查 | [`php.WithProfiler`、`php.WithDebugger`](docs/INSPECT.md) |
 
-诊断、分析和调试默认关闭，启用任一项都会关闭可选优化。正常执行默认启用[自适应缓存](docs/OPTIMIZER.md#adaptive)。参见[性能与开销](docs/CONTROL_BENCH.md)和[对象、生成器差分测试](docs/DIFFERENTIAL.md)。
+诊断、分析和调试默认关闭，启用任一项都会关闭可选优化。正常执行默认启用[自适应缓存](docs/OPTIMIZER.md#adaptive)。参见[自适应缓存与诊断开销](docs/CONTROL_BENCH.md)和[对象、生成器差分测试](docs/DIFFERENTIAL.md)。
 
 ## Go 与 PHP 双向传递错误
 
@@ -76,6 +86,8 @@ go run ./examples/web
 ## 在 Go 项目中调用
 
 模块路径为 [`github.com/AliceSync/go-php`](https://github.com/AliceSync/go-php)，包名为 `php`。在已有 Go 模块中运行 `go get github.com/AliceSync/go-php@latest`。没有版本标签时，Go 可能解析到默认分支的伪版本。生产项目建议固定已审核的版本。[发布和安装验证](docs/RELEASING.md)
+
+**从 `83c7515` 升级**　先检查 [Go 绑定与新增内建函数的重名冲突](docs/TEXT_JSON.md)，构造 `pool.Probe` 时[显式写出字段名](docs/SESSION.md#失败和预热)。使用[预编译包](docs/OPCODE.md)时，先升级运行时，再重新编译和封装脚本。
 
 本地联调时，假设调用方与 `go-php/` 同级，在调用方的 `go.mod` 中加入以下两行。
 
@@ -126,23 +138,21 @@ bash scripts/test.sh offline     # 严格使用本地缓存
 
 ## 性能
 
-[本轮测试](docs/CONTROL_BENCH.md)中，深继承计价循环重复 1,000 次，启用自适应缓存后中位耗时从 132.27 µs 降至 73.16 µs。对照上一版，方法批处理配对耗时下降 8.82%，求和增加 3.65%。这些是特定工作负载下的 Go VM 测试。
+Linux amd64，Go 1.27.5，PHP 8.5.4。下表取耗时中位数，配对比按同一轮的对照耗时除以新版耗时后再取中位数。版本对照使用 `83c7515`，向量对照使用同一版源码的默认构建。
 
-此前的[多文件项目实测](docs/PROJECT_BENCH.md)中，显式引入相同的 260 个文件并调用 256 个派生类，单核每次执行及重置中位数由 `404.10 µs` 降至 `185.03 µs`。项目只准备一次。该对比衡量两种 Go VM 加载方式。
-
-下面保留[历史运行时测试](docs/RUNTIME_BENCH.md)。该轮与 `0039fb0` 在同一台机器上交替测试。配对比为逐轮旧版耗时除以新版耗时的中位数，大于 1 表示加速。[六组规则](docs/SHOWCASE.md)在池内执行时包含借还 VM、写入输入、运行脚本和重置。混跑还包含 JSON 编码和结果核对。
-
-| 负载 | 历史结果 |
+| 负载 | 实测结果 |
 | --- | --- |
-| 6 组池内规则 | 48 对样本全部加速，各组配对比为 **1.12× 至 1.49×** |
-| 4 组实例方法 | 1.45× 至 1.82×，预热后均为 0 次堆分配 |
-| 8 个工作者轮换 18 种输入 | 合计约 **66.1 万次/秒**，每次分配从 2,900 降至 1,813 字节 |
-| 64 项回归 | 49 项配对比高于 1，中位数 1.028×。`stockRange` 长测仍有回退，配对比 0.940× |
-| 4 个工作者处理进程内 HTTP 请求 | 配对比 0.985×，8 轮中有 3 轮更快 |
+| [63 项嵌入对照](docs/EMBEDDING_BENCH.md#embedding) | 57 项更快，配对比中位数 1.594×。最慢的相对表现为 `Run/Sum10K` 的 0.964× |
+| [Go 连续调用 PHP 16 次](docs/EMBEDDING_BENCH.md#sessions) | 单工作者分开借用 VM 耗时 8.67 µs，共享一次会话耗时 1.48 µs |
+| [64 KiB 混合 UTF-8 计数](docs/EMBEDDING_BENCH.md#text) | `mb_strlen` 从 25,325 ns 降至 10,668 ns。全部 91 项字符串和 JSON 用例中，SIMD 有 33 项更快，配对比中位数 0.990× |
+| [四槽池预览长消息](docs/EMBEDDING_BENCH.md#preview) | 四个工作者处理 2,048 码点的消息，默认每秒 25.7 万条，SIMD 每秒 37.4 万条。短消息没有稳定收益 |
+| [64 项回归](docs/EMBEDDING_BENCH.md#scripts) | 51 项更快，配对比中位数 1.101×。延长复测后，`replaceOutliers` 和 `bitScore` 仍比旧版慢约 6% 和 5% |
+| [50 个固定脚本](docs/EMBEDDING_BENCH.md#scripts) | 相对 PHP CLI、OPcache 和 tracing JIT，分别有 40、40、24 项更快。部分用例可以用公式合并循环 |
+| [规则、VM 与进程内 HTTP](docs/EMBEDDING_BENCH.md#runtime) | 19 项中有 9 项更快，配对比中位数 0.998× |
 
-Linux amd64，Go 1.27.5，PHP 8.5.4。单独调用已加载的函数时，六组规则的中位耗时均低于旧版，仍是关闭 OPcache 的 PHP CLI 的 **2.87 至 6.78 倍**。以上数字来自固定输入，部署前请复测自己的负载。
+单独调用六个已加载的业务函数时，Go VM 的耗时仍为关闭 OPcache 的 PHP CLI 的 **3.555 至 7.010 倍**。脚本结构、输入和宿主调用次数都会影响结果。建议用生产负载决定是否启用实验 SIMD，并按[排队延迟](docs/EMBEDDING_BENCH.md#latency)选择池大小。
 
-[实测明细、慢项和原始数据](docs/RUNTIME_BENCH.md) · [复测命令](docs/BENCHMARKING.md) · [优化条件](docs/OPTIMIZER.md)
+[实测明细、慢项和原始数据](docs/EMBEDDING_BENCH.md) · [复测命令](docs/BENCHMARKING.md) · [优化条件](docs/OPTIMIZER.md) · [多文件项目历史对照](docs/PROJECT_BENCH.md)
 
 ## 更多示例与文档
 

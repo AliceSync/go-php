@@ -86,14 +86,21 @@ func planMatch(code []instruction, start int) *literalMatch {
 	return &m
 }
 
+// At least one operand is a scalar match literal. Nonempty strings
+// up to seven bytes compare exactly by length and bytes, including NULs.
+func matchSame(a, b Value) bool {
+	return a.kind == b.kind && a.n == b.n && (a.kind != KindString || a.n != 0 || a.str() == b.str())
+}
+
 func (m *literalMatch) find(v Value) matchBranch {
 	if m.table != nil {
 		if next, ok := m.table[v]; ok {
 			return next
 		}
 	} else {
-		for _, c := range m.tests {
-			if c.key == v {
+		for i := range m.tests {
+			c := &m.tests[i]
+			if matchSame(c.key, v) {
 				return c.matchBranch
 			}
 		}
@@ -110,10 +117,9 @@ func (f *frame) dispatchMatch(pc, end int) int {
 	b := m.find(v)
 	// The first CONST has already executed. Keep polling and errors at
 	// the original instruction when the budget runs short.
-	left := f.r.steps - (b.cost - 1)
-	if left < 0 || (f.r.steps-1)>>8 != (left-1)>>8 {
+	if !f.r.beforeCheckpoint(b.cost - 1) {
 		return pc
 	}
-	f.r.steps = left
+	f.r.steps -= b.cost - 1
 	return m.arms[b.arm]
 }

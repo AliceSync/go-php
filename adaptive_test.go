@@ -152,3 +152,103 @@ func BenchmarkAdaptiveSites(b *testing.B) {
 		})
 	}
 }
+
+func TestPolymorphicGuards(t *testing.T) {
+	for _, n := range []int{1, 2, 4, 8} {
+		vm := php.New()
+		data, expected := dispatchRows(t, vm, n)
+		off := php.New(php.WithAdaptive(false))
+		plain, _ := dispatchRows(t, off, n)
+		var previous php.AdaptiveStats
+		for i := range 3 {
+			v, e := vm.Call(ctx, "dispatchRows", data)
+			want(t, v, e, expected)
+			v, e = off.Call(ctx, "dispatchRows", plain)
+			want(t, v, e, expected)
+			a, e := vm.LastStats()
+			must(t, e)
+			b, e := off.LastStats()
+			must(t, e)
+			if a != b {
+				t.Fatal(n, a, b)
+			}
+			now, e := vm.AdaptiveStats()
+			must(t, e)
+			if i > 0 && (now.Methods-previous.Methods != 1024 || now.TypeChecks-previous.TypeChecks != 1024 || now.Properties-previous.Properties != 1024 || now.Installs != previous.Installs) {
+				t.Fatal(n, previous, now)
+			}
+			previous = now
+		}
+		// A ninth class must be able to replace a stale candidate. Hooks
+		// and negative instanceof checks still go through normal dispatch.
+		row, e := vm.Eval(ctx, `class Ninth extends L5{public int $fee=7;function cost(int $n):int{return 42;}}return new Ninth;`)
+		must(t, e)
+		other, e := vm.Eval(ctx, `class NotCost {public function __get($k){throw new Exception;}}return new NotCost;`)
+		must(t, e)
+		rows := make([]php.Value, 128)
+		for i := range rows {
+			if i%2 == 0 {
+				rows[i] = row
+			} else {
+				rows[i] = other
+			}
+		}
+		v, e := vm.Call(ctx, "dispatchRows", php.List(rows...))
+		want(t, v, e, php.Int(64*49))
+		v, e = vm.Call(ctx, "dispatchRows", data)
+		want(t, v, e, expected)
+		must(t, vm.ResetForReuse())
+		stats, e := vm.AdaptiveStats()
+		if e != nil || stats != (php.AdaptiveStats{}) {
+			t.Fatal(stats, e)
+		}
+		if _, e = vm.Call(ctx, "dispatchRows", data); e == nil {
+			t.Fatal("stale row accepted")
+		}
+	}
+}
+
+// Check every possible budget cut around CONST + INSTANCEOF. In particular,
+// crossing a polling boundary must keep the same frame, location and result.
+func TestLiteralInstanceBudgets(t *testing.T) {
+	for _, src := range []string{
+		`interface Rate {} class A implements Rate {} class B extends A {} class C {}
+         $s=0;$rows=[new A,new B,new C,null];
+         for($i=0;$i<18;$i++){
+            $item=$rows[$i%4];
+            if($item instanceof Rate){$s++;}
+            if($item instanceof Unknown){$s+=100;}
+         } return $s;`,
+		`class A {
+            static function reads($x) {return $x instanceof static;}
+         }
+         class B extends A {} class C extends A {}
+         $s=0;$b=new B;
+         for($i=0;$i<12;$i++){
+             if(B::reads($b))$s++;
+             if(C::reads($b))$s+=100;
+         }
+         return $s;`,
+		`class Orphan {function read(){return $this instanceof parent;}}
+          return (new Orphan)->read();`,
+		`return (new stdClass) instanceof self;`,
+		`$s=0;$names=["stdClass","Unknown"];$obj=new stdClass;
+          for($i=0;$i<12;$i++) {
+              $n=$names[$i%2];
+              if ($obj instanceof $n) $s++;
+          }
+          return $s;`,
+	} {
+		p, e := php.Compile(src)
+		must(t, e)
+		image, e := p.MarshalBinary()
+		must(t, e)
+		loaded, e := php.LoadProgram(image)
+		must(t, e)
+		a := checkPlanBudget(t, p, nil, true)
+		b := checkPlanBudget(t, loaded, nil, true)
+		if a != b {
+			t.Fatal(src, a, b)
+		}
+	}
+}

@@ -292,7 +292,10 @@ func (q *eachLoop) run(f *frame, site *iterSite, it *Value) bool {
 	if !ok {
 		return false
 	}
-	n = min(n, r.steps/cost)
+	if !q.append && q.call == nil && q.bits == nil && t.scale == 1 && t.bias == 0 && t.mod == 0 && !r.pending() {
+		return q.reduceIntegers(f, site, it, dst, val, key, a.items, min(n, r.steps/cost))
+	}
+	n = min(n, r.loopBudget()/cost)
 	if n < 4 {
 		return false
 	}
@@ -303,6 +306,7 @@ func (q *eachLoop) run(f *frame, site *iterSite, it *Value) bool {
 			return false
 		}
 	}
+	affine := !q.append && q.bits == nil && mutation == nil && lambdaCost == 0 && t.mod == 0
 	// Commit only complete batches. On a non-int or overflow a bounded
 	// prefix may be replayed by the interpreter with no state changes.
 	for n > 0 {
@@ -317,45 +321,52 @@ func (q *eachLoop) run(f *frame, site *iterSite, it *Value) bool {
 		if cell != nil {
 			state = cell.n
 		}
-		for j := range items {
-			v := &items[j].Value
-			if v.kind != KindInt {
+		if affine {
+			sum, ok = t.sumBatch(items, sum)
+			if !ok {
 				return false
 			}
-			x := v.n
-			if q.bits != nil {
-				x = x&q.bits.keep ^ q.bits.flip
-			}
-			if lambdaCost != 0 {
-				if int64(int32(x)) != x {
+		} else {
+			for j := range items {
+				v := &items[j].Value
+				if v.kind != KindInt {
 					return false
 				}
-				var paid int64
-				x, paid = lambda.apply(x)
-				skipped += lambdaCost - paid
-			} else if mutation != nil {
-				var skip int64
-				state, skip, ok = mutation.apply(state, x)
-				if !ok {
+				x := v.n
+				if q.bits != nil {
+					x = x&q.bits.keep ^ q.bits.flip
+				}
+				if lambdaCost != 0 {
+					if int64(int32(x)) != x {
+						return false
+					}
+					var paid int64
+					x, paid = lambda.apply(x)
+					skipped += lambdaCost - paid
+				} else if mutation != nil {
+					var skip int64
+					state, skip, ok = mutation.apply(state, x)
+					if !ok {
+						return false
+					}
+					x = state
+					skipped += skip
+				} else if t.scale != 1 || t.bias != 0 || t.mod != 0 {
+					if !t.safeAt(x) {
+						return false
+					}
+					x = t.eval(x)
+				}
+				if q.append {
+					mapped[j] = x
+					continue
+				}
+				z := sum + x
+				if (sum^z)&(x^z) < 0 {
 					return false
 				}
-				x = state
-				skipped += skip
-			} else if t.scale != 1 || t.bias != 0 || t.mod != 0 {
-				if !t.safeAt(x) {
-					return false
-				}
-				x = t.eval(x)
+				sum = z
 			}
-			if q.append {
-				mapped[j] = x
-				continue
-			}
-			z := sum + x
-			if (sum^z)&(x^z) < 0 {
-				return false
-			}
-			sum = z
 		}
 		if q.append {
 			off := len(out.items)
@@ -385,9 +396,108 @@ func (q *eachLoop) run(f *frame, site *iterSite, it *Value) bool {
 			r.alloc(int(batch) * 32)
 			r.peak = max(r.peak, r.depth+1)
 		}
-		r.step(batch*cost - skipped)
+		r.commitLoop(batch*cost - skipped)
 	}
 	return it.n == int64(len(a.items))
+}
+
+// sumBatch handles x*scale+bias without a remainder or observable writes.
+// For up to 32 int32 inputs, the magnitude of every prefix is bounded
+// by 32*(2^31*2^25 + 2^25) < 2^62 before adding the initial sum. Thus
+// regrouping cannot hide an intermediate promotion to float.
+func (t transform) sumBatch(items []Pair, sum int64) (int64, bool) {
+	const limit = 1 << 25
+	if len(items) <= 32 && sum > -(1<<62) && sum < 1<<62 &&
+		t.scale >= -limit && t.scale <= limit && t.bias >= -limit && t.bias <= limit {
+		if base, ok := sumInt32(items); ok {
+			return sum + base*t.scale + int64(len(items))*t.bias, true
+		}
+	}
+	// Larger values still take the checked arithmetic path.
+	for i := range items {
+		v := &items[i].Value
+		if v.kind != KindInt || !t.safeAt(v.n) {
+			return 0, false
+		}
+		x := v.n*t.scale + t.bias
+		z := sum + x
+		if (sum^z)&(x^z) < 0 {
+			return 0, false
+		}
+		sum = z
+	}
+	return sum, true
+}
+
+func sumInt32(items []Pair) (int64, bool) {
+	var sum int64
+	for i := range items {
+		v := &items[i].Value
+		if v.kind != KindInt || int64(int32(v.n)) != v.n {
+			return 0, false
+		}
+		sum += v.n
+	}
+	return sum, true
+}
+
+// A pure integer reduction needs neither a mapping buffer nor callback
+// state. Commit batches of up to 32 entries, checking
+// every addition in order: intermediate overflow promotes to a PHP float.
+func (q *eachLoop) reduceIntegers(f *frame, site *iterSite, it, dst, val, key *Value, items []Pair, n int64) bool {
+	r := f.r
+	poll := r.mustPoll()
+	width := int64(32)
+	if poll && q.cost > 8 {
+		// A longer expression may reduce to the identity after binding.
+		width = 256 / q.cost
+	}
+	for n > 0 {
+		batch := min(n, width)
+		part := items[it.n : it.n+batch]
+		sum := dst.n
+		for i := range part {
+			v := &part[i].Value
+			if v.kind != KindInt {
+				return false
+			}
+			next := sum + v.n
+			if (sum^next)&(v.n^next) < 0 {
+				return false
+			}
+			sum = next
+		}
+		// The identity reduction contains only opcodes. A batch of
+		// at most 32 entries spans at most one periodic poll. If it
+		// stops, commit only complete entries before that instruction.
+		charge := batch * q.cost
+		if poll && !r.beforeCheckpoint(charge) && !r.probePoll(1) {
+			batch = ((r.steps - 1) & 255) / q.cost
+			if batch == 0 {
+				return false
+			}
+			part = part[:batch]
+			charge = batch * q.cost
+			sum = dst.n
+			for i := range part {
+				sum += part[i].Value.n
+			}
+			n = batch
+		}
+		last := &part[len(part)-1]
+		dst.n = sum
+		if key != nil {
+			*key = last.Key
+			f.slots[site.key] = last.Key
+		}
+		*val = last.Value
+		f.slots[site.val] = last.Value
+		it.n += batch
+		n -= batch
+		r.steps -= charge
+		r.deliverError()
+	}
+	return it.n == int64(len(items))
 }
 
 // A yield specialization is inert on its own. Only a compatible foreach
@@ -477,6 +587,84 @@ func (c caseRef) ready(r *run, f *frame) (Value, int64, bool) {
 	return item.self, item.cells[1].n, true
 }
 
+// One remainder in each period matches. The false arm omits a jump.
+// Clamp the period to this batch before computing instruction counts:
+// a PHP divisor can be MaxInt64 even for a sequence of only five items.
+type enumPeriod struct {
+	first, stride int64
+	negate        bool
+}
+
+func (t transform) enumPeriod(start, n, test int64, negate bool) enumPeriod {
+	first := n
+	if test >= 0 && test < t.mod {
+		first = test - (start+t.bias)%t.mod
+		if first < 0 {
+			first += t.mod
+		}
+	}
+	return enumPeriod{first, min(n, t.mod), negate}
+}
+
+func (p enumPeriod) hits(n int64) int64 {
+	var hits int64
+	if p.first < n {
+		hits = 1 + (n-1-p.first)/p.stride
+	}
+	if p.negate {
+		return n - hits
+	}
+	return hits
+}
+
+// Map periodic polls to generator laps, including the native charges
+// described in checkedLaps. After a prefix of ordinary laps each cycle
+// starts with one matching remainder. Only complete laps may be committed
+// on interruption. The interpreter replays the interrupted lap.
+func (p enumPeriod) checkedLaps(r *run, n, cost, hits int64) int64 {
+	if hits == 0 || hits == n {
+		return r.checkedLaps(n, cost+hits/n, true)
+	}
+	if r.steps&255 == 0 && !r.probePoll(1) {
+		return 0
+	}
+	ordinary, match := cost, cost+1
+	if p.negate {
+		ordinary, match = match, ordinary
+	}
+	prefix := p.first * ordinary
+	cycle := match + (p.stride-1)*ordinary
+	total := n*cost + hits
+	for at := 1 + ((r.steps - 1) & 255); at <= total; at += 256 {
+		off, lap, width := at-1, int64(0), ordinary
+		if off >= prefix {
+			off -= prefix
+			lap = p.first + off/cycle*p.stride
+			off %= cycle
+			if off < match {
+				width = match
+			} else {
+				off -= match
+				lap++
+			}
+		}
+		// Native resume is step 1. The branch opcode is followed by
+		// a three-step native charge, which can trigger a second poll.
+		const branch = 4
+		pos := off%width + 1
+		if pos == 1 || pos == branch+3 {
+			continue
+		}
+		if !r.probePoll(1) || pos == branch && !r.probePoll(2) {
+			return lap + off/width
+		}
+		if pos == width && at < total && !r.probePoll(1) {
+			return lap + off/width + 1
+		}
+	}
+	return n
+}
+
 // The first yield and the final resume always execute normally. The saved
 // frame stays paused at the very same yield, as if each intermediate value
 // had been sent null. No delegation, cleanup, callback, or by-ref iterator
@@ -505,12 +693,29 @@ func (y *yieldLoop) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, 
 		hi = b.n
 	}
 	cost := y.cost + q.cost
-	n := iterations(i.n+1, hi, head.op == opBranchLE, r.steps/(cost+1))
+	if r.pending() {
+		return
+	}
+	n := iterations(i.n+1, hi, head.op == opBranchLE, r.steps/cost)
 	if n < 4 {
 		return
 	}
 	t, ok := y.expr.bind(slots, i, dst, val, key)
 	if !ok || !t.safeAt(i.n+1) || !t.safeAt(i.n+n) {
+		return
+	}
+	if !y.conditional {
+		if count, ok := r.series(t, i.n+1, dst, n, cost, true); ok {
+			if count > 0 {
+				g.value = Int(t.eval(i.n + count))
+				g.commitRange(r, yield, i, it, val, key, count)
+				r.deliverError()
+			}
+			return
+		}
+	}
+	n = min(n, r.steps/(cost+1))
+	if n < 4 {
 		return
 	}
 	var test int64
@@ -527,9 +732,34 @@ func (y *yieldLoop) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, 
 				return
 			}
 		}
+		start := i.n + 1
+		if t.scale == 1 && t.mod > 0 && start+t.bias >= 0 &&
+			canSum(weights[0], weights[1], dst.n, n) {
+			p := t.enumPeriod(start, n, test, y.negate)
+			hits := p.hits(n)
+			if r.mustPoll() {
+				if done := p.checkedLaps(r, n, cost, hits); done < n {
+					if done == 0 {
+						return
+					}
+					n, hits = done, p.hits(done)
+				}
+			}
+			dst.n += hits*weights[1] + (n-hits)*weights[0]
+			g.value = obj[asInt((t.eval(i.n+n) == test) != y.negate)]
+			g.commitRange(r, yield, i, it, val, key, n)
+			r.steps -= n*cost + hits
+			r.deliverError()
+			return
+		}
 	}
+	n = min(n, r.loopBudget()/(cost+1))
+	if n < 4 {
+		return
+	}
+	width := min(int64(16), max(int64(1), 256/(cost+1)))
 	for n > 0 {
-		batch := min(n, int64(16))
+		batch := min(n, width)
 		charge := cost * batch
 		sum := dst.n
 		var last, which int64
@@ -548,24 +778,28 @@ func (y *yieldLoop) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, 
 			last = x
 		}
 		dst.n = sum
-		i.n += batch
-		it.n += batch
-		g.last += batch
-		r.peak = max(r.peak, r.depth+1)
-		g.yielded += int(batch)
-		g.key = Int(g.last)
-		if key != nil {
-			*key = g.key
-		}
 		if y.conditional {
 			g.value = obj[which]
 		} else {
 			g.value = Int(last)
 		}
-		slots[yield.a] = Null()
-		slots[yield.c] = g.value
-		*val = g.value
+		g.commitRange(r, yield, i, it, val, key, batch)
 		n -= batch
-		r.step(charge)
+		r.commitLoop(charge)
 	}
+}
+
+func (g *generator) commitRange(r *run, yield instruction, i, it, val, key *Value, n int64) {
+	i.n += n
+	it.n += n
+	g.last += n
+	r.peak = max(r.peak, r.depth+1)
+	g.yielded += int(n)
+	g.key = Int(g.last)
+	if key != nil {
+		*key = g.key
+	}
+	g.slots[yield.a] = Null()
+	g.slots[yield.c] = g.value
+	*val = g.value
 }

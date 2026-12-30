@@ -13,6 +13,11 @@ import (
 // the PHP and Go versions. It is not a Zend op_array or a native executable.
 const OpcodeVersion = 1
 
+// Feature flags live in header byte 7. Readers predating intersection
+// types require this byte to be zero, so they cannot silently interpret
+// A&B as a single class name. Images with no new types remain identical.
+const imageIntersections byte = 1
+
 // MaxOpcodeSize includes header and checksum. An independent limit applies
 // to decoded structures, so an attacker cannot force huge slice allocations
 // by setting a count in a tiny file.
@@ -60,7 +65,10 @@ func imageError(x any) error {
 	return ErrOpcode
 }
 
-type imageMeter struct{ cost int }
+type imageMeter struct {
+	cost     int
+	features byte
+}
 
 func (m *imageMeter) bill(n, unit int) {
 	if n < 0 || n > maxRecords || n > (maxImageHeap-m.cost)/unit {
@@ -105,7 +113,7 @@ func marshalImage(kind byte, p *Program, m *Modules) (out []byte, err error) {
 	requireImage(len(b) <= MaxOpcodeSize-imageTrailer, "image too large")
 	copy(b, imageMagic)
 	binary.BigEndian.PutUint16(b[4:], OpcodeVersion)
-	b[6] = kind
+	b[6], b[7] = kind, w.features
 	binary.BigEndian.PutUint32(b[8:], uint32(len(b)-imageHeader))
 	sum := sha256.Sum256(b)
 	return append(b, sum[:]...), nil
@@ -142,8 +150,8 @@ func decodeImage(ctx context.Context, b []byte, kind byte) (p *Program, m *Modul
 		g.poll()
 	}
 	requireImage(len(b) >= imageHeader+imageTrailer && len(b) <= MaxOpcodeSize, "image size")
-	requireImage(string(b[:4]) == imageMagic && b[6] == kind && b[7] == 0, "header or package type")
-	if binary.BigEndian.Uint16(b[4:]) != OpcodeVersion {
+	requireImage(string(b[:4]) == imageMagic && b[6] == kind, "header or package type")
+	if binary.BigEndian.Uint16(b[4:]) != OpcodeVersion || b[7]&^imageIntersections != 0 {
 		panic(ErrOpcodeVersion)
 	}
 	body := b[:len(b)-imageTrailer]
@@ -173,6 +181,7 @@ func decodeImage(ctx context.Context, b []byte, kind byte) (p *Program, m *Modul
 		}
 	}
 	requireImage(len(d.buf) == 0, "trailing data")
+	requireImage(d.features == b[7], "inconsistent type features")
 	// Optional, reconstructed metadata only uses remaining image budget.
 	// Skip the optimization if it would reject a previously valid package.
 	if maxImageHeap-d.cost >= classPlanReserve {

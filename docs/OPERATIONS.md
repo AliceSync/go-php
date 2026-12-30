@@ -31,11 +31,11 @@ func newSession(w io.Writer) *php.VM {
 | `MaxDepth` | 256 | PHP 调用、Go 回调、模块和生成器共用，最大 1,024 |
 | `MaxMemory` | 64 MiB | 解释器对部分数组、帧、对象、字符串等的累计分配估算。无法限制进程实际堆峰值 |
 | `MaxOutput` | 1 MiB | `echo`、`print` 和模板的累计字节，丢弃时也计费 |
-| `MaxArray` | 250,000 | 单个数组的项数、部分预分配检查及 `MapInts` 的批量长度 |
+| `MaxArray` | 250,000 | 单个数组的项数、单个 JSON 解码对象的属性数、部分预分配检查及 `MapInts` 的批量长度 |
 
 `MaxArray` 也限制预分配。数组字面量按语法中的项数检查，`$a + $b` 按两侧项数之和检查，即使有重复键也可能超限。`vm.Set` 先执行 `php.FromGo`，再检查各层数组宽度。宿主应在转换前限制输入总量，并检查 `Set` 返回的错误。
 
-默认每次顶层执行单独计量。`Run` 后另调 `Call` 会获得新的单次预算。嵌套回调、自动加载、`require`、`include` 和同一次执行中的生成器恢复共用预算。`MapInts` 整批共用一次预算。连续调用 `Next` 等入口时，可用 [`php.NewRequest`](REQUEST.md) 限制整条流的步数、计费内存、输出字节、运行时间和执行次数，另行限制业务条目数。
+默认每次顶层执行单独计量。`Run` 后另调 `Call` 会获得新的单次预算。嵌套回调、自动加载、`require`、`include` 和同一次执行中的生成器恢复共用预算。`MapInts` 整批共用一次预算。[`RunSession`](SESSION.md) 的入口和 Go 回调共用一次预算。[JSON 处理](TEXT_JSON.md)计入步骤和分配，容器嵌套另有限制。连续调用 `Next` 等入口时，可用 [`php.NewRequest`](REQUEST.md) 限制整条流的步数、计费内存、输出字节、运行时间和执行次数，另行限制业务条目数。
 
 解释器在入口固定截止时间，通过绝对时间和上下文检查取消。仅在编译或 Go 回调调用 `Call.Context()` 等需要时创建带时限的上下文，嵌套调用不延长原始期限。`Eval` 的截止时间包含编译。单独编译可用 `CompileContext` 或 `CompileFileContext`。单个源文件上限 1 MiB，词法单元最多 120,000 个，解析嵌套上限 256 层。宿主另需限定文件数、输入总量、并行编译数和回调分配。指令包限制见[格式说明](OPCODE.md#format)。
 
@@ -51,6 +51,7 @@ func newSession(w io.Writer) *php.VM {
 
 | 判断依据 | 处理 |
 | --- | --- |
+| `php.ErrNilSession`、`php.ErrCallExpired` | 必须提供会话回调，仅在回调有效期间同步使用 `*php.Call` |
 | `php.ErrRequestBusy` | 同一个请求预算已有执行正在运行，顺序调用或按并发任务另分预算 |
 | `php.ErrExecutionUsed` | 同一执行句柄已经被使用，下一次执行派生新句柄 |
 | `php.ErrDebugStop` | 调试器请求停止，同时匹配 `php.ErrAborted` |
@@ -70,6 +71,6 @@ func newSession(w io.Writer) *php.VM {
 ## 并发与换版
 
 1. 启动时编译或打开只读程序。在独立 VM 加载入口并校验业务样例，捕获重名、类依赖、模块路径和绑定错误。
-2. 每个独立请求独占一个 VM。[池](WEB.md#pool)用 `Size` 限制并行度，用 `MaxWaiting` 限制等待者数量。给每次 `Run` 传入带截止时间的上下文，处理 `pool.ErrFull`。用[完整请求](SERVICE.md)测吞吐，分别查看[排队、执行与总延迟](SHOWCASE_BENCH.md#latency)。维持槽位数不变时，增加等待者可能显著推高总延迟的 P99。
+2. 每个独立请求独占一个 VM。[池](WEB.md#pool)用 `Size` 限制并行度，用 `MaxWaiting` 限制等待者数量。给每次 `Run` 传入带截止时间的上下文，处理 `pool.ErrFull`。用[完整请求](SERVICE.md)测吞吐，分别查看[排队、执行与总延迟](EMBEDDING_BENCH.md#latency)。维持槽位数不变时，增加等待者可能显著推高总延迟的 P99。
 3. 升级时用新模块集创建新 VM。每个请求固定使用一个版本，旧请求结束后释放旧模块。新包验证失败时保留当前版本。[在线换版示例](RELOAD.md)
 4. 记录版本、错误类别、耗时和资源统计。对脚本正文、输出、路径及错误内容做脱敏。

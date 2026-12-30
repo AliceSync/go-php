@@ -1,6 +1,7 @@
 """Validate and summarize saved benchmark CSV files. No executables run."""
 from collections import Counter, defaultdict
 import csv
+import itertools
 import math
 import re
 from pathlib import Path
@@ -157,7 +158,10 @@ def check_go(folder, published):
 def paired(folder, names=None, filename='paired.csv'):
     repeat = filename in ('web-repeat.csv', 'repeat.csv')
     rounds = 24 if repeat else 6
-    if filename == 'runtime.csv':
+    scaling = filename == 'runtime-scale.csv'
+    if scaling:
+        rounds = 16
+    elif filename == 'runtime.csv':
         rounds = 8
     pairs = defaultdict(dict)
     seen = []
@@ -172,7 +176,11 @@ def paired(folder, names=None, filename='paired.csv'):
         pairs[block, job][r['version']] = float(r['ns_op'])
         seen.append((block, job, pos))
     jobs = [job for block, job in pairs if block == 1]
-    if filename == 'runtime.csv':
+    if scaling:
+        expected = [(name + '/' + mode, 4) for name in ('ShowcaseParallel', 'Quote/Pool', 'HTTPQuote')
+                    for mode in ('free', 'fixed')]
+        require(jobs == expected, 'unexpected four-worker workloads')
+    elif filename == 'runtime.csv':
         expected = [('MethodCalls/'+n, 1) for n in ('units', 'row', 'pair', 'batch')]
         expected.extend(('ShowcaseVM/'+g, 1) for g in ('ranking', 'stream', 'review', 'freight', 'build', 'stock'))
         expected.extend(('ShowcaseParallel', p) for p in (1, 2, 4, 8, 14))
@@ -344,6 +352,28 @@ def web(folder):
             print(p, name, *(median(column) for column in zip(*samples[p, name])))
 
 
+def preview(folder):
+    rows = list(read(folder / 'preview.csv'))
+    require(len(rows) == 6 * 3 * 4 * 2, 'unexpected number of preview samples')
+    samples = defaultdict(list)
+    for n, row in enumerate(rows):
+        i, left = divmod(n, 24)
+        j, left = divmod(left, 8)
+        k, pos = divmod(left, 2)
+        case = 'Preview/' + ('short', 'mixed', 'escaped')[j]
+        p = (1, 4, 8, 14)[k]
+        label = ('go', 'simd')[(i+j+k+pos) % 2]
+        ns = float(row['ns_op'])
+        size, alloc = int(row['bytes_op']), int(row['allocs_op'])
+        require((int(row['round']), row['benchmark'], int(row['procs']), int(row['position']), row['version'])
+                == (i+1, case, p, pos+1, label) and int(row['n']) > 1 and math.isfinite(ns)
+                and ns > 0 and size >= 0 and alloc >= 0, row)
+        samples[case, p, label].append((ns, size, alloc))
+    print('preview workers build ns/op B/op allocs/op')
+    for job, series in sorted(samples.items()):
+        print(*job, *(round(median(col), 1) for col in zip(*series)))
+
+
 def latency(folder):
     samples = defaultdict(list)
     expected = [(i+1, (4, 8, 16)[(i+k) % 3], (50, 100, 200)[(i+k+(j if i < 3 else -j)) % 3])
@@ -379,6 +409,156 @@ def loopback(folder):
     print(*(round(median(column), 1) for column in zip(*samples)))
 
 
+def checked_sample(row):
+    require(int(row['n']) > 0 and 0 < float(row['ns_op']) < math.inf, row)
+    if row.get('engine') == 'php':
+        require(not row['bytes_op'] and not row['allocs_op'], row)
+        return (float(row['ns_op']),)
+    result = float(row['ns_op']), int(row['bytes_op']), int(row['allocs_op'])
+    require(min(result[1:]) >= 0, row)
+    return result
+
+
+def embedding(folder):
+    labels = {
+        'Run': 'Sum10K Append1K Update1K Foreach1K Sort1K SortShuffled1K CustomSort1K CustomShuffled1K GoNative GoBind',
+        'HostControls': 'Plain Request RequestHandle Diagnostics Profile Breakpoint',
+        'LoopCheckpoints': ' '.join(f'{case}/{mode}' for case in ('sum', 'stream', 'append', 'each', 'rows')
+                                    for mode in ('plain', 'cancel', 'deadline')),
+        'TypedHost': 'Int Price Value Context ContextRead ContextValue ContextLoop',
+        'ObjectLayout': 'Mutable Readonly',
+        'Arguments': 'positional namedArgs referenceArgs callback method handleChannels',
+        'EnumSeries': 'n5 n8 n12 n16 n256 n5000 cancel256 cancel5000',
+    }
+    jobs = ['ClassState64'] + [group+'/'+name for group, names in labels.items() for name in names.split()]
+    jobs += [f'Polymorphic/classes{n}/adaptive{v}' for n in (1, 2, 4, 8) for v in ('false', 'true')]
+    expected = []
+    variants = ['independent', 'session', 'php']
+    for i in range(8):
+        order = ('current', 'before') if i % 2 == 0 else ('before', 'current')
+        for job in jobs[i:] + jobs[:i]:
+            expected.extend((i+1, job, 1, pos, v) for pos, v in enumerate(order, 1))
+        expected.append((i+1, 'Invoice', 1, 1, 'invoice'))
+        for p in (1, 4, 8):
+            order = variants[i % 3:] + variants[:i % 3]
+            expected.extend((i+1, 'PoolSession/'+name, p, pos, 'session') for pos, name in enumerate(order, 1))
+    seen, data = [], defaultdict(list)
+    for row in read(folder / 'embedding.csv'):
+        job, p, v = row['benchmark'], int(row['procs']), row['version']
+        seen.append((int(row['round']), job, p, int(row['position']), v))
+        metrics = checked_sample(row)
+        counts = row['installs_op'], row['method_hits_op']
+        if job.startswith('Polymorphic/'):
+            require(all(0 <= float(n) < math.inf for n in counts), row)
+            metrics += tuple(map(float, counts))
+        else:
+            require(counts == ('', ''), row)
+        data[job, p, v].append(metrics)
+    require(seen == expected, 'wrong embedding samples or execution order')
+    print('Embedding samples', len(seen))
+    print('job p version ns B allocs [installs method_hits] [paired_before_over_current faster_pairs]')
+    for (job, p, v), rows in data.items():
+        summary = [median(col) for col in zip(*rows)]
+        if v == 'current':
+            ratios = [a[0]/b[0] for a, b in zip(data[job, p, 'before'], rows)]
+            summary += [f'{median(ratios):.4f}', sum(x > 1 for x in ratios)]
+        print(job, p, v, *summary)
+
+
+def text_functions(folder, published, go_only=False, no_avx2=None):
+    cases = {'JSON/'+name+'/'+fn for name in (
+        'escapedunicode', 'nested', 'small', 'records', 'integers', 'scalars', 'ascii',
+        'chinese', 'escaped', 'mixed', 'messages', 'unicodebreaks', 'paragraphs', 'separators')
+             for fn in ('encode', 'decode', 'object', 'validate')}
+    cases.update(f'MBLength/{name}/{n}' for name in ('ascii', 'chinese', 'mixed', 'invalid', 'utf16be', 'utf16le')
+                 for n in (16, 1024, 65536))
+    cases.update(f'StringCase/{name}/{n}' for name in ('ascii', 'mixed', 'unchanged')
+                 for n in (24, 1024, 65536))
+    cases.update(f'MBSubstring/{name}/{part}' for name in ('ascii', 'mixed')
+                 for part in ('prefix', 'middle', 'end', 'full'))
+    text_samples(folder / 'text.csv', cases, published, go_only, no_avx2)
+
+
+def text_samples(path, cases, published, go_only=False, no_avx2=None):
+    seen, values = [], defaultdict(list)
+    configs = set()
+    for row in read(path):
+        configs.add((row.get('godebug'), row.get('simd_bytes')))
+        key = int(row['block']), row['engine']
+        if not seen or seen[-1] != key:
+            seen.append(key)
+        require(row['case'] in cases, row)
+        samples = values[row['case'], row['engine']]
+        require(len(samples)+1 == key[0], 'duplicate or missing text sample')
+        samples.append(checked_sample(row))
+    modes = [e for e in ('go', 'simd', 'php') if published or any(e == v for _, v in seen)]
+    require('go' in modes, 'missing default Go build')
+    require(len(configs) == 1, 'inconsistent CPU configuration in text samples')
+    debug, width = configs.pop()
+    if no_avx2 is not None or published:
+        require((debug is not None) == bool(no_avx2), 'unexpected CPU configuration')
+    if debug is not None or width is not None:
+        require(debug == 'cpu.avx2=off' and width in ('16', '32', '64'), 'invalid vector metadata')
+        print('GODEBUG', debug, 'SIMD bytes', width)
+        go_only = True
+    if go_only:
+        require(modes == ['go', 'simd'], 'expected default and SIMD runs')
+    orders = list(itertools.permutations(modes))
+    require(seen == [(i+1, e) for i in range(6) for e in orders[i % len(orders)]], 'unexpected text run order')
+    title = 'Single CPU preview samples' if path.name == 'preview-single.csv' else 'Text samples'
+    print(title, len(cases)*len(modes)*6)
+    print('case', *(f'{m}_ns' for m in modes), *(f'paired_go_over_{m}' for m in modes[1:]))
+    for name in sorted(cases):
+        series = [[r[0] for r in values[name, m]] for m in modes]
+        require(all(len(seq) == 6 for seq in series), 'incomplete text samples')
+        ratios = [median(a/b for a, b in zip(series[0], seq)) for seq in series[1:]]
+        print(name, *(median(seq) for seq in series), *(f'{r:.4f}' for r in ratios))
+
+
+def soak(folder):
+    seen, latest = [], {}
+    for row in read(folder / 'soak.csv'):
+        key = row['build'], row['workload']
+        calls = int(row['completed'])
+        failures = calls // 10000 * 4 if key[1] == 'json' else 0
+        seen.append((*key, calls))
+        gc = int(row['gc_cycles'])
+        require(0 < int(row['heap_objects']) <= int(row['heap_bytes']) and
+                int(row['expected_failures']) == int(row['rebuilt']) == failures and
+                (key not in latest or gc > latest[key][-1]), row)
+        latest[key] = (calls, int(row['heap_bytes']), int(row['heap_objects']), gc)
+    plans = [('json', 10000, range(1, 11)), ('web', 1000000, range(1, 11)), ('rules', 129600, range(9))]
+    require(seen == [(mode, name, i * count) for mode in ('go', 'simd')
+                     for name, count, indices in plans for i in indices], 'wrong collection samples')
+    print('build workload completed heap_bytes heap_objects gc_cycles')
+    for key, row in latest.items():
+        print(*key, *row)
+
+
+def retention(folder):
+    groups = defaultdict(list)
+    for r in read(folder / 'retention.csv'):
+        key = r['build'], r['client_mode']
+        series = groups[key]
+        i = len(series) + 1
+        require(int(r['completed']) == i * 10000 and
+                int(r['expected_failures']) == int(r['rebuilt']) == i * 4, r)
+        heap, allocated = int(r['heap_bytes']), int(r['total_alloc'])
+        gc, live = int(r['gc_cycles']), int(r['live_markers'])
+        require(0 < int(r['heap_objects']) <= heap <= allocated and int(r['goroutines']) > 0, r)
+        require(0 <= live <= 12 and gc >= 2 * i, r)
+        if series:
+            require(allocated > series[-1][1] and gc >= series[-1][2] + 2, r)
+        series.append((heap, allocated, gc, live))
+    require(set(groups) == set(itertools.product(('go', 'simd'), ('persistent', 'fresh'))),
+            'missing retention group')
+    print('build client_mode first16_bytes middle16_bytes last16_bytes live_markers')
+    for key, series in groups.items():
+        require(len(series) == 128, 'incomplete retention samples')
+        heap = [x[0] for x in series]
+        print(*key, median(heap[:16]), median(heap[56:72]), median(heap[-16:]), sum(x[3] for x in series))
+
+
 def main():
     if len(sys.argv) > 2:
         raise SystemExit('Usage: python3 -I scripts/report.py [RESULT_FOLDER]')
@@ -393,10 +573,22 @@ def main():
             require((current / file).is_file(), f'missing optimization/{file}')
         print('Runtime revision compared with 0039fb0')
         summarize(current, False, optimization=True)
+        latest = root / 'embedding'
+        for file in ('embedding.csv', 'runtime.csv', 'calls.csv', 'calls-php.csv', 'text.csv', 'soak.csv',
+                     'retention.csv', 'preview-single.csv', 'timings.csv', 'php.csv', 'go126/text.csv', 'noavx2/text.csv',
+                     'paired.csv', 'repeat.csv',
+                     'latency.csv', 'preview.csv', 'runtime-scale.csv'):
+            require((latest / file).is_file(), f'missing embedding/{file}')
+        print('Embedding revision compared with 83c7515')
+        summarize(latest, False, optimization=True, embedded=True)
+        print('Go 1.26 text comparison')
+        text_functions(latest / 'go126', False, go_only=True, no_avx2=False)
+        print('Go 1.27 text comparison with AVX2 disabled')
+        text_functions(latest / 'noavx2', False, no_avx2=True)
     print('PASS')
 
 
-def summarize(root, published, latest=False, optimization=False):
+def summarize(root, published, latest=False, optimization=False, embedded=False):
     if latest:
         for file in ('timings.csv', 'php.csv', 'paired.csv', 'web.csv', 'showcase.csv',
                      'calls.csv', 'calls-php.csv', 'web-loopback.csv', 'repeat.csv', 'latency.csv'):
@@ -404,7 +596,7 @@ def summarize(root, published, latest=False, optimization=False):
     names = None
     if published or (root / 'timings.csv').exists():
         names, times, engines = timings(root)
-        if published or latest:
+        if published or latest or embedded:
             require(len(engines) == 5, 'incomplete published comparison')
         print('Timing samples', len(times) * 15)
         print('workload', *engines)
@@ -419,7 +611,9 @@ def summarize(root, published, latest=False, optimization=False):
                 print(category, mode, f'{wins}/{len(jobs)}', fast, slow, f'{ratio:.3f}')
     elif not any((root / f).exists() for f in ('go.csv', 'paired.csv', 'pgo.csv', 'initial-timings.csv',
                                                                'web.csv', 'web-paired.csv', 'web-loopback.csv', 'web-repeat.csv', 'repeat.csv', 'showcase.csv',
-                                                               'calls.csv', 'latency.csv', 'runtime.csv')):
+                                                               'calls.csv', 'latency.csv', 'runtime.csv', 'runtime-scale.csv',
+                                                               'embedding.csv', 'text.csv', 'soak.csv',
+                                                               'retention.csv', 'preview-single.csv', 'preview.csv')):
         raise SystemExit('No supported benchmark CSV file found.')
     if published or (root / 'initial-timings.csv').exists():
         earlier, trials, options = timings(root, initial=True)
@@ -470,17 +664,47 @@ def summarize(root, published, latest=False, optimization=False):
         print('Follow-up job procs median_before_over_current faster_pairs')
         for (n, p), values in checks.items():
             print(n, p, f'{median(values):.4f}', sum(x > 1 for x in values))
-    if (root / 'runtime.csv').exists():
-        ratios = paired(root, filename='runtime.csv')
+    for file in ('runtime.csv', 'runtime-scale.csv'):
+        if not (root / file).exists():
+            continue
+        ratios = paired(root, filename=file)
         data = defaultdict(list)
-        for r in read(root / 'runtime.csv'):
+        deadlines, masks = set(), set()
+        for r in read(root / file):
+            if file == 'runtime-scale.csv':
+                if r['benchmark'].endswith('/fixed'):
+                    cpus = r['cpus']
+                    require(re.fullmatch(r'[0-9]+(?:,[0-9]+){3}', cpus) and
+                            len(set(map(int, cpus.split(',')))) == 4, r)
+                    masks.add(cpus)
+                else:
+                    require(r['cpus'] == '', r)
+            deadlines.add(r['deadline_factor'] if embedded or file == 'runtime-scale.csv'
+                          else r.get('deadline_factor', '1'))
             data[r['benchmark'], int(r['procs']), r['version']].append(
                 (float(r['ns_op']), int(r['bytes_op']), int(r['allocs_op'])))
-        print('Runtime samples', len(ratios)*16)
+        require(deadlines in ({'1'}, {'10'}), 'mismatched example deadlines')
+        if file == 'runtime-scale.csv':
+            require(len(masks) == 1, 'expected one CPU set')
+            print('Four-worker affinity comparison, fixed CPUs', masks.pop())
+        print('Runtime samples', 2*sum(map(len, ratios.values())), 'example deadline factor', deadlines.pop())
         print('job procs old_ns old_B old_allocs new_ns new_B new_allocs median_ratio faster_pairs')
         for (job, p), values in ratios.items():
             metrics = [round(median(col), 4) for v in ('before', 'current') for col in zip(*data[job, p, v])]
             print(job, p, *metrics, f'{median(values):.4f}', sum(x > 1 for x in values))
+    if (root / 'retention.csv').exists():
+        retention(root)
+    if (root / 'preview-single.csv').exists():
+        cases = {'Preview/' + name for name in ('short', 'mixed', 'escaped')}
+        text_samples(root / 'preview-single.csv', cases, True)
+    if (root / 'soak.csv').exists():
+        soak(root)
+    if (root / 'embedding.csv').exists():
+        embedding(root)
+    if (root / 'text.csv').exists():
+        text_functions(root, embedded)
+    if (root / 'preview.csv').exists():
+        preview(root)
     if (root / 'latency.csv').exists():
         latency(root)
     if (root / 'calls.csv').exists():

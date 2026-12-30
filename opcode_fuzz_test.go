@@ -19,6 +19,9 @@ func FuzzCompileImage(f *testing.F) {
 		`function g($x=2){try {yield from [1,2];}finally{echo $x;}}`,
 		`foreach ($a as &$v){if($v) break;}$x=match($v){5=>9,default=>1};`,
 		`echo $x?->name; $f=foo(...);[$a,$b]=[1,2];`,
+		`namespace App; use Lib\{Base, Mix as X, function load}; function f((Base&X)|null $x):Base&X{return $x;}`,
+		`function rows(){yield 2;yield 3;}function sum(...$xs){return $xs;}return sum(...rows(), ...[4]);`,
+		`trait Info {function what(){return fn()=>[__METHOD__,__CLASS__,__TRAIT__];}}class X {use Info;}`,
 	} {
 		f.Add(s)
 	}
@@ -62,6 +65,9 @@ func FuzzSpecializations(f *testing.F) {
 		`$s=5;foreach($items as $key=>$v){$s+=$key%4==3?$v*2+1:$v-3;}return $s;`,
 		`function score($x){if($x<25)return 4+2*($x+1);if($x%3===0)return 30;return 29-$x*9;}$s=0;foreach($items as $v)$s+=score($v);return $s;`,
 		`$a=$items;for($i=0;$i<61;++$i)$a[$i]=($a[$i]*13+$initial)%$m;return [$a,$items,$i];`,
+		`$s=$initial;foreach($items as $key=>$v){$s+=$v;}return [$s,$key,$v];`,
+		`function evalCost($x,$y,$z){return ($x-$y)*$z;}return [evalCost(3,4,5),evalCost(z:$m,x:$initial,y:$lo)];`,
+		`$a=$items;usort($a,fn($x,$y)=>$x<=>$y);$a=$items;usort($a,fn($x,$y)=>($x%7)<=>($y%7));return $a;`,
 		`function adjust($items){for($i=0;$i<55;$i++)$items[$i]=($items[$i]*5+3)%37;return $items[34];}return [adjust($items),adjust($items),$items];`,
 	} {
 		p, e := php.Compile(src)

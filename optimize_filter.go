@@ -86,7 +86,7 @@ func (q *columnTest) test(v *Value) (bool, bool) {
 	case always:
 		return v.Bool() != q.negate, v.kind < KindArray
 	case equal, notEqual:
-		return (*v == q.value) == (q.kind == equal), matchKey(*v)
+		return matchSame(*v, q.value) == (q.kind == equal), matchKey(*v)
 	default:
 		return q.kind.take(v.n, q.value.n), v.kind == KindInt
 	}

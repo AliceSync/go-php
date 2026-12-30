@@ -60,7 +60,9 @@ return [$same, array_keys($a), array_keys($b)]; // [true, [0, 8], [0, 1]]
 
 **与 PHP 的差异**
 
-- [PHP 数组展开](https://www.php.net/manual/en/language.types.array.php)也允许 `Traversable` 对象。go-php 只接受数组，`[...$generator]` 会抛出 `TypeError`。遍历生成器时，用 `$out[$k] = $v` 保留键，重复键会覆盖。用 `$out[] = $v` 可保留每次产出的值。
+- [PHP 数组展开](https://www.php.net/manual/en/language.types.array.php)在本 VM 支持数组和生成器。`[...$generator]` 逐项消费，整数键及能转换为整数键的字符串按追加顺序重排，重复字符串键覆盖原位置。需要自定键策略时用 `foreach`。不支持自定义 `Traversable`。
+- `f(...$generator)` 中的整数键提供位置参数，字符串键提供命名参数。重复名称、命名参数后出现位置参数、产出非整数且非字符串的键均会报错。生成器不能提供可写的引用形参。多个展开来源之间的重名检查可能在其他实参表达式执行后才触发，避免依赖异常前的副作用顺序。
+- 展开会占用步骤、数组容量和分配预算。已经结束的生成器不能重新展开，停在首次 `yield` 时会包含当前项。需要保留未读部分时用显式遍历。[展开实现](../spread.go) · [PHP 对照](../scripts/spread_reference_test.go)
 - `array_keys` 只接受一个参数，`count` 只统计一层数组。没有预置 `array_merge`、`array_search`、`array_map` 或 `array_filter`。[全部内建函数](COMPATIBILITY.md#builtins)
 
 <a id="iterate"></a>
@@ -117,6 +119,7 @@ string a 10
 ```
 
 - [Go 的 map 遍历顺序未指定](https://go.dev/ref/spec#For_range)。`php.FromGo` 对字符串键的 map **先按原始字符串的字节序排序，再转换键**。例如输入键为 `"2"`、`"10"`、`"08"`，得到 `["08", 10, 2]`。稳定排序遇到相等值时保留这个顺序。
+- `[]map[string]any` 按切片顺序生成记录列表。相邻记录最多 8 个字段、键集合完全相同且都保留为字符串时，复用上一行排好的键，各行的值和数组存储独立。遇到数字键、字段变化或更大的记录时逐行排序。见[批量转换测试](../array_compact_test.go)。
 - `p, ok := v.PairAt(i)` 读取从 0 开始的**遍历位置**。非数组、负数或越界返回 `false`。可按 `i < v.Len()` 顺序读取而无需分配整个切片。单项的引用和对象语义与 `Pairs()` 相同。分次读取不构成快照。
 - 以[积分排名](SHOWCASE.md)的 `ranking/ties` 为例。脚本内部的 `$scores` 排序后前两个键是字符串 `"07"` 和整数 `7`。如果把 `$scores` 直接返回给 Go，`PairAt(1)` 取得键 `7` 和该队的胜、平场次，`Lookup(php.Int(1))` 则找不到键 `1`。示例实际返回的 `table` 是 `[队伍键, 积分]` 组成的列表，位置 1 对应 `[7,6]`。
 - `v.Pairs()` 返回当前一层的有序浅拷贝，读出引用指向的值。修改返回切片不改原数组，嵌套的对象和引用仍可能共享。`php.Array(v.Pairs()...)` 从可见键重建，无法恢复已删除键留下的追加位置。后续还要追加时，直接传原来的 `php.Value` 可保留该位置。

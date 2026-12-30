@@ -20,7 +20,7 @@
 
 **回调内**　`c.Raise` 只登记一次错误，随后应尽快从回调返回。它不会中断 Go 代码。若同时返回非空错误，显式返回值优先，强制停止优先于两者。每个嵌套回调各有独立的待抛错误。`*php.Call` 只能由当前同步回调使用。回调内转换对象用 `c.NewThrowable(err)` 和 `c.ThrowableError(v)`。
 
-**运行中**　复用 VM 或池时推荐[单次执行句柄](REQUEST.md)。直接操作 VM 时，`vm.InjectError` 是唯一允许与执行并发的 VM 方法。每次只允许一条待投递错误。返回 `nil` 表示已接收，PHP 是否捕获取决于抵达检查点时所在的代码。解释器会在成功的宿主回调或输出返回后、部分循环回跳、周期检查和受保护代码段正常退出时处理投递。不能抢占阻塞的 Go 代码。批量优化路径可能到退出时才处理。
+**运行中**　复用 VM 或池时推荐[单次执行句柄](REQUEST.md)。直接操作 VM 时，`vm.InjectError` 是唯一允许与执行并发的 VM 方法。每次只允许一条待投递错误。返回 `nil` 表示已接收，PHP 是否捕获取决于抵达检查点时所在的代码。解释器会在成功的宿主回调或输出返回后、部分循环回跳、周期检查和受保护代码段正常退出时处理投递。不能抢占阻塞的 Go 代码。[部分循环](OPTIMIZER.md#取消和异常投递)在批次边界也处理投递。没有经过可投递位置时，错误可能到执行退出才返回。
 
 - 空闲、重置、快速标量调用或收尾阶段可能返回 `php.ErrNotRunning`。已有待投递错误返回 `php.ErrErrorPending`。传入 `nil` 返回 `php.ErrNilError`。`Raise` 也拒绝重复登记和空错误。
 - 错过最后一个可捕获位置时，错误会从 Go 执行入口返回。退出时已有未处理的错误优先于待投递的普通错误。进入异常处理器前若已有强制中止请求，直接终止，Go 可通过错误链读取两种原因。队列不会跨执行保留。
@@ -59,7 +59,8 @@ func roundTrip(ctx context.Context, vm *php.VM, cause error) (*php.Error, error)
 
 | 来源 | PHP 行为 | Go 端判断 |
 | --- | --- | --- |
-| `Bind`、`Register` 返回普通错误，或运行时虚拟文件读取失败 | `HostError` 继承 `RuntimeException`，消息已脱敏 | `errors.Is(err, cause)` |
+| [JSON 函数](TEXT_JSON.md) 指定 `JSON_THROW_ON_ERROR`，且未启用部分编码输出 | 处理失败抛 `JsonException`，错误码对应 `JSON_ERROR_*` | `errors.Is(err, php.ErrorKind("JsonException"))`，从 `*php.Error` 读取 `Code` |
+| `Bind`、`Register`、[`RunSession`](SESSION.md) 回调返回普通错误，或运行时虚拟文件读取失败 | `HostError` 继承 `RuntimeException`，消息已脱敏 | `errors.Is(err, cause)` |
 | `io.Writer` 返回错误或短写 | `OutputError` 继承 `RuntimeException`，消息已脱敏 | 原始错误或 `io.ErrShortWrite` |
 | 通过上述接口传入 `php.Throw(kind, message, code, cause)` | 抛出指定内建异常，消息和整数代码对脚本可见 | `errors.Is(err, php.ErrorKind(kind))`，原始 `cause` 保留 |
 | `include` 或 `require` 运行时编译失败 | 语法错误抛出 `ParseError`，继承 `CompileError` 和 `Error` | `errors.Is(err, php.ErrorKind("ParseError"))` |

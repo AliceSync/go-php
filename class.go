@@ -6,25 +6,31 @@ import (
 )
 
 type class struct {
-	enum                   *enumInfo
-	kind                   string
-	readonly, abstract     bool
-	interfaces             map[*class]bool
-	requirements           map[string]*member
-	members                []*member
-	name                   string
-	parent                 *class
-	final, throwable       bool
-	methods, props, consts map[string]*field
-	fields                 []*field
+	enum                             *enumInfo
+	kind                             string
+	readonly, abstract, inlineFields bool
+	interfaces                       map[*class]bool
+	requirements                     map[string]*member
+	members                          []*member
+	name                             string
+	parent                           *class
+	final, throwable                 bool
+	methods, props, consts           map[string]*field
+	fields                           []*field
 }
+
+// A field belongs to its immutable class, possibly shared across VMs.
+// Values, initializer guards and writable static cells live on the VM.
 type field struct {
-	ready, initializing bool
-	caseIndex           uint32 // index into the owning enum, never a session value
+	caseIndex uint32 // index into the owning enum, never a session value
 	*member
 	owner   *class
 	storage string
-	value   Value
+}
+
+type fieldState struct {
+	value               Value
+	ready, initializing bool
 }
 type object struct {
 	gen       *generator
@@ -116,8 +122,11 @@ var builtinClasses = func() map[string]*class {
 	classes["unitenum"] = unit
 	classes["backedenum"] = &class{name: "BackedEnum", kind: "interface", interfaces: map[*class]bool{unit: true}}
 	classes["stdclass"] = &class{name: "stdClass"}
+	classes["jsonserializable"] = &class{name: "JsonSerializable", kind: "interface", requirements: map[string]*member{
+		"jsonserialize": {name: "jsonSerialize", access: "public", abstract: true, method: &function{name: "jsonSerialize"}},
+	}}
 	for _, spec := range [][2]string{
-		{"Exception", ""}, {"Error", ""}, {"TypeError", "error"}, {"ArgumentCountError", "typeerror"},
+		{"Exception", ""}, {"JsonException", "exception"}, {"Error", ""}, {"TypeError", "error"}, {"ArgumentCountError", "typeerror"},
 		{"ValueError", "error"}, {"ArithmeticError", "error"}, {"DivisionByZeroError", "arithmeticerror"},
 		{"UnhandledMatchError", "error"}, {"RuntimeException", "exception"}, {"LogicException", "exception"},
 		{"InvalidArgumentException", "logicexception"}, {"OutOfBoundsException", "runtimeexception"},
@@ -219,10 +228,7 @@ func (r *run) declareClasses(defs []*classDef) {
 			if i&255 == 255 {
 				r.poll()
 			}
-			fl := &field{member: m, owner: c, storage: m.name, ready: m.init == nil}
-			if m.typ != "" && m.init == nil {
-				fl.value = Value{kind: kindUndefined}
-			}
+			fl := &field{member: m, owner: c, storage: m.name}
 			switch {
 			case m.method != nil:
 				k := lower(m.name)
@@ -256,6 +262,7 @@ func (r *run) declareClasses(defs []*classDef) {
 			fail("Error", "only enums may implement UnitEnum")
 		}
 		c.checkRequirements(r)
+		c.inlineFields = canInlineFields(c.fields)
 		table(&r.vm.classes)[n] = c
 
 	}
@@ -322,10 +329,17 @@ func (r *run) instance(v Value, name string, f *frame) bool {
 }
 func (r *run) allocate(c *class) Value {
 	r.alloc(192 + 128*len(c.fields))
+	if c.inlineFields && !r.vm.noFast {
+		return Value{kind: KindObject, data: newInlineObject(r.vm.id, c)}
+	}
 	o := newObject(r.vm.id, c, len(c.fields))
 	for _, fld := range c.fields {
-		r.initialize(fld)
-		v := fld.value.share()
+		var v Value
+		if fld.init != nil {
+			v = r.fieldValue(fld).share()
+		} else if fld.typ != "" {
+			v = Value{kind: kindUndefined}
+		}
 		if existing := o.slot(fld.storage); existing != nil {
 			*existing = v
 		} else {
@@ -404,7 +418,7 @@ func (r *run) property(v Value, name string, f *frame, quiet bool) Value {
 		key = m.storage
 	}
 	p := o.slot(key)
-	if p == nil || m != nil && !visible(m, f) {
+	if p == nil || unsetCell(p) || m != nil && !visible(m, f) {
 		if quiet && r.hasHook(o, "__isset", name) && !r.hook(o, "__isset", name, f).Bool() {
 			return Null()
 		}
@@ -425,7 +439,10 @@ func (r *run) property(v Value, name string, f *frame, quiet bool) Value {
 	}
 	if p != nil {
 		if p.kind == kindUndefined && !quiet {
-			fail("Error", "uninitialized property %s::$%s", o.class.name, name)
+			if m != nil && m.typ != "" {
+				fail("Error", "uninitialized property %s::$%s", o.class.name, name)
+			}
+			r.diagnose(DiagnosticUndefinedProperty)
 		}
 		return p.read()
 	}
@@ -434,24 +451,27 @@ func (r *run) property(v Value, name string, f *frame, quiet bool) Value {
 	}
 	return Null()
 }
-func (r *run) propertyAddress(o *object, name string, f *frame) (*Value, string) {
+func (r *run) propertyAddress(o *object, name string, f *frame) (*Value, *field) {
 	if o.class.enum != nil || o.gen != nil {
 		fail("Error", "immutable built-in property")
 	}
-	k, typ := name, ""
+	k := name
+	var typed *field
 	if len(name) > 0 && name[0] == 0 {
 		fail("Error", "invalid property name")
 	}
 	if m := propertyField(o, name, f); m != nil {
 		checkAccess(m, f)
 		k = m.storage
-		typ = m.typ
+		if m.typ != "" {
+			typed = m
+		}
 		if m.static {
 			fail("Error", "static property accessed on object")
 		}
 	}
 	if cell := o.slot(k); cell != nil {
-		return cell, typ
+		return cell, typed
 	}
 	if o.class.readonly {
 		fail("Error", "dynamic property on readonly class")
@@ -460,7 +480,7 @@ func (r *run) propertyAddress(o *object, name string, f *frame) (*Value, string)
 		r.diagnose(DiagnosticDynamicProperty)
 	}
 	r.alloc(128)
-	return o.addSlot(k, Null()), typ
+	return o.addSlot(k, Null()), typed
 }
 func (r *run) unsetProperty(o *object, name string, f *frame) {
 	if o.class.enum != nil {
@@ -470,29 +490,28 @@ func (r *run) unsetProperty(o *object, name string, f *frame) {
 		r.hook(o, "__unset", name, f)
 		return
 	}
-	k := name
 	if m := propertyField(o, name, f); m != nil {
 		checkAccess(m, f)
 		if m.readonly {
 			fail("Error", "cannot unset readonly property")
 		}
-		k = m.storage
-		if m.typ != "" {
-			o.unsetSlot(k, true)
-			return
-		}
+		o.unsetSlot(m.storage, true)
+		return
 	}
-	o.unsetSlot(k, false)
+	o.unsetSlot(name, false)
 }
-func (r *run) staticAddress(v Value, name string, f *frame) (*Value, string) {
+func (r *run) staticAddress(v Value, name string, f *frame) (*Value, *field) {
 	c := r.resolve(v, f)
 	m := c.lookup(name, false)
 	if m == nil || !m.static {
 		fail("Error", "undefined static property %s::$%s", c.name, name)
 	}
 	checkAccess(m, f)
-	r.initialize(m)
-	return &m.value, m.typ
+	p := r.fieldValue(m)
+	if m.typ == "" {
+		return p, nil
+	}
+	return p, m
 }
 func (r *run) staticValue(v Value, name string, f *frame, quiet bool) Value {
 	if quiet {
@@ -534,8 +553,7 @@ func (r *run) resolveConstant(c *class, name string, f *frame) (*Value, bool) {
 	if m.enumCase {
 		return &r.ensureEnum(m.owner).cases[m.caseIndex].self, m.access == "public"
 	}
-	r.initialize(m)
-	return &m.value, m.access == "public"
+	return r.fieldValue(m), m.access == "public"
 }
 func (r *run) text(v Value) string {
 	if v.kind < KindObject {
@@ -596,6 +614,15 @@ func (r *run) toArray(v Value) Value {
 	return a
 }
 
+// Type names on a property refer to its declaring scope, even for
+// assignments made by unrelated callers or through an inherited property.
+func (r *run) coerceField(v Value, m *field, strict bool) Value {
+	if m.typ == v.kind.String() || m.typ == "mixed" {
+		return v
+	}
+	return r.coerce(v, m.typ, strict, &frame{scope: scope{class: m.owner, called: m.owner}})
+}
+
 func (r *run) coerce(v Value, typ string, strict bool, f *frame) Value {
 	if typ == "" || typ == v.kind.String() || typ == "mixed" {
 		return v
@@ -609,21 +636,27 @@ func (r *run) coerce(v Value, typ string, strict bool, f *frame) Value {
 			return v
 		case nameIs(typ, "callable"), nameIs(typ, "iterable"), nameIs(typ, "true"), nameIs(typ, "false"), nameIs(typ, "void"):
 		default:
-			if r.instance(v, typ, f) {
+			if r.satisfies(v, typ, f) {
 				return v
 			}
 		}
 	}
-	normalized := lower(typ)
-	types := []string{normalized}
-	if strings.Contains(normalized, "|") {
-		types = strings.Split(normalized, "|")
-	}
-	for _, t := range types {
+	var allowInt, allowFloat, allowString, allowBool bool
+	for rest, more := typ, true; more; {
+		var t string
+		t, rest, more = strings.Cut(rest, "|")
 		if t == v.kind.String() || t == "mixed" {
 			return v
 		}
 		switch t {
+		case "int":
+			allowInt = true
+		case "float":
+			allowFloat = true
+		case "string":
+			allowString = true
+		case "bool":
+			allowBool = true
 		case "void":
 			if v.IsNull() {
 				return v
@@ -645,71 +678,119 @@ func (r *run) coerce(v Value, typ string, strict bool, f *frame) Value {
 				return v
 			}
 		default:
-			if r.instance(v, t, f) {
+			if r.satisfies(v, t, f) {
 				return v
 			}
 		}
 	}
-	for _, t := range types {
-		if t == "float" && v.kind == KindInt {
-			return Float(v.Float())
-		}
+	if allowFloat && v.kind == KindInt {
+		return Float(v.Float())
 	}
 	if !strict && !v.IsNull() && v.kind < KindArray {
-		for _, target := range []string{"int", "float", "string", "bool"} {
-			for _, t := range types {
-				if t != target {
-					continue
-				}
-				switch t {
-				case "string":
-					return String(v.String())
-				case "bool":
-					return Bool(v.Bool())
-				case "float", "int":
-					n := v
-					if v.kind == KindString {
-						var ok bool
-						n, ok = numeric(v.str(), false)
-						if !ok {
-							continue
-						}
-					}
-					if t == "float" {
-						return Float(n.Float())
-					}
-					if n.kind == KindFloat {
-						if n.dbl() >= 0x1p63 || n.dbl() < -0x1p63 || n.dbl() != n.dbl() {
-							continue
-						}
-						if v.kind == KindString && strings.Contains("|"+lower(typ)+"|", "|float|") {
-							return n
-						}
-					}
+		if allowInt || allowFloat {
+			n, ok := v, true
+			if v.kind == KindString {
+				n, ok = numeric(v.str(), false)
+			}
+			if ok {
+				if allowInt && n.kind != KindFloat {
 					return Int(n.Int())
 				}
+				if allowInt && !(allowFloat && v.kind == KindString) && n.dbl() >= -0x1p63 && n.dbl() < 0x1p63 {
+					return Int(n.Int())
+				}
+				if allowFloat {
+					return Float(n.Float())
+				}
 			}
+		}
+		if allowString {
+			return String(v.String())
+		}
+		if allowBool {
+			return Bool(v.Bool())
 		}
 	}
 	fail("TypeError", "expected %s, got %s", typ, fmt.Sprint(v.kind))
 	return Null()
 }
 
-// Resolve defaults on first use. This allows forward class constants while
-// keeping all cached values and circular-initializer state local to the VM.
-func (r *run) initialize(m *field) {
-	if m.ready {
-		return
+// Resolve defaults on first use. A shared inherited field has one cell per
+// session. Trait composition creates a different field for each consumer.
+// The cell must stay at a stable address across map growth and nested calls.
+func (r *run) fieldValue(m *field) *Value {
+	s := r.vm.fieldValues[m]
+	if s == nil {
+		s = r.vm.newFieldState()
+		table(&r.vm.fieldValues)[m] = s
+		if m.init == nil {
+			// Uninitialized static property. Instance properties with no
+			// initializer take the allocation-free path in allocate.
+			if m.typ != "" {
+				s.value = Value{kind: kindUndefined}
+			}
+			s.ready = true
+		}
 	}
-	if m.initializing {
+	if !s.ready {
+		r.initialize(m, s)
+	}
+	return &s.value
+}
+
+func (r *run) initialize(m *field, s *fieldState) {
+	if s.initializing {
 		fail("Error", "circular initializer for %s::%s", m.owner.name, m.name)
 	}
-	m.initializing = true
-	defer func() { m.initializing = false }()
+	s.initializing = true
+	defer func() { s.initializing = false }()
 	v := r.invoke(m.init, scope{class: m.owner, called: m.owner}, arguments{}, nil, false)
 	if m.typ != "" {
-		v = r.coerce(v, m.typ, true, nil)
+		v = r.coerceField(v, m, true)
 	}
-	m.value = v.share()
-	m.ready = true
+	s.value = v.share()
+	s.ready = true
+}
+
+// A PHP reference is promoted to a separate Value by reference(). Neither
+// that Value nor the object or array data itself is pooled here. Only blank
+// field cells are reusable, and the same cold charges apply on the next link.
+func (vm *VM) newFieldState() *fieldState {
+	if vm.cleared != nil && len(vm.cleared.fields) > 0 {
+		n := len(vm.cleared.fields)
+		s := vm.cleared.fields[n-1]
+		vm.cleared.fields[n-1] = nil
+		vm.cleared.fields = vm.cleared.fields[:n-1]
+		return s
+	}
+	return new(fieldState)
+}
+
+func (vm *VM) resetFields() {
+	if vm.cleared == nil {
+		vm.fieldValues = nil
+		return
+	}
+	maxFields := 16
+	if vm.project != nil {
+		maxFields = 256
+	}
+	if len(vm.fieldValues) > maxFields {
+		vm.cleared.fields = nil
+		vm.fieldValues = nil
+		return
+	}
+	if len(vm.fieldValues) == 0 {
+		return
+	}
+	if n := len(vm.fieldValues) + len(vm.cleared.fields); cap(vm.cleared.fields) < n {
+		free := make([]*fieldState, len(vm.cleared.fields), n)
+		copy(free, vm.cleared.fields)
+		vm.cleared.fields = free
+	}
+	for _, s := range vm.fieldValues {
+		*s = fieldState{}
+		vm.cleared.fields = append(vm.cleared.fields, s)
+	}
+	clear(vm.fieldValues)
 }

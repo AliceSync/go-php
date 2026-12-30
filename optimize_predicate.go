@@ -14,12 +14,12 @@ type predicateArm struct {
 	body, miss    int
 }
 type predicate struct {
-	src, receiver int
-	kind          testKind
-	right         opcode
-	key           key
-	name          string
-	value         Value
+	src, receiver, pc int
+	kind              testKind
+	right             opcode
+	key               key
+	name              string
+	value             Value
 }
 
 func (*predicateMatch) label() string { return "match.guards" }
@@ -31,6 +31,7 @@ func (fn *function) predicate(code []instruction, subject int, named *[128]bool)
 	if len(code) < 3 {
 		return
 	}
+	p.pc = len(fn.code) - len(code) + 1
 	x, y, z := code[0], code[1], code[2]
 	if x.op == opConst && y.op == opReadPlace && z.op == opUnary && z.aux == "!" && z.b == y.a {
 		p.src = y.aux.(*place).base
@@ -145,8 +146,15 @@ func (p *predicate) eval(f *frame) (bool, bool) {
 		if x.kind != KindArray {
 			return false, false
 		}
-		v, ok := x.arr().lookup(p.key)
-		return !v.Bool(), ok && v.kind < KindArray
+		saved := &f.r.columns[p.pc%len(f.r.columns)]
+		hint := int(*saved)
+		cell := p.key.hinted(x.arr(), &hint)
+		if cell == nil {
+			return false, false
+		}
+		*saved = uint8(hint)
+		v := cell.read()
+		return !v.Bool(), v.kind < KindArray
 	}
 	y := p.value
 	switch p.right {
@@ -165,12 +173,15 @@ func (p *predicate) eval(f *frame) (bool, bool) {
 		if v.kind != KindObject {
 			return false, false
 		}
-		o := v.obj()
-		m := propertyField(o, p.name, f)
-		if m == nil || m.static || !visible(m, f) {
-			return false, false
+		cell := f.fastPropertyCell(v, p.name, &f.fn.code[p.pc], p.pc)
+		if cell == nil {
+			o := v.obj()
+			m := propertyField(o, p.name, f)
+			if m == nil || m.static || !visible(m, f) {
+				return false, false
+			}
+			cell = o.slot(m.storage)
 		}
-		cell := o.slot(m.storage)
 		if cell == nil || cell.kind != KindInt {
 			return false, false
 		}
@@ -220,7 +231,7 @@ func (f *frame) dispatchPredicates(pc, end int) int {
 		cost++
 	}
 	r := f.r
-	if cost > r.steps || (r.steps-1)>>8 != (r.steps-cost-1)>>8 {
+	if !r.beforeCheckpoint(cost) {
 		return pc
 	}
 	r.steps -= cost

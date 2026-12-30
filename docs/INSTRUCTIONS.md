@@ -100,6 +100,7 @@
 | 61 | `JOIN` | `t00` | 拼接附带寄存器列表中的值到 A |
 | 62 | `INCLUDE` | `ttb` | 按 B 引入文件，C 选择 once，缺失时 A 为 `false` |
 | 63 | `DECLARE_TYPE` | `000` | 在顶层语句位置解析依赖并声明类型，保留此前执行的注册和引入 |
+| 64 | `PREPARE_UNPACK` | `t00` | 后面还有实参时，在计算下一项前将 A 中的生成器展开为临时数组。数组沿用快照，其他值报错 |
 
 `[row.return]`、`[foreach.record]`、`[match.guards]` 等是[可选执行计划](OPTIMIZER.md)。`[class.prelinked]` 标注已预链接的类描述。这些标记在编译或校验加载后生成，不占用指令编号，也不写入包。
 

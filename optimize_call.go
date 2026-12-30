@@ -1,5 +1,7 @@
 package php
 
+import "math"
+
 // An intLeaf describes a single, side-effect-free PHP return expression.
 // Only one positional integer, literal integer operands and direct reads of
 // initialized integer properties are eligible. No callbacks, getters or
@@ -116,9 +118,14 @@ func (r *run) fastLeaf(fn *function, a arguments, o *object, owner *class) (Valu
 	if len(a.values) != len(fn.params) || !r.warmFrame(fn) {
 		return Null(), false
 	}
+	var ordered [3]Value
 	for i := range a.meta {
-		if a.meta[i].name != "" {
-			return Null(), false
+		if a.meta[i].named() {
+			if fn.formula == nil || !fn.orderFormulaArgs(a, &ordered) {
+				return Null(), false
+			}
+			a.values = ordered[:len(a.values)]
+			break
 		}
 	}
 	// Method resolution and visibility have already succeeded. Re-read
@@ -138,20 +145,54 @@ func (r *run) fastLeaf(fn *function, a arguments, o *object, owner *class) (Valu
 		return Int(t.eval(x)), true
 	}
 	y, cost, ok := fn.scalarResult(a.values, r.steps)
-	if !ok || o != nil && cost >= r.steps&255 {
+	// Do not skip an exception-injection checkpoint inside a PHP frame.
+	if !ok || cost >= r.steps&255 {
 		return Null(), false
 	}
 	r.peak = max(r.peak, r.depth+1)
-	r.step(cost)
+	r.steps -= cost
 	return Int(y), true
 }
 
-// intFormula uses only positional integer parameters and integer literals.
+// Order a complete argument list for a proven two- or three-input
+// formula. Ordinary binding owns all arity, duplicate and name errors.
+func (fn *function) orderFormulaArgs(a arguments, out *[3]Value) bool {
+	if len(a.values) > len(out) || len(a.meta) != len(a.values) {
+		return false
+	}
+	var used [3]bool
+	named := false
+	for i, v := range a.values {
+		j := i
+		if a.meta[i].named() {
+			named = true
+			j = 0
+			for j < len(fn.params) && fn.params[j].name != a.meta[i].name {
+				j++
+			}
+			if j == len(fn.params) {
+				return false
+			}
+		} else if named {
+			return false
+		}
+		if used[j] {
+			return false
+		}
+		used[j] = true
+		out[j] = v
+	}
+	return true
+}
+
+// intFormula uses only fixed integer parameters and integer literals.
 // The compiler's register numbers must agree with the argument slice.
 // Reject any register write that could change a later argument read.
 type intFormula struct {
 	input int
 	expr  linearExpr
+	tail  operand
+	op    opcode
 }
 
 func (fn *function) planFormula() *intFormula {
@@ -182,9 +223,23 @@ func (fn *function) planFormula() *intFormula {
 		}
 	}
 	q := intFormula{input: expr[0].b}
-	if !q.expr.match(expr, q.input, code[len(code)-1].a) {
+	dst := code[len(code)-1].a
+	if q.expr.match(expr, q.input, dst) {
+		return &q
+	}
+	// A second addition or a trailing multiply cannot be folded into
+	// the linear expression. Execute it after the checked prefix, in
+	// PHP order so that an intermediate overflow promotes at its source.
+	if len(expr) < 5 {
 		return nil
 	}
+	left, load, last := expr[:len(expr)-2], expr[len(expr)-2], expr[len(expr)-1]
+	if last.a != dst || last.b == last.c || last.c != load.a ||
+		(last.op != opAdd && last.op != opSub && last.op != opMul) ||
+		!q.tail.parse(load) || !q.expr.match(left, q.input, last.b) {
+		return nil
+	}
+	q.op = last.op
 	return &q
 }
 
@@ -207,7 +262,27 @@ func (fn *function) scalarResult(args []Value, remaining int64) (int64, int64, b
 	if !ok || !t.safeAt(x) {
 		return 0, 0, false
 	}
-	return t.eval(x), cost, true
+	result := t.eval(x)
+	if q.op == 0 {
+		return result, cost, true
+	}
+	y, ok := q.tail.get(args, nil)
+	if !ok {
+		return 0, 0, false
+	}
+	var v Value
+	switch q.op {
+	case opSub:
+		if y == math.MinInt64 {
+			return 0, 0, false
+		}
+		v = addInt(result, -y)
+	case opAdd:
+		v = addInt(result, y)
+	case opMul:
+		v = mulInt(result, y)
+	}
+	return v.n, cost, v.kind == KindInt
 }
 
 type eachCall struct {

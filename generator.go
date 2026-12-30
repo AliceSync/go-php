@@ -26,6 +26,7 @@ type generator struct {
 	yielded  int
 	status   uint8
 	success  bool
+	private  bool // a fresh, unexposed generator used only as an iterator
 }
 type genFrame struct {
 	frame
@@ -74,7 +75,7 @@ func (r *run) makeGenerator(f *frame) Value {
 }
 
 // For short frames the local slots have exactly the frame's lifetime. Never
-// pool a suspended frame or keep its slots attached to the finished object.
+// pool a live frame or keep its slots attached to the finished object.
 func suspendFrame(f *frame) *genFrame {
 	n := len(f.slots)
 	vm := f.r.vm
@@ -121,7 +122,7 @@ func suspendFrame(f *frame) *genFrame {
 
 // The generator has detached from this frame and the error path has
 // finished. Clear every live slot and all links before retaining storage.
-// Suspended or failed generators are never eligible for recycling.
+// Live and failed generators are never eligible for recycling.
 func (vm *VM) recycleGenerator(saved *genFrame) {
 	if vm.noFast || cap(saved.slots) > 32 {
 		return
@@ -529,7 +530,7 @@ func (r *run) generatorMethod(g *generator, name string, a arguments) Value {
 		n = 1
 	}
 	arity(name, a, n, n)
-	if n == 1 && a.name(0) != "" && !(name == "send" && a.name(0) == "value" || name == "throw" && a.name(0) == "exception") {
+	if n == 1 && a.named(0) && !(name == "send" && a.name(0) == "value" || name == "throw" && a.name(0) == "exception") {
 		fail("Error", "unknown named argument $%s", a.name(0))
 	}
 	if name == "throw" && (a.values[0].kind != KindObject || !a.values[0].obj().class.throwable) {
@@ -584,17 +585,48 @@ func (r *run) generator(v Value) *generator {
 // to limit the wall-clock time of an entire stream.
 func (vm *VM) Next(ctx context.Context, gen Value) (key, value Value, ok bool, err error) {
 	_, err = vm.execute(ctx, func(r *run) Value {
-		g := r.generator(gen)
-		r.resume(g, Null(), nil, false)
-		if g.status == genPaused {
-			key, value, ok = g.key.share(), g.value.share(), true
-		}
+		key, value, ok = r.next(gen, nil)
 		return Null()
 	})
 	if err != nil {
 		return Null(), Null(), false, err
 	}
 	return
+}
+
+// Next advances a generator using the current callback's budget.
+func (c *Call) Next(gen Value) (key, value Value, ok bool, err error) {
+	return c.advance(gen, nil)
+}
+
+func (c *Call) advance(gen Value, cause error) (key, value Value, ok bool, err error) {
+	_, err = c.capture(func(r *run) Value {
+		key, value, ok = r.next(gen, cause)
+		return Null()
+	})
+	if err != nil {
+		return Null(), Null(), false, err
+	}
+	return
+}
+
+func (r *run) next(gen Value, cause error) (Value, Value, bool) {
+	g := r.generator(gen)
+	var injected *Error
+	if cause != nil {
+		if g.status != genPaused {
+			fail("Error", "ThrowInto requires a paused generator")
+		}
+		injected = r.hostException(cause)
+		if injected.fatal() {
+			panic(injected)
+		}
+	}
+	r.resume(g, Null(), injected, false)
+	if g.status == genPaused {
+		return g.key.share(), g.value.share(), true
+	}
+	return Null(), Null(), false
 }
 
 // CloseGenerator closes a paused generator and its active delegate, running
@@ -606,4 +638,61 @@ func (vm *VM) CloseGenerator(ctx context.Context, gen Value) error {
 		return Null()
 	})
 	return err
+}
+
+// CloseGenerator runs pending cleanup under the active callback's limits.
+func (c *Call) CloseGenerator(gen Value) error {
+	_, err := c.capture(func(r *run) Value {
+		r.resume(r.generator(gen), Null(), nil, true)
+		return Null()
+	})
+	return err
+}
+
+// Only a direct call feeding the following ITER can establish private
+// ownership. Merely seeing a generator object at ITER is not sufficient:
+// another branch, the host, or a function could return an existing handle.
+func planTemporary(call, iter, next, clear *instruction) {
+	if call.op != opCall || iter.op != opIter || iter.b != call.a || iter.a != next.b ||
+		iter.aux.(*iterSite).byRef || clear.op != opConst || clear.a != next.b || !clear.aux.(Value).IsNull() {
+		return
+	}
+	s := call.aux.(*callSite)
+	if s.op == "call" && s.dynamic < 0 && !s.firstClass {
+		call.reclaim, clear.reclaim = true, true
+	}
+}
+
+func (f *frame) temporaryIterator(producer *function, call, iter *instruction, v Value) bool {
+	if v.kind != KindObject || v.obj().gen == nil {
+		return false
+	}
+	g := v.obj().gen
+	if g.status != genNew || g.genFrame == nil || g.fn != producer {
+		return false
+	}
+	// Consume the two instructions together. The generator object never
+	// enters a PHP register. Only the iterator can observe its frame.
+	g.private = true
+	f.slots[call.a] = Null()
+	f.slots[iter.a] = Value{kind: kindIterator, data: g}
+	f.r.steps--
+	return true
+}
+
+// A break can leave a private producer suspended. Drop only the scratch
+// storage that would otherwise become unreachable at the null assignment.
+// Completion, finally, delegation, aliases and host handles retain their
+// existing paths. Do not run any PHP code while recycling.
+func (vm *VM) dropTemporary(it Value) {
+	if it.kind != kindIterator {
+		return
+	}
+	g, ok := it.data.(*generator)
+	if !ok || !g.private || g.status != genPaused || g.genFrame == nil || len(g.handlers) != 0 || g.delegating() {
+		return
+	}
+	saved := g.genFrame
+	g.status, g.genFrame = genDone, nil
+	vm.recycleGenerator(saved)
 }

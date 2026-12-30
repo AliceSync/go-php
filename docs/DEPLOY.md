@@ -52,13 +52,13 @@ func publish(ctx context.Context, d *pool.Deployments, project *php.Project, num
 ```
 
 1. 从可信发布记录读取大于零、严格递增的发布号。单独完成包认证与版本授权。`Publish` 使用 [`pool.New`](../pool/pool.go) 创建独立候选池，逐个槽位绑定函数。
-2. 每个槽位按顺序执行一次实际入口，传入同一个纯数据 `Probe.Input`，再调用必填的 `Check` 校验返回值。即使返回正确，`Report.LastError` 有值也默认拒绝。允许脚本主动降级时显式设置 `AllowCaught: true`。执行错误、校验错误或重置错误均会阻止发布。
+2. 每个槽位按顺序执行一次实际入口，传入同一个纯数据 `Probe.Input`，`Check` 和 [`Session`](SESSION.md) 必须提供且只提供一个。前者在入口结束后校验数据，后者在同一次执行中继续调用 PHP。请用带字段名的 `Probe` 字面量。即使返回正确，`Report.LastError` 有值也默认拒绝。允许脚本主动降级时显式设置 `AllowCaught: true`。执行错误、校验错误或重置错误均会阻止发布。
 3. 每次探针后照常清空 PHP 会话。默认保留可复用的空缓冲区，`DiscardBuffers` 开启时连这些缓冲区也丢弃。探针不会保留已执行声明或动态文件缓存，不计入池的 `Completed`。预热会触发已配置的性能分析、调试和诊断。仅探测选定输入，其他业务分支还需单独测试。
-4. 全部成功后一次原子交换发布。`version, report, err := d.Run(ctx, input, read)` 在排队前固定版本，进行中的请求继续使用原池。`d.Stats()` 返回当前池版本及其计数。旧池回滚后沿用原计数。
+4. 全部成功后一次原子交换发布。`d.Run(ctx, input, read)` 和 `d.RunSession(ctx, input, fn)` 返回版本、报告和错误。两者在排队前固定版本，进行中的请求继续使用原池。`d.Stats()` 返回当前池版本及其计数。旧池回滚后沿用原计数。
 
 [运行示例](../examples/runtime/main.go)将预热和用户调用分开计量。`Publish` 传入请求上下文时，每个槽位都会消耗一次执行预算。多槽位预热不要复用[一次性执行句柄](REQUEST.md)。
 
-预热会真实执行 Go 绑定、PHP 代码与观察器。应使用无副作用的测试输入，设置上下文截止时间和 VM 限制。`Bind`、`Check` 与宿主 I/O 须自行配合取消。`Bind`、`Check` 和 `read` 中的 panic 传回调用方，外部副作用不会自动撤销。不同版本使用独立且稳定的脚本来源和宿主配置，动态文件系统若会变动，回滚也无法还原已改动的外部内容。
+预热会真实执行 Go 绑定、PHP 代码与观察器。应使用无副作用的测试输入，设置上下文截止时间和 VM 限制。`Bind`、`Check`、`Session` 与宿主 I/O 须自行配合取消。`Session` 中的 panic 转为 `php.ErrAborted`。`Bind`、`Check` 和 `read` 中的 panic 传回调用方，外部副作用不会自动撤销。不同版本使用独立且稳定的脚本来源和宿主配置，动态文件系统若会变动，回滚也无法还原已改动的外部内容。
 
 ## 回滚和并发边界
 

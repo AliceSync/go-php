@@ -1,13 +1,13 @@
 # 复测与读数
 
-从仓库根目录校验[请求控制和自适应测试](CONTROL_BENCH.md)、[项目加载测试](PROJECT_BENCH.md)、[运行时测试](RUNTIME_BENCH.md)、[六组规则初版](SHOWCASE_BENCH.md)、[Web 初版](WEB_BENCH.md)与[首版报告](PERFORMANCE.md)。以下命令不执行 PHP 或测试程序。
+从仓库根目录校验[嵌入与 SIMD](EMBEDDING_BENCH.md)、[请求控制和自适应测试](CONTROL_BENCH.md)、[项目加载测试](PROJECT_BENCH.md)、[运行时测试](RUNTIME_BENCH.md)、[六组规则初版](SHOWCASE_BENCH.md)、[Web 初版](WEB_BENCH.md)与[首版报告](PERFORMANCE.md)。以下命令不执行 PHP 或测试程序。
 
 ```sh
 sha256sum -c docs/bench/source.sha256
 python3 -I scripts/report.py
 ```
 
-[源码清单](bench/source.sha256)覆盖当前源文件、测试、工具、示例输入、[请求控制与优化样本](CONTROL_BENCH.md)。[前一版清单](bench/errors-source.sha256)对应[错误接口测试](TESTING.md#error-bridge)。[项目清单](bench/project-source.sha256)对应[项目加载测试](PROJECT_BENCH.md)。[上一轮运行时清单](bench/runtime-source.sha256)与[运行时测试](RUNTIME_BENCH.md)对应。[示例版清单](bench/showcase-source.sha256)对应 `0039fb0`，保留该版 `source.sha256` 的原始内容，需在对应提交核对。[订单池清单](bench/web-source.sha256)对应 `dd294ce`。[首版清单](bench/v1-source.sha256)对应 `40ca659`，仅含模块声明和根包运行时代码。修改解释器后校验不通过是正常现象。[统计脚本](../scripts/report.py)仅汇总历史数据，不计算本轮自适应缓存和请求控制的耗时。它检查样本数量、进程顺序、PHP 模式、迭代次数、大包加载及在线换版记录，再列出各项中位数。结果中的 `lower` 是当前版中位耗时较低的项数。另两列分别要求三轮都低至少 10% 或都高至少 10%。`median_ratio` 对每项以对照耗时除以当前耗时，再取中位数，各项权重相同。
+[源码清单](bench/source.sha256)覆盖当前源文件、测试、工具、示例输入和[本轮数据](bench/embedding/)。[对照版本清单](bench/83c7515-source.sha256)对应提交 [`83c7515`](https://github.com/AliceSync/go-php/commit/83c7515bc450df1210b3888e2cf7dad09d1e2740)。[请求控制清单](bench/control-source.sha256)记录当时的测试版本，与该提交的差别为 `go.mod` 声明的 Go 版本。[错误接口清单](bench/errors-source.sha256)对应[错误接口测试](TESTING.md#error-bridge)。[项目清单](bench/project-source.sha256)对应[项目加载测试](PROJECT_BENCH.md)。[上一轮运行时清单](bench/runtime-source.sha256)与[运行时测试](RUNTIME_BENCH.md)对应。[示例版清单](bench/showcase-source.sha256)对应 `0039fb0`，保留该版 `source.sha256` 的原始内容，需在对应提交核对。[订单池清单](bench/web-source.sha256)对应 `dd294ce`。[首版清单](bench/v1-source.sha256)对应 `40ca659`，仅含模块声明和根包运行时代码。修改解释器后校验不通过是正常现象。[统计脚本](../scripts/report.py)汇总 CSV 数据，保留在 `control/` 和 `project/` 下的历史纯文本基准另见各自的报告。它检查样本数量、进程顺序、PHP 模式、迭代次数、大包加载及在线换版记录，再列出各项中位数。早期脚本计时中的 `lower` 是该轮当前版中位耗时较低的项数。另两列分别要求三轮都低至少 10% 或都高至少 10%。`median_ratio` 对每项以对照耗时除以当前耗时，再取中位数，各项权重相同。
 
 ## 在本机运行
 
@@ -33,26 +33,73 @@ python3 -I scripts/bench.py --core 2 --php /usr/bin/php8.5
 
 [脚本计时器](../scripts/bench.py)可另加 `--before /绝对路径`，而 [Go 计时器](../scripts/bench-go.sh)接收 CPU 编号之后的基线目录。它们会**编译并执行该目录中的代码**。仅使用审查过的本地副本，确保模块声明、基准程序和输入一致。路径相同或摘要相符不能代替代码审查。
 
-比较两份 Go 实现时也可执行逐项配对测试。下例把一组 4 个逻辑 CPU 限定为 0 到 3，单并发固定在 CPU 2。请根据可用 CPU 调整。先加 `--smoke` 验证命令，再完整计时。
+比较两份 Go 实现时也可执行逐项配对测试。本轮 [64 项配对](EMBEDDING_BENCH.md#scripts)将 4 P 进程限定在逻辑 CPU 0、2、4、6，单 P 固定在 CPU 2。请根据可用 CPU 调整。先加 `--smoke` 验证命令，再完整计时。
 
 ```bash
-python3 -I scripts/bench.py --core 2 --before /绝对路径 --pair-cores 0,1,2,3
+python3 -I scripts/bench.py --core 2 --before /绝对路径 --pair-cores 0,2,4,6
 ```
+
+## 会话、类、文本与 SIMD
+
+[嵌入对照](EMBEDDING_BENCH.md)用本地已审核的 `83c7515` 源码作基线。在独立基线目录核对当前仓库中 `docs/bench/83c7515-source.sha256` 的内容。两份源码的 `go.mod` 必须逐字节相同。脚本通过 Go 的 `-overlay` 把同一组基准源文件提供给旧版，两个源码目录保持原样。
+
+```bash
+before=/已审核的旧版目录
+python3 -I scripts/bench.py --embedding --core 2 --before "$before" --smoke
+python3 -I scripts/bench.py --embedding --core 2 --before "$before"
+
+python3 -I scripts/bench.py --preview --core 2 --smoke
+python3 -I scripts/bench.py --preview --core 2
+python3 -I scripts/bench-text.py --core 2 --simd --smoke
+python3 -I scripts/bench-text.py --core 2 --simd --no-avx2
+python3 -I scripts/bench-text.py --core 2 --simd \
+  --php /usr/bin/php8.5 --mbstring /usr/lib/php/20250925/mbstring.so
+python3 -I scripts/bench-text.py --core 2 --preview-php \
+  --php /usr/bin/php8.5 --mbstring /usr/lib/php/20250925/mbstring.so
+```
+
+- `--embedding` 测 63 项新旧版本共有的场景、1 个发票示例和 9 项池内调用。8 轮轮换，共 1,088 个样本，单次 Go 样本目标 420 ms。包括 [15 组循环和 8 组枚举生成器](../checkpoint_benchmark_test.go)，对比后台、可取消和设置截止时间的上下文。上下文在计时区间之外创建，计时期间不主动取消。
+- `--preview` 测[消息预览](../examples/json/benchmark_test.go)。保持 4 个 VM，1、4、8、14 个并发调用者分别传入短消息、2,048 码点原文、相同长消息的 Unicode 转义形式。每次校验完整结果，计入排队、执行、重置和结果比较，不计编译和网络。默认和 SIMD 构建轮换 6 轮，共 144 个样本。只对单工作者绑核。
+- `--preview-php` 把两个 Go 构建与本地 PHP 8.5 CLI 依次固定在同一个逻辑 CPU 上。它自动启用 SIMD 对照，校验 [preview.php](../examples/json/preview.php) 的 SHA-256 后，将入口包装为函数。每个工作负载轮换 4 个编号，每次核对响应，三种实现按 6 种顺序各测一轮，单样本目标 160 ms，共 54 个样本。Go 计入池操作，PHP 直接调用函数。`--smoke` 只做预检。
+- [文本计时器](../scripts/bench-text.py)默认仅测通用实现。`--simd` 用同一工具链再构建一个实验版本。加入原生对照时，`--php` 和 `--mbstring` 必须同时提供，按需加 `--library-dir`。只接受已审核的绝对路径。PHP 使用 `-n`，关闭 CLI OPcache。
+- `--simd --no-avx2` 用 `GODEBUG=cpu.avx2=off` 运行两个 Go 构建，单独测通用 `simd`。需 Go 1.27 及以上、amd64 且有硬件向量实现。脚本先确认 AVX2 已禁用、通用向量已启用，再将开关和向量字节数写入 CSV。此模式不测 PHP，也不模拟其他 CPU 架构。
+- 91 项包括 JSON 56 项、字符计数 18 项（含 UTF-16BE 与 UTF-16LE）、多字节截取 8 项和 ASCII 大小写 9 项。两种 Go 构建先比较用例和预期字节，PHP 通过标准输入接收同一批数据。`--smoke` 执行一次并校验结果，不写正式 CSV。完整计时轮换 6 次，Go 每项目标 160 ms，PHP 每项倍增重复次数直至至少 70 ms。最后一个返回值在计时区间之外校验。
+- 各组独立输出。用 `python3 -I scripts/report.py 结果目录` 复核。嵌入表的 `paired_before_over_current` 为逐轮旧版除以新版耗时的中位数。文本表的 `paired_go_over_simd` 和 `paired_go_over_php` 分母分别是 SIMD 与 PHP。公开样本也可单独用 `python3 -I scripts/report.py docs/bench/embedding` 读取。
+
+## 检查消息预览的堆占用
+
+[长期运行测试](EMBEDDING_BENCH.md#soak)在池仍存活时读取 `HeapAlloc`。要分辨测试结束后仍存活的分配来自哪里，可另跑两次带采样的测试。下面的命令各启动一个独立进程。提高采样频率会增加运行开销，请单独执行。
+
+```bash
+work=$(mktemp -d)
+go test -tags soak -c -o "$work/preview.test" ./examples/json
+for mode in persistent fresh; do
+    GOGC=100 GOMAXPROCS=4 "$work/preview.test" -test.cpu=4 \
+      -test.run="^TestPreviewRetention$/^$mode$" \
+      -test.memprofilerate=256 -test.memprofile="$work/$mode.pprof"
+    go tool pprof -top -cum -inuse_space -unit=bytes -nodecount=70 "$work/preview.test" "$work/$mode.pprof"
+done
+```
+
+`inuse_space` 是抽样估算值，`cum` 包含被调用函数的分配。同一调用链的多行不能直接求和。比较协程创建、通道等待和 VM 中仍有引用的对象时，结合[上下文标记和每批回收记录](bench/embedding/retention.csv)判断。
 
 ## 六组示例
 
 ```sh
 python3 -I scripts/bench.py --runtime --core 2 --before /已审核的旧版目录
+python3 -I scripts/bench.py --runtime --core 2 --pair-cores 0,1,2,3 --before /已审核的旧版目录
 python3 -I scripts/bench.py --showcase --core 2 --smoke
 python3 -I scripts/bench.py --latency --smoke
 python3 -I scripts/bench.py --latency
 python3 -I scripts/bench.py --showcase --core 2 --before /已审核的旧版目录
 python3 -I scripts/bench.py --calls --core 2 --before /已审核的旧版目录 --php /usr/bin/php8.5
 python3 -I scripts/bench.py --core 2 --before /已审核的旧版目录 --pair-cores 0,2,4,6 \
-  --repeat Mixed/stockRange/1 --repeat Mixed/sortLabels/1 --repeat Extended/totalStream/1
+  --repeat Request/Session/4 --repeat Transfer/replaceOutliers/1 --repeat General/bitScore/1
 ```
 
-- `--runtime` 对照本地 `0039fb0`，8 轮、每项交替次序，每个样本目标 420 ms。两版都编译同一份[实例方法基准](../method_benchmark_test.go)，并检查规则和 Web 示例源码相同。`ShowcaseVM` 不含结果编码，`ShowcaseParallel` 包含有序 JSON 核验，`HTTPQuote` 在进程内执行。单 P 固定在 `--core`，多 P 使用默认调度。加 `--smoke` 只做预检。
+- `--runtime` 本轮对照本地 `83c7515`，历史报告使用 `0039fb0`。8 轮、每项交替次序，每个样本目标 420 ms。两版都编译同一份[实例方法基准](../method_benchmark_test.go)，并检查规则和 Web 示例源码相同。`ShowcaseVM` 不含结果编码，`ShowcaseParallel` 包含有序 JSON 核验，`HTTPQuote` 在进程内执行。单 P 固定在 `--core`，多 P 使用默认调度。加 `--smoke` 只做预检。
+- `--runtime --pair-cores` 单独复测 4 P 的 `ShowcaseParallel`、`Quote/Pool` 和 `HTTPQuote`。`free` 沿用当前的 CPU 亲和性，`fixed` 将运行进程限制在给定的四个逻辑 CPU 上。每个用例各 16 对，每次目标 850 ms。输出 `runtime-scale.csv`，其中 `cpus` 在 `free` 时为空。
+- 仅 `--runtime` 可附加 `--long-deadlines`。它用 `go -overlay` 为两版计时程序同时把示例的 VM 时限从 100 ms 调整到 1 s，HTTP 时限从 250 ms 调整到 2.5 s，不改源码。`runtime.csv` 和 `runtime-scale.csv` 的 `deadline_factor` 取 `1` 或 `10`。单次报告不得混用。出现超时会终止该轮，整组重新测量，不能只剔除慢请求。放宽时限的结果不能用于证明原时限下的成功率。
 - `--showcase` 测量进入池到重置、生成 JSON 结果、混合并发和 128 项数组读取。`--calls` 单测已加载的函数。两种模式都可省略 `--before`，加 `--smoke` 只做预检。`--calls` 省略 `--php` 时只执行 Go。
 - 指定旧版后，脚本在临时 Go 模块里把[同一套代码与输入](../examples/showcase/rules/engine_test.go)分别链接到两个版本。旧版需要相同的 `go.mod` 和 `pool` 接口。仅对比双方共有的调用路径，包含 `PairAt` 的新编码器只测当前版。
 - 原生调用需要先审核[脚本及计时程序](../examples/showcase/rules/testdata/native.sha256)。脚本逐个核对摘要后在临时目录运行本地 PHP。复查输入、轮数与各引擎耗时见[运行时对照](RUNTIME_BENCH.md)。

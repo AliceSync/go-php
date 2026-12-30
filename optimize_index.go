@@ -107,11 +107,14 @@ func (q *countLoop) mapSlice(f *frame, i, dst *Value, n int64) {
 			values[j] = y
 		}
 		if copyNeeded {
-			if !f.main && f.fn.packedLocal == q.dst+1 && len(a.items) <= 4096 {
+			if f.fn.packedLocal == q.dst+1 && len(a.items) <= 4096 && (!f.main || r.depth == 1) {
 				// The checked source is packed, shared and has no PHP
 				// references. Preserve the copy-on-write charge and all
 				// child snapshots, even when the storage is recycled.
 				a = f.copyPacked(dst, a)
+				if f.main {
+					a.origin = packedScratch
+				}
 			} else {
 				a = r.writable(dst)
 			}
@@ -125,11 +128,11 @@ func (q *countLoop) mapSlice(f *frame, i, dst *Value, n int64) {
 		}
 		n -= batch
 		i.n += batch
-		r.step(q.cost * batch)
+		r.commitLoop(q.cost * batch)
 	}
 }
 
-// Take a private copy only for a verified, non-escaping packed local. It
+// Take a private copy for a verified packed local or top-level target. It
 // still consumes the same logical budget as ordinary copy on write.
 func (f *frame) copyPacked(dst *Value, a *array) *array {
 	r := f.r
@@ -138,7 +141,7 @@ func (f *frame) copyPacked(dst *Value, a *array) *array {
 	buf.items = buf.items[:len(a.items)]
 	copy(buf.items, a.items)
 	buf.hasInt, buf.next = a.hasInt, a.next
-	if !a.sharedChildren {
+	if a.origin != hostArray {
 		for i := range buf.items {
 			buf.items[i].Value.share()
 		}

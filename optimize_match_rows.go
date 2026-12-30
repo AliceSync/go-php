@@ -227,12 +227,13 @@ func (q *matchRows) run(f *frame, site *iterSite, it *Value) bool {
 	var hints rowHints
 	for it.n < int64(len(arr.items)) {
 		part := arr.items[it.n:min(it.n+16, int64(len(arr.items)))]
+		available := r.loopBudget()
 		var bill, done int64
 		total, last := sum.n, 0
 		for i := range part {
 			v := part[i].Value
 			term, cost, arm, good := selected.term(v, &hints)
-			if !good || cost > r.steps-bill || bill+cost > 256 {
+			if !good || cost > available-bill || bill+cost > 256 {
 				break
 			}
 			z := total + term
@@ -250,7 +251,7 @@ func (q *matchRows) run(f *frame, site *iterSite, it *Value) bool {
 		sum.n = total
 		*level = selected.choices[last]
 		commitEach(f, site, it, row, nil, &part[done-1], done)
-		r.step(bill)
+		r.commitLoop(bill)
 	}
 	return true
 }

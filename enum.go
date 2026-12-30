@@ -160,7 +160,7 @@ func (r *run) enumCall(c *class, name string, a arguments, f *frame) Value {
 		return s.ordered.share()
 	}
 	arity(name, a, 1, 1)
-	if n := a.name(0); n != "" && n != "value" {
+	if n := a.name(0); a.named(0) && n != "value" {
 		fail("Error", "unknown named argument $%s", n)
 	}
 	v := a.values[0]

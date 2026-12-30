@@ -91,22 +91,78 @@ type projection struct {
 	index int
 }
 
-func (q *comparator) sort(r *run, src, dst []Pair, compare func(Pair, Pair) int) bool {
-	n := len(src)
+func (q *comparator) sorted(r *run, src *array, reset, main bool, compare func(Pair, Pair) int) *array {
+	n := len(src.items)
 	if n < 16 || int64(n-1) > r.steps/(q.cost+1) {
-		return false
+		return nil
 	}
-	if q.fields != nil {
-		return q.fields.sort(r, src, dst, compare, q.cost+1)
-	}
-	if len(q.row) == 1 && q.row[0].op == opReadPlace && src[0].Value.kind == KindArray {
+	fields := q.fields
+	if len(q.row) == 1 && q.row[0].op == opReadPlace && src.items[0].Value.kind == KindArray {
 		k := q.row[0].field
 		first := 0
-		if x := k.hinted(src[0].Value.arr(), &first); x != nil && x.kind == KindString {
-			fields := fieldOrder{first: sortField{k, q.reverse}}
-			return fields.sort(r, src, dst, compare, q.cost+1)
+		if x := k.hinted(src.items[0].Value.arr(), &first); x != nil && x.kind == KindString {
+			fields = &fieldOrder{first: sortField{k, q.reverse}}
 		}
 	}
+
+	var indices []int64
+	var order []projection
+	if fields != nil {
+		indices = fields.positions(r, src.items, compare, q.cost+1)
+		if indices == nil {
+			return nil
+		}
+	} else {
+		order = q.positions(r, src.items, compare)
+		if order == nil {
+			return nil
+		}
+		if reset && q.row == nil && src.id == nil && n >= 32 {
+			dst := r.vm.packed(n).arr()
+			dst.items = dst.items[:n]
+			dst.next, dst.hasInt = int64(n), true
+			for i, k := range order {
+				dst.items[i].setInts(int64(i), src.items[k.index].Value.n)
+			}
+			if main {
+				dst.origin = packedScratch
+			}
+			return dst
+		}
+	}
+
+	// Every source member was checked as an integer or a non-reference
+	// row. Share nested arrays just as copyItems does. A host array was
+	// already published with all children shared.
+	dst := makeList(n).arr()
+	dst.id = src.id
+	for i := range dst.items {
+		var j int
+		if order != nil {
+			j = order[i].index
+		} else {
+			j = int(indices[i])
+		}
+		if reset {
+			dst.items[i].Key = Int(int64(i))
+		} else {
+			dst.items[i].Key = src.items[j].Key
+		}
+		v := src.items[j].Value
+		if src.origin != hostArray {
+			v = v.share()
+		}
+		dst.items[i].Value = v
+	}
+	if !reset {
+		dst.next, dst.hasInt = src.next, src.hasInt
+		dst.reindex()
+	}
+	return dst
+}
+
+func (q *comparator) positions(r *run, src []Pair, compare func(Pair, Pair) int) []projection {
+	n := len(src)
 	order := r.vm.projections
 	if cap(order) < n {
 		order = make([]projection, n)
@@ -125,12 +181,12 @@ func (q *comparator) sort(r *run, src, dst []Pair, compare func(Pair, Pair) int)
 		if q.row != nil {
 			z, ok := q.row.eval(*v, &hints)
 			if !ok {
-				return false
+				return nil
 			}
 			order[i] = projection{z, i}
 		} else {
 			if v.kind != KindInt || !q.t.safeAt(v.n) {
-				return false
+				return nil
 			}
 			order[i] = projection{q.t.eval(v.n), i}
 		}
@@ -144,14 +200,21 @@ func (q *comparator) sort(r *run, src, dst []Pair, compare func(Pair, Pair) int)
 			warmed = true
 			return compare(src[l.index], src[h.index])
 		}
-		r.step(cost)
+		r.comparisonStep(cost)
 		if q.reverse {
 			return cmp(h.value, l.value)
 		}
 		return cmp(l.value, h.value)
 	})
-	for i, k := range order {
-		dst[i] = src[k.index]
+	return order
+}
+
+// All projected comparators check remaining steps before entering this
+// path. Honor exactly the same polling boundaries as run.step.
+func (r *run) comparisonStep(cost int64) {
+	old := r.steps
+	r.steps -= cost
+	if old>>8 != r.steps>>8 {
+		r.poll()
 	}
-	return true
 }

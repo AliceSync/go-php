@@ -121,7 +121,7 @@ func planFloat(body []instruction, val int) *floatLoop {
 }
 func (q *floatLoop) run(f *frame, site *iterSite, it, dst, val, key *Value, items []Pair, cost int64) bool {
 	r := f.r
-	n := min(int64(len(items))-it.n, r.steps/cost)
+	n := min(int64(len(items))-it.n, r.loopBudget()/cost)
 	if n < 4 || dst.kind != KindFloat {
 		return false
 	}
@@ -155,7 +155,7 @@ func (q *floatLoop) run(f *frame, site *iterSite, it, dst, val, key *Value, item
 		*dst = Float(total)
 		commitEach(f, site, it, val, key, &chunk[batch-1], batch)
 		n -= batch
-		r.step(batch * cost)
+		r.commitLoop(batch * cost)
 	}
 	return it.n == int64(len(items))
 }

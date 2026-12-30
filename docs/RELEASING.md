@@ -4,7 +4,7 @@
 
 ## 选择版本
 
-本文用 `v0.1.0` 演示第一次发布。API 仍可能变化时使用 `v0`。承诺兼容后使用 `v1.0.0`。`v0` 和 `v1` 沿用当前模块路径。从 `v2` 开始，模块路径和项目内导入路径都要带相应主版本后缀，例如 `github.com/AliceSync/go-php/v2`。[Go 版本号规则](https://go.dev/doc/modules/version-numbers)
+本文用 `v0.1.0` 演示第一次发布。如何选择版本号、何时使用 `-rc`，见[发布速查](VERSIONING.md)。`v0` 和 `v1` 沿用当前模块路径。从 `v2` 开始，模块路径和项目内导入路径都要带相应主版本后缀，例如 `github.com/AliceSync/go-php/v2`。[Go 版本号规则](https://go.dev/doc/modules/version-numbers)
 
 ## 检查候选提交
 
@@ -22,6 +22,12 @@
   test -z "$(git ls-files -- .phpt-cache .bench)"
 )
 ```
+
+本版要求 Go 1.26 或更新版本。若对外提供 SIMD 构建，另用 `GOEXPERIMENT=simd bash scripts/test.sh check` 测试。发布时要告知调用者以下变化。
+
+- 新增内建函数、类与常量可能与原有注册冲突，见[迁移说明](TEXT_JSON.md)。
+- `pool.Probe` 增加 `Session` 字段。旧式无字段名的复合字面量要改为[带字段名写法](SESSION.md)。
+- 部署新脚本前先更新加载器。旧版无法加载带新指令或交集类型标志的[字节码](OPCODE.md)。单个生成器作为末尾展开参数时，旧版可能加载成功但在执行时抛 `TypeError`。
 
 按[测试指南](TESTING.md)在受信的本机工具链上运行竞态检测和原生对照。审核新增文件、示例和测试数据，确认没有密钥或本机缓存。提交准备发布的修改，检查 `git log -1` 指向预期提交。
 

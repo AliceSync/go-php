@@ -94,7 +94,7 @@ func TestProjectDynamicBaseAndMutableState(t *testing.T) {
  });}
  return (new Child)->get()*100+Derived::inc()*10+Derived::inc();`,
 	})
-	if project.Stats().PrelinkedTypes != 2 {
+	if project.Stats().PrelinkedTypes != 4 {
 		t.Fatal(project.Stats())
 	}
 	fsys := fstest.MapFS{"alternate.php": {Data: []byte(`class Base {function get(){return 9;}}`)}}

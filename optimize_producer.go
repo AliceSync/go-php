@@ -150,6 +150,7 @@ func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, v
 	for source.n < int64(len(items.items)) {
 		count := min(int64(16), int64(len(items.items))-source.n)
 		part := items.items[source.n : source.n+count]
+		available := r.loopBudget()
 		var committed, emitted, missed, bill int64
 		var lastKey, lastValue Value
 		sum, last := dst.n, g.last
@@ -247,7 +248,7 @@ func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, v
 			}
 			cost += y.price - short + missed
 			z := sum + amount
-			if cost > r.steps-bill || poll && bill+cost > 256 || (sum^z)&(amount^z) < 0 {
+			if cost > available-bill || poll && bill+cost > 256 || (sum^z)&(amount^z) < 0 {
 				break
 			}
 			sum = z
@@ -295,7 +296,7 @@ func (y *rowYield) reduce(f *frame, q *eachLoop, it *Value, g *generator, dst, v
 			*key = g.key
 		}
 		r.peak = max(r.peak, r.depth+1)
-		r.step(bill)
+		r.commitLoop(bill)
 	}
 }
 

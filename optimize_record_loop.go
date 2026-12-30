@@ -105,7 +105,7 @@ func (q *recordLoop) run(f *frame, site *iterSite, it *Value) bool {
 	cost := q.plan.maxCost
 	width := min(16, 256/cost)
 	for it.n < int64(len(a.items)) {
-		count := min(width, int64(len(a.items))-it.n, r.steps/cost)
+		count := min(width, int64(len(a.items))-it.n, r.loopBudget()/cost)
 		if count <= 0 {
 			return false
 		}
@@ -143,7 +143,7 @@ func (q *recordLoop) run(f *frame, site *iterSite, it *Value) bool {
 			*binding[i] = Int(in.regs[i])
 		}
 		commitEach(f, site, it, val, k, &part[count-1], count)
-		r.step(bill)
+		r.commitLoop(bill)
 	}
 	return true
 }

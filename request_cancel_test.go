@@ -10,6 +10,37 @@ import (
 	"github.com/AliceSync/go-php/pool"
 )
 
+type failedParent struct {
+	context.Context
+	err error
+}
+
+func (c failedParent) Deadline() (time.Time, bool) { panic(c.err) }
+
+func TestNewRequestParentFailure(t *testing.T) {
+	cause := errors.New("deadline panic")
+	if req, err := php.NewRequest(failedParent{ctx, cause}, php.RequestLimits{Timeout: time.Second}); req != nil || !errors.Is(err, cause) || !errors.Is(err, php.ErrAborted) {
+		t.Fatal(req, err)
+	}
+	for _, timeout := range []time.Duration{0, 20 * time.Millisecond} {
+		c := badRequestAfterFunc{ctx, make(chan struct{})}
+		req, err := php.NewRequest(c, php.RequestLimits{Timeout: timeout})
+		must(t, err)
+		if timeout > 0 {
+			select {
+			case <-req.Context().Done():
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing request timeout")
+			}
+			if !errors.Is(req.Context().Err(), context.DeadlineExceeded) {
+				t.Fatal(req.Context().Err())
+			}
+		}
+		req.Close()
+		req.Close()
+	}
+}
+
 func TestRequestDetachedRequest(t *testing.T) {
 	req, e := php.NewRequest(context.Background(), php.RequestLimits{Timeout: 30 * time.Millisecond})
 	if e != nil {
@@ -171,5 +202,56 @@ func TestRequestContextStopPanic(t *testing.T) {
 	}
 	if _, e = php.New().Eval(req.Context(), "return 1;"); errors.Is(e, php.ErrRequestBusy) {
 		t.Error("request remains busy")
+	}
+}
+
+func TestContextAsyncStopPanic(t *testing.T) {
+	// Force both asynchronous cancellation routes. The broken hook must
+	// be stopped by the owning goroutine, never by a timer goroutine.
+	for _, request := range []bool{true, false} {
+		req := newRequest(t, php.RequestLimits{})
+		parent := context.Background()
+		if request {
+			parent = req.Context()
+		}
+		c := badRequestAfterFunc{parent, make(chan struct{})}
+		vm := php.New(php.WithTimeout(20 * time.Millisecond))
+		must(t, vm.Bind("waitCancel", func(ctx context.Context) {
+			if request {
+				req.Close()
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+				t.Fatal("cancellation not delivered")
+			}
+		}))
+		_, err := vm.Eval(c, "waitCancel();")
+		target := context.DeadlineExceeded
+		if request {
+			target = context.Canceled
+		}
+		if !errors.Is(err, php.ErrAborted) || !errors.Is(err, target) {
+			t.Fatal(request, err)
+		}
+		must(t, vm.Reset())
+	}
+}
+
+func TestRequestPoolCleanupPanic(t *testing.T) {
+	req := newRequest(t, php.RequestLimits{})
+	program, err := php.Compile("return 1;")
+	must(t, err)
+	p, err := pool.New(pool.Config{Size: 1, Program: program})
+	must(t, err)
+	c := badRequestAfterFunc{req.Context(), make(chan struct{})}
+	if _, err = p.Run(c, php.Null(), nil); !errors.Is(err, php.ErrAborted) {
+		t.Fatal(err)
+	}
+	if _, err = p.Run(nil, php.Null(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if s := p.Stats(); s.Completed != 1 || s.Failed != 1 || s.Rebuilt != 1 || s.Idle != 1 {
+		t.Fatal(s)
 	}
 }

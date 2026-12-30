@@ -160,13 +160,18 @@ func (c *compiler) assign(e *expr, discard bool) int {
 }
 func (c *compiler) arguments(args []item) []callArg {
 	out := make([]callArg, 0, len(args))
-	for _, a := range args {
+	for i, a := range args {
 		arg := callArg{spread: a.spread, name: a.name}
 		if assignable(a.value) && a.value.name != "this" && simplePath(a.value) {
 			arg.ref = c.location(a.value)
 			arg.src = c.readPlace(a.value.line, arg.ref, false)
 		} else {
 			arg.src = c.expression(a.value)
+		}
+		// A final spread is consumed directly by CALL. Earlier generators
+		// must run before evaluating the next argument expression.
+		if arg.spread && i+1 < len(args) {
+			c.emit(opPrepareUnpack, a.value.line, arg.src, 0, 0, nil)
 		}
 		out = append(out, arg)
 	}

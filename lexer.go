@@ -19,7 +19,7 @@ type token struct {
 }
 
 func (t token) is(s string) bool {
-	return t.kind == s || t.kind == "#id" && strings.EqualFold(t.raw, s)
+	return t.kind == s || t.kind == "#id" && nameIs(t.raw, s)
 }
 func (t token) word() string {
 	if t.kind == "#id" {
@@ -367,6 +367,9 @@ func literalNumber(t token) Value {
 		n, err := strconv.ParseFloat(raw, 64)
 		if err != nil && !math.IsInf(n, 0) {
 			syntax(t.line, t.col, "invalid float")
+		}
+		if len(raw) > decimalDigits {
+			n = longDecimal(strings.ReplaceAll(raw, "_", ""))
 		}
 		return Float(n)
 	}

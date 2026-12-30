@@ -70,6 +70,9 @@ type parser struct {
 	ns         namespace
 	tokens     []token
 	pos, depth int
+	nameBytes  int
+	fileName   string
+	magic      magicScope
 	strict     bool
 }
 
@@ -118,21 +121,14 @@ func (p *parser) leave()           { p.depth-- }
 func (p *parser) id() string       { return p.expect("#id").raw }
 func (p *parser) variable() string { return p.expect("#var").raw[1:] }
 
-func (p *parser) typeName() string {
-	nullable := p.eat("?")
-	name := p.typeAtom()
-	if nullable {
-		return name + "|null"
-	}
-	for p.eat("|") {
-		name += "|" + p.typeAtom()
-		if len(name) > 1024 {
-			p.err("type name too long")
-		}
-	}
-	return name
-}
 func (p *parser) signature(line int, name string, arrow, static, abstract bool) *funcSyntax {
+	outer := p.magic
+	defer func() { p.magic = outer }()
+	if name == "" {
+		p.enterClosure(line)
+	} else {
+		p.magic.function = name
+	}
 	f := &funcSyntax{name: name, line: line, arrow: arrow, static: static}
 	seen := map[string]bool{}
 	p.expect("(")
@@ -145,7 +141,7 @@ func (p *parser) signature(line int, name string, arrow, static, abstract bool) 
 			arg.visibility = p.take().word()
 			arg.readonly = p.eat("readonly")
 		}
-		if p.peek().kind == "#id" || p.peek().is("?") || p.peek().is("\\") {
+		if p.peek().kind == "#id" || p.peek().is("?") || p.peek().is("\\") || p.peek().is("(") {
 			arg.typ = p.typeName()
 		}
 		arg.ref = p.eat("&")
@@ -202,7 +198,10 @@ func (p *parser) signature(line int, name string, arrow, static, abstract bool) 
 	return f
 }
 func (p *parser) classDecl(line int, kind string, final, abstract, readonly bool) *classSyntax {
-	c := &classSyntax{name: p.declared(), line: line, kind: kind, final: final, abstract: abstract, readonly: readonly}
+	c := &classSyntax{name: p.declared(classImport), line: line, kind: kind, final: final, abstract: abstract, readonly: readonly}
+	outer := p.magic
+	defer func() { p.magic = outer }()
+	p.magic = magicScope{class: c}
 	if kind == "enum" {
 		c.final = true
 		if p.eat(":") {
@@ -307,7 +306,7 @@ func (p *parser) classDecl(line int, kind string, final, abstract, readonly bool
 		if !m.constant {
 			m.readonly = m.readonly || readonly
 		}
-		if m.constant && p.peek().kind == "#id" && p.at(1).kind == "#id" {
+		if m.constant && !p.at(1).is("=") {
 			m.typ = p.typeName()
 		}
 		if !m.constant && !p.peek().is("#var") {
@@ -454,7 +453,11 @@ func (p *parser) statement() *stmt {
 			goto expression
 		}
 		p.take()
-		s.fn = p.signature(t.line, p.declared(), false, false, false)
+		// Named functions nested in a method have no enclosing class.
+		outer := p.magic
+		p.magic = magicScope{}
+		s.fn = p.signature(t.line, p.declared(functionImport), false, false, false)
+		p.magic = outer
 		return s
 	case "final", "abstract", "readonly", "class", "trait", "interface":
 		final, abstract, ro := false, false, false
@@ -565,7 +568,7 @@ func (p *parser) statement() *stmt {
 		s.body = p.block()
 		for p.eat("catch") {
 			p.expect("(")
-			arm := &stmt{op: "catch", line: p.peek().line, name: p.typeName()}
+			arm := &stmt{op: "catch", line: p.peek().line, name: p.catchTypes()}
 			if p.peek().is("#var") {
 				arm.x = p.prefix()
 			}
@@ -620,7 +623,7 @@ func (p *parser) statement() *stmt {
 		for {
 			e := &expr{line: p.peek().line}
 			if s.op == "const" {
-				e.name = p.declared()
+				e.name = p.declared(constantImport)
 			} else {
 				e.name = p.variable()
 			}

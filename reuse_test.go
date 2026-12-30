@@ -84,13 +84,13 @@ func TestReuseStorageAndOwner(t *testing.T) {
 	if err := vm.ResetForReuse(); err != nil {
 		t.Fatal(err)
 	}
-	if vm.cleared == nil || vm.cleared[0] != first || len(vm.scratch) != 0 || vm.last != (Stats{}) || len(vm.funcs) != 0 {
+	if vm.cleared == nil || vm.cleared.frames[0] != first || len(vm.scratch) != 0 || vm.last != (Stats{}) || len(vm.funcs) != 0 {
 		t.Fatal("unexpected reset state")
 	}
 	if _, ok := vm.Get("v"); ok {
 		t.Fatal("global survived")
 	}
-	for _, f := range vm.cleared {
+	for _, f := range vm.cleared.frames {
 		if f == nil {
 			continue
 		}
@@ -130,7 +130,7 @@ func TestReuseBounds(t *testing.T) {
 	if err = vm.ResetForReuse(); err != nil {
 		t.Fatal(err)
 	}
-	if vm.cleared[0] != nil || cap(vm.scratch) > 8 {
+	if vm.cleared.frames[0] != nil || cap(vm.scratch) > 8 {
 		t.Fatal("unbounded reuse")
 	}
 	if err = vm.ResetForReuse(); err != nil || vm.cleared != nil {
@@ -233,7 +233,7 @@ func TestReuseTablesAndSlotBounds(t *testing.T) {
 		t.Fatal("retained a large session table")
 	}
 	total := 0
-	for _, f := range vm.cleared {
+	for _, f := range vm.cleared.frames {
 		if f != nil {
 			total += cap(f.slots)
 			if f.charged != 0 || cap(f.slots) > 256 {
@@ -412,7 +412,7 @@ func TestReuseAlternatingDepth(t *testing.T) {
 			if err := vm.ResetForReuse(); err != nil {
 				t.Fatal(err)
 			}
-			if vm.cleared[5] != deep || !reflect.DeepEqual(*deep, frame{slots: deep.slots}) {
+			if vm.cleared.frames[5] != deep || !reflect.DeepEqual(*deep, frame{slots: deep.slots}) {
 				t.Fatal("lost or dirty frame")
 			}
 			for _, v := range deep.slots[:cap(deep.slots)] {
@@ -424,12 +424,12 @@ func TestReuseAlternatingDepth(t *testing.T) {
 	}
 	vm.scratch = []*frame{{slots: make([]Value, 0, 256)}}
 	for i := 1; i < 8; i++ {
-		vm.cleared[i] = &frame{slots: make([]Value, 0, 256)}
+		vm.cleared.frames[i] = &frame{slots: make([]Value, 0, 256)}
 	}
 	if err := vm.ResetForReuse(); err != nil {
 		t.Fatal(err)
 	}
-	for i, f := range vm.cleared {
+	for i, f := range vm.cleared.frames {
 		if (i < 4) != (f != nil) {
 			t.Fatal("combined buffer bound", i)
 		}
@@ -504,6 +504,172 @@ func TestSuspendedArrayOwnership(t *testing.T) {
 		}
 		if err := vm.ResetForReuse(); err != nil || vm.SetValue("old", a) == nil {
 			t.Fatal("traversal survived reset", err)
+		}
+	}
+}
+
+func TestReuseClearsFieldCells(t *testing.T) {
+	program, e := Compile(`class Box {const N=3; public static $obj; public array $a=[1];}
+        Box::$obj=new Box();return Box::$obj->a[0]+Box::N;`)
+	if e != nil {
+		t.Fatal(e)
+	}
+	vm := New()
+	for i := range 4 {
+		v, e := vm.Run(nil, program)
+		if e != nil || v != Int(4) || len(vm.fieldValues) != 3 {
+			t.Fatal(i, e, v, len(vm.fieldValues))
+		}
+		if e = vm.ResetForReuse(); e != nil {
+			t.Fatal(e)
+		}
+		if vm.cleared == nil {
+			t.Fatal("no cleared storage")
+		}
+		if len(vm.cleared.fields) != 3 || len(vm.fieldValues) != 0 {
+			t.Fatal(vm.cleared.fields, vm.fieldValues)
+		}
+		for _, s := range vm.cleared.fields {
+			if s == nil || *s != (fieldState{}) {
+				t.Fatal("field cell kept PHP state")
+			}
+		}
+	}
+	if e := vm.Reset(); e != nil || vm.fieldValues != nil || vm.cleared != nil {
+		t.Fatal("reset retained session buffers", e)
+	}
+	// Keep a frame eligible for reuse so that the oversized-field
+	// guard is exercised independently of the empty-session path.
+	if _, err := vm.Eval(nil, "return 1;"); err != nil {
+		t.Fatal(err)
+	}
+	vm.fieldValues = make(map[*field]*fieldState)
+	for i := range 17 {
+		vm.fieldValues[&field{caseIndex: uint32(i)}] = new(fieldState)
+	}
+	if e := vm.ResetForReuse(); e != nil || vm.fieldValues != nil || vm.cleared == nil || vm.cleared.fields != nil {
+		t.Fatal("unexpected reuse with oversized field table", e)
+	}
+	if e := vm.ResetForReuse(); e != nil || vm.cleared != nil {
+		t.Fatal("empty session retained buffers", e)
+	}
+}
+
+func TestAdaptiveResetStorage(t *testing.T) {
+	vm := New()
+	_, err := vm.Eval(nil, `class A{public $x=1;}class B{public $x=2;}
+        function readRow($o){return $o->x;}
+        $a=new A;$b=new B;
+        for($i=0;$i<40;$i++){readRow($a);readRow($b);}`)
+	if err != nil || vm.adaptive == nil {
+		t.Fatal(err)
+	}
+	if err = vm.ResetForReuse(); err != nil {
+		t.Fatal(err)
+	}
+	a := vm.adaptive
+	if a == nil || a.entries != ([16]adaptiveEntry{}) || a.stats != (AdaptiveStats{}) || vm.heat != ([16]uint8{}) {
+		t.Fatal("retained primary site")
+	}
+	hasExtra := false
+	for _, set := range a.extra {
+		if set != nil {
+			hasExtra = true
+			if *set != (adaptiveGroup{}) {
+				t.Fatal("retained alternate site")
+			}
+		}
+	}
+	if !hasExtra {
+		t.Fatal("fixture missed polymorphic cache")
+	}
+	if err = vm.Reset(); err != nil || vm.adaptive != nil {
+		t.Fatal("full reset retained cache")
+	}
+}
+
+func TestPrivateGeneratorBreak(t *testing.T) {
+	p, err := Compile(`function makeStream($v){yield ["v"=>$v];yield ["v"=>-1];}
+	function headOf($v){foreach(makeStream($v) as $row)break;return $row["v"];}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := p.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := LoadProgram(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []*Program{p, q} {
+		vm := New()
+		if _, err := vm.Run(nil, code); err != nil {
+			t.Fatal(err)
+		}
+		var first *genFrame
+		for i := int64(0); i < 120; i++ {
+			v, err := vm.Call(nil, "headOf", Int(i))
+			if err != nil || v != Int(i) {
+				t.Fatal(i, v, err)
+			}
+			f := vm.finished[0]
+			if f == nil || first != nil && f != first || vm.finished[1] != nil || len(f.slots) != 0 ||
+				!reflect.DeepEqual(*f, genFrame{frame: frame{slots: f.slots}}) {
+				t.Fatal("expected cleared temporary generator frame", i)
+			}
+			for _, slot := range f.slots[:cap(f.slots)] {
+				if slot != Null() {
+					t.Fatal("retained generator slot", slot)
+				}
+			}
+			first = f
+		}
+	}
+}
+
+func TestVisibleGeneratorBreak(t *testing.T) {
+	const prefix = `function items(){yield 7; yield 9; return 17;}
+	$saved=items(); function fromPHP(){global $saved;return $saved;}`
+	for _, expr := range []string{`$saved`, `fromPHP()`, `fromGo()`, `$flag ? items() : $saved`, `$g=items()`} {
+		vm := New()
+		var saved Value
+		if err := vm.Bind("fromGo", func() Value { return saved }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := vm.Eval(nil, prefix); err != nil {
+			t.Fatal(err)
+		}
+		saved, _ = vm.Get("saved")
+		v, err := vm.Eval(nil, `$flag=false;foreach(`+expr+` as $v)break;return $v;`)
+		if err != nil || v != Int(7) {
+			t.Fatal(expr, v, err)
+		}
+		if expr == `$g=items()` {
+			saved, _ = vm.Get("g")
+		}
+		if _, v, ok, err := vm.Next(nil, saved); err != nil || !ok || v != Int(9) {
+			t.Fatal(expr, v, ok, err)
+		}
+	}
+}
+
+// At CALL, Factory\rows does not exist and resolution falls back to rows.
+// While running, rows installs Factory\rows and publishes one of its
+// generators. Looking up the candidate after CALL could reclaim it.
+func TestGeneratorFallbackLoadsSameName(t *testing.T) {
+	m, err := CompileModules(map[string]string{
+		"main.php":    `function rows(){global $saved;require "factory.php";$saved=\Factory\rows();return $saved;}return require "run.php";`,
+		"factory.php": `namespace Factory;function rows(){yield 7;yield 9;}`,
+		"run.php":     `namespace Factory;foreach(rows() as $v)break;global $saved;$saved->next();return $v*10+$saved->current();`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fast := range []bool{false, true} {
+		v, err := New(WithModules(m), WithOptimizations(fast)).RunFile(nil, "main.php")
+		if err != nil || v != Int(79) {
+			t.Fatal(fast, v, err)
 		}
 	}
 }

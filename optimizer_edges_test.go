@@ -243,3 +243,211 @@ func TestPackedIntegerWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegerReductionBoundaries(t *testing.T) {
+	p, e := php.Compile(`$s=0;foreach($input as $key=>$v){$s+=$v;}return [$s,$key,$v];`)
+	must(t, e)
+	for _, pos := range []int{0, 1, 31, 32, 33, 63, 64, 65} {
+		for _, bad := range []php.Value{php.Int(math.MaxInt64), php.Int(math.MinInt64), php.String("3"), php.Float(0.75), php.String("bad")} {
+			rows := make([]php.Pair, 79)
+			for j := range rows {
+				x := int64(1)
+				if bad == php.Int(math.MinInt64) {
+					x = -1
+				}
+				rows[j] = php.Pair{Key: php.String(fmt.Sprint("row", j)), Value: php.Int(x)}
+			}
+			rows[pos].Value = bad
+			v, e := php.Array(rows...)
+			must(t, e)
+			input := map[string]php.Value{"input": v}
+			ref := sameExecution(t, p, php.Limits{}, input)
+			for _, limit := range []int64{8, 166, 170, 322, ref.stats.Steps - 1, ref.stats.Steps} {
+				sameExecution(t, p, php.Limits{MaxSteps: limit}, input)
+			}
+		}
+	}
+}
+
+func TestLinearReductionBoundaries(t *testing.T) {
+	local := checkedPlan(t, `foreach($items as $key=>$v)$s+=$v*$rate+$bias;
+		return [$s,$key,$v];`, "foreach.reduce", true)
+	method := checkedPlan(t, `declare(strict_types=1);
+		final class Price {
+			function __construct(private int $rate){}
+			function line(int $v):int{return $v*$this->rate-19;}
+		}
+		$p=new Price($rate);
+		foreach($items as $key=>$v)$s+=$p->line($v);
+		return [$s,$key,$v];`, "foreach.int-call", true)
+	const bound = 1 << 25
+	for _, p := range []*php.Program{local, method} {
+		for _, tc := range []struct {
+			start, rate, bias int64
+			item              php.Value
+		}{
+			{1<<62 - 1, -bound, bound, php.Int(math.MinInt32)},
+			{-(1 << 62) + 1, bound, -bound, php.Int(math.MinInt32)},
+			{1 << 62, bound + 1, -bound - 1, php.Int(math.MaxInt32 + 1)},
+			{-(1 << 62), -bound - 1, bound + 1, php.Int(math.MinInt32 - 1)},
+			{0, 1 << 40, -19, php.Int(1 << 23)},
+			{0, 2, -19, php.Int(math.MaxInt64)},
+			{0, -1, 0, php.Int(math.MinInt64)},
+			{0, 1, -19, php.Int(math.MinInt64 + 2)},
+			{0, 1, 19, php.Int(math.MaxInt64 - 2)},
+			{math.MaxInt64 - 20, 7, -19, php.Int(1 << 20)},
+			{math.MinInt64 + 20, 7, -19, php.Int(-(1 << 20))},
+			{3, 7, -19, php.Float(0.75)},
+			{3, 7, -19, php.String("42")},
+			{3, 7, -19, php.String("x")},
+		} {
+			for _, pos := range []int{1, 31, 32, 33, 63, 64, 65} {
+				rows := make([]php.Value, 73)
+				for i := range rows {
+					rows[i] = php.Int(0)
+				}
+				rows[pos] = tc.item
+				in := map[string]php.Value{
+					"items": php.List(rows...), "s": php.Int(tc.start),
+					"rate": php.Int(tc.rate), "bias": php.Int(tc.bias),
+				}
+				checkPlanBudget(t, p, in, false)
+			}
+		}
+	}
+	// Exercise all 32 terms at the bound, including a negative scale.
+	// The first iteration of a method call does the normal binding.
+	for _, sign := range []int64{-1, 1} {
+		rows := make([]php.Value, 65)
+		for i := range rows {
+			rows[i] = php.Int(math.MinInt32)
+		}
+		for _, p := range []*php.Program{local, method} {
+			checkPlanBudget(t, p, map[string]php.Value{
+				"items": php.List(rows...), "s": php.Int(sign * (1<<62 - 1)),
+				"rate": php.Int(-sign * bound), "bias": php.Int(sign * bound),
+			}, false)
+		}
+	}
+	// An intermediate float promotion is visible even if the next term
+	// would bring an exact mathematical sum back inside the integer range.
+	for _, sign := range []int64{-1, 1} {
+		rows := make([]php.Value, 40)
+		for i := range rows {
+			rows[i] = php.Int(sign * (1 - 2*int64(i%2)))
+		}
+		checkPlanBudget(t, local, map[string]php.Value{
+			"items": php.List(rows...), "s": php.Int(sign * (math.MaxInt64 - 1)),
+			"rate": php.Int(3), "bias": php.Int(0),
+		}, true)
+	}
+}
+
+func TestSortReassignment(t *testing.T) {
+	items := make([]php.Value, 64)
+	for i := range items {
+		items[i] = php.Int(int64(len(items) - 1 - i))
+	}
+	input := map[string]php.Value{"input": php.List(items...)}
+	for _, body := range []string{
+		`$a=$input;sort($a);$x=$a;$a=$input;rsort($a);return [$a,$x];`,
+		`$a=$input;sort($a);$x=&$a[0];$a=$input;rsort($a);$x=600;return [$a,$x];`,
+		`$a=$input;sort($a);$x=[];foreach($a as $key=>$v){if(!$key){$a=$input;rsort($a);}$x[]=$v;}return [$x,$a];`,
+		`$a=$input;sort($a);$x=[];foreach($a as $key=>&$v){if(!$key){$a=$input;rsort($a);}$x[]=$v;}unset($v);return [$x,$a];`,
+		`$a=$input;sort($a);$x=fn()=>$a;$a=$input;rsort($a);return [$x(),$a];`,
+		`$a=$input;sort($a);$x=&$a;$a=$input;rsort($a);return [$x,$a];`,
+		`$a=$input;sort($a);$a=$a;rsort($a);$a[]=3;return $a;`,
+	} {
+		p, e := php.Compile(body)
+		must(t, e)
+		ref := sameExecution(t, p, php.Limits{}, input)
+		for _, limit := range []int64{512, 8800, ref.stats.MemoryCharged - 1, ref.stats.MemoryCharged} {
+			sameExecution(t, p, php.Limits{MaxMemory: limit}, input)
+		}
+		for _, limit := range []int64{462, 500, ref.stats.Steps - 1, ref.stats.Steps} {
+			sameExecution(t, p, php.Limits{MaxSteps: limit}, input)
+		}
+	}
+}
+
+func TestProjectedSortReassignment(t *testing.T) {
+	pairs := make([]php.Pair, 73)
+	for i := range pairs {
+		pairs[i] = php.Pair{Key: php.String(fmt.Sprintf("row-%d", i)), Value: php.Int(int64(i*53%73 - 36))}
+	}
+	rows, err := php.Array(pairs...)
+	must(t, err)
+	input := map[string]php.Value{"input": rows}
+	for _, cmp := range []string{
+		`fn($l,$r)=>($l%5)<=>($r%5)`, // ties retain input order
+		`fn(int $l,int $r):int=>($r*2+1)<=>($l*2+1)`,
+		`fn($l,$r)=>($l*PHP_INT_MAX)<=>($r*PHP_INT_MAX)`,
+		`function($x,$y){throw new LogicException("no");}`,
+	} {
+		for _, setup := range []string{``, `$x=$a;`, `$x=&$a[2];`} {
+			src := `$a=$input;usort($a,fn($x,$y)=>$x<=>$y);` + setup + `$a=$input;try{usort($a,` + cmp + `);}catch(LogicException $e){$s=$e->getMessage();}return $a;`
+			p, e := php.Compile(src)
+			must(t, e)
+			raw, e := p.MarshalBinary()
+			must(t, e)
+			image, e := php.LoadProgram(raw)
+			must(t, e)
+			for _, prog := range []*php.Program{p, image} {
+				result := sameExecution(t, prog, php.Limits{}, input)
+				for _, n := range []int64{2, 251, 252, 253, 254, 255, 256, 257, 2048, result.stats.Steps / 2, result.stats.Steps - 2, result.stats.Steps - 1, result.stats.Steps} {
+					sameExecution(t, prog, php.Limits{MaxSteps: n}, input)
+				}
+				for _, n := range []int64{1024, 10000, result.stats.MemoryCharged - 1, result.stats.MemoryCharged} {
+					sameExecution(t, prog, php.Limits{MaxMemory: n}, input)
+				}
+				sameExecution(t, prog, php.Limits{MaxDepth: 1}, input)
+			}
+		}
+	}
+}
+
+// The result of a projected comparison is built from the ordered indices.
+// Assignment, sorting, nested updates and append must each preserve the
+// appropriate COW boundary, including the source's deleted integer key.
+func TestProjectedRowsCopy(t *testing.T) {
+	const rows = `
+	$a=[];$labels=["z","\0A","A","A\0","A\0\0","AB","中文","中文X","","\xff"];
+	for($i=0;$i<41;$i++){
+		$a[$i%2 ? $i+4 : "k".$i]=["x"=>$labels[$i%10],"y"=>($i*7)%11,"z"=>["id"=>$i]];
+	}
+	$a[91]=null;unset($a[91]);`
+	for _, method := range []string{"usort", "uasort"} {
+		for i, compare := range []string{
+			`fn($a,$b)=>$a["y"]<=>$b["y"]`,
+			`fn($a,$b)=>$b["x"]<=>$a["x"]`,
+			`fn($a,$b)=>($a["x"]<=>$b["x"])?:($b["y"]<=>$a["y"])`,
+			`fn($a,$b)=>($b["y"]<=>$a["y"])?:($a["x"]<=>$b["x"])`,
+		} {
+			for j, change := range []string{"", `$alias=&$a[9];`, `$x=3;$a[7]["y"]=&$x;`, `foreach($a as &$x){}unset($x);`} {
+				t.Run(fmt.Sprintf("%s/%d/%d", method, i, j), func(t *testing.T) {
+					p, err := php.Compile(rows + change + `$snapshot=$a;` + method + `($a,` + compare + `);
+					foreach($a as $key=>$v){$a[$key]["z"]["id"]=-7;break;}
+					$a[]="tail";$snapshot["k0"]["x"]="new";$snapshot[]="old";
+					return [$a,$snapshot];`)
+					must(t, err)
+					b, err := p.MarshalBinary()
+					must(t, err)
+					q, err := php.LoadProgram(b)
+					must(t, err)
+					full := sameExecution(t, p, php.Limits{}, nil)
+					if full.diagnostic != "" {
+						t.Fatal(full.diagnostic)
+					}
+					if got := sameExecution(t, q, php.Limits{}, nil); got != full {
+						t.Fatal("round trip changed execution")
+					}
+					for _, n := range []int64{full.stats.Steps / 2, full.stats.Steps - 220, full.stats.Steps - 42, full.stats.Steps - 1} {
+						sameExecution(t, q, php.Limits{MaxSteps: n}, nil)
+					}
+					sameExecution(t, q, php.Limits{MaxDepth: 1}, nil)
+					sameExecution(t, q, php.Limits{MaxMemory: full.stats.MemoryCharged - 1}, nil)
+				})
+			}
+		}
+	}
+}

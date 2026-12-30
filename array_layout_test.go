@@ -19,7 +19,7 @@ func TestArrayLayouts(t *testing.T) {
 		pool = append(pool, key{i: int64(i)})
 	}
 	for _, s := range []string{"", "A", "010", "10.5", "word", "汉字", "a\x00b"} {
-		pool = append(pool, key{text: true, s: s})
+		pool = append(pool, stringKey(s))
 	}
 	pool = append(pool, key{i: -2}, key{i: 1 << 62})
 	for i := 0; i < 6000; i++ {
@@ -175,7 +175,7 @@ func TestIterationOrderChanges(t *testing.T) {
 		}
 		a.remove(key{i: int64(i)})
 		a.remove(key{i: int64(i + 1)})
-		a.put(key{text: true, s: strconv.Itoa(i) + "z"}, Int(int64(i)))
+		a.put(stringKey(strconv.Itoa(i)+"z"), Int(int64(i)))
 	}
 	if a.items[a.refOffset(&next)].Value != Int(138) {
 		t.Fatal("last numeric key")
@@ -205,7 +205,7 @@ func TestShortArrayGrowth(t *testing.T) {
 			case "append":
 				a.append(Int(42))
 			case "string":
-				a.put(key{text: true, s: "more"}, Int(99))
+				a.put(stringKey("more"), Int(99))
 			}
 			for j, was := range old {
 				if was != (Pair{}) || a.items[j].Value.arr().items[0].Value != Int(int64(j)) {

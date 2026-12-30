@@ -20,7 +20,7 @@ func init() {
 	for _, name := range strings.Fields("sort rsort asort arsort ksort krsort natsort natcasesort usort uasort uksort") {
 		builtins[name] = sortArray
 	}
-	for _, name := range strings.Fields("count strlen gettype get_debug_type get_class is_array is_null is_bool is_int is_float is_string is_numeric is_object is_callable array_keys array_values array_is_list array_key_exists in_array intval floatval boolval strval") {
+	for _, name := range strings.Fields("count gettype get_debug_type get_class is_array is_null is_bool is_int is_float is_string is_numeric is_object is_callable function_exists array_keys array_values array_is_list array_key_exists in_array intval floatval boolval strval") {
 		builtins[name] = basic
 	}
 }
@@ -48,8 +48,6 @@ func basic(r *run, name string, a arguments) Value {
 		return Bool(v.Bool())
 	case "strval":
 		return String(r.text(v))
-	case "strlen":
-		return Int(int64(len(r.text(v))))
 	case "gettype":
 		return String([]string{"NULL", "boolean", "integer", "double", "string", "array", "object", "object"}[v.kind])
 	case "get_debug_type":
@@ -78,6 +76,8 @@ func basic(r *run, name string, a arguments) Value {
 		return Bool(v.kind >= KindObject)
 	case "is_callable":
 		return Bool(r.callable(v))
+	case "function_exists":
+		return Bool(r.functionExists(strings.TrimPrefix(r.stringArg(a, 0), "\\")))
 	case "is_numeric":
 		r.stringWork(v)
 		if v.kind == KindString {

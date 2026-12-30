@@ -8,6 +8,7 @@ type selectedSum struct {
 	onKey           bool
 	yes, no         transform
 	yesCost, noCost int64
+	yesPhases       uint64
 }
 
 func literalTransform(code []instruction, src, dst int) (transform, bool) {
@@ -52,6 +53,15 @@ func planSelect(body []instruction, pc int, q *eachLoop) *selectedSum {
 	}
 	p.yesCost = q.cost + int64(extra-(tail-cut))
 	p.noCost = q.cost + int64(extra-(cut-size))
+	// In a packed list the predicate on a small positive remainder
+	// repeats. Cache its truth values, never the inputs or the sums.
+	if m := p.test.modulo; p.onKey && m > 0 && m <= 64 {
+		for i := range m {
+			if p.test.matches(i) {
+				p.yesPhases |= uint64(1) << i
+			}
+		}
+	}
 	return &p
 }
 
@@ -77,10 +87,42 @@ func (p *selectedSum) amount(x int64, yes bool) (int64, int64, bool) {
 	return t.eval(x), cost, true
 }
 
+// A packed list supplies consecutive keys. A short cycle selects
+// an affine transform. All products plus their biases fit in int64
+// when the operands fit in int32. Check each addition to the running
+// sum separately. No intermediate result is visible on a miss.
+func (p *selectedSum) periodic(items []Pair, phase, sum int64) (int64, int64, int64, bool) {
+	bill := int64(0)
+	for i := range items {
+		v := &items[i].Value
+		if v.kind != KindInt {
+			return 0, 0, 0, false
+		}
+		t, cost := &p.no, p.noCost
+		if p.yesPhases>>uint(phase)&1 != 0 {
+			t, cost = &p.yes, p.yesCost
+		}
+		if int64(int32(v.n)) != v.n && !t.checkedAt(v.n) {
+			return 0, 0, 0, false
+		}
+		x := v.n*t.scale + t.bias
+		z := sum + x
+		if (sum^z)&(x^z) < 0 {
+			return 0, 0, 0, false
+		}
+		sum, bill = z, bill+cost
+		phase++
+		if phase == p.test.modulo {
+			phase = 0
+		}
+	}
+	return phase, sum, bill, true
+}
+
 func (p *selectedSum) run(f *frame, site *iterSite, it, dst, val, key *Value, a *array) bool {
 	r := f.r
 	price := max(p.yesCost, p.noCost)
-	n := min(int64(len(a.items))-it.n, r.steps/price)
+	n := min(int64(len(a.items))-it.n, r.loopBudget()/price)
 	if n < 4 {
 		return false
 	}
@@ -94,38 +136,47 @@ func (p *selectedSum) run(f *frame, site *iterSite, it, dst, val, key *Value, a 
 		period, test.modulo = test.modulo, 0
 		phase = it.n % period
 	}
+	simple := period > 0 && period <= 64 && p.yes.small && p.no.small && p.yes.mod == 0 && p.no.mod == 0
 	for n > 0 {
 		count := min(n, width)
 		chunk := a.items[it.n : it.n+count]
 		sum, bill := dst.n, int64(0)
-		for i := range chunk {
-			item := &chunk[i]
-			if item.Value.kind != KindInt {
+		if simple {
+			var ready bool
+			phase, sum, bill, ready = p.periodic(chunk, phase, sum)
+			if !ready {
 				return false
 			}
-			probe := item.Value.n
-			if period != 0 {
-				probe = phase
-				phase++
-				if phase == period {
-					phase = 0
-				}
-			} else if p.onKey {
-				if item.Key.kind != KindInt {
+		} else {
+			for i := range chunk {
+				item := &chunk[i]
+				if item.Value.kind != KindInt {
 					return false
 				}
-				probe = item.Key.n
+				probe := item.Value.n
+				if period != 0 {
+					probe = phase
+					phase++
+					if phase == period {
+						phase = 0
+					}
+				} else if p.onKey {
+					if item.Key.kind != KindInt {
+						return false
+					}
+					probe = item.Key.n
+				}
+				x, cost, ok := p.amount(item.Value.n, test.matches(probe))
+				z := sum + x
+				if !ok || (sum^z)&(x^z) < 0 {
+					return false
+				}
+				sum, bill = z, bill+cost
 			}
-			x, cost, ok := p.amount(item.Value.n, test.matches(probe))
-			z := sum + x
-			if !ok || (sum^z)&(x^z) < 0 {
-				return false
-			}
-			sum, bill = z, bill+cost
 		}
 		dst.n = sum
 		commitEach(f, site, it, val, key, &chunk[count-1], count)
-		r.step(bill)
+		r.commitLoop(bill)
 		n -= count
 	}
 	return it.n == int64(len(a.items))

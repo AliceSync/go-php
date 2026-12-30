@@ -47,14 +47,25 @@ func (f *function) optimize(g *compileGuard) {
 			g.poll()
 		}
 		x := &f.code[pc]
+		if x.op == opMove && pc > 0 && f.code[pc-1].op == opLoad && f.code[pc-1].a == x.b {
+			x.reclaim = f.packedLocal == x.a+1 || followedBySort(x.a, f.code[pc+1:])
+		}
 		if x.op == opCall {
 			s := x.aux.(*callSite)
 			s.contiguous = len(s.args) != 0
+			plain := !f.generator && len(s.args) > 1 && len(s.args) <= 8 && f.size <= 4096-len(s.args)
 			for i, arg := range s.args {
-				if arg.spread || arg.src != s.args[0].src+i {
-					s.contiguous = false
+				if arg.spread {
+					s.contiguous, plain = false, false
 					break
 				}
+				if arg.src != s.args[0].src+i {
+					s.contiguous = false
+				}
+			}
+			if plain && !s.contiguous {
+				s.gather = true
+				f.argWidth = max(f.argWidth, uint8(len(s.args)))
 			}
 			if s.dynamic < 0 && !s.firstClass && (s.op == "->" || s.op == "?->" || s.op == "::") && len(s.name) <= 64 {
 				s.methodKey = lower(s.name)
@@ -97,6 +108,12 @@ func (f *function) optimize(g *compileGuard) {
 				f.hasBorrows = true
 			}
 			x.tuple = unpackWidth(f.code[pc:x.a])
+			if x.tuple == 0 {
+				x.moves = iterationMoves(f.code[pc:x.a])
+			}
+			if pc >= 2 && x.a < len(f.code) && !x.aux.(*iterSite).byRef {
+				planTemporary(&f.code[pc-2], &f.code[pc-1], x, &f.code[x.a])
+			}
 		}
 		if pc >= concatEnd && x.op == opBinary && x.aux == "." {
 			x.concat = concatWidth(f.code[pc:])
@@ -225,7 +242,7 @@ func (op operand) get(s []Value, writes []*Value) (int64, bool) {
 
 // linearExpr represents (x * scale + bias) % modulus, with optional
 // operations. Operands can be literals or variables invariant in this loop.
-// No reassociation is allowed: even an intermediate overflow is observable.
+// Preserve operation order until every intermediate result is known to fit.
 type linearExpr struct {
 	scale, bias, mod operand
 	negate, rem      bool
@@ -387,7 +404,13 @@ func (q *countLoop) run(f *frame, x *instruction, hi int64) bool {
 	if i == dst || x.c >= 0 && (s[x.c].target() == dst || s[x.c].target() == i) {
 		return false
 	}
-	n := iterations(i.n, hi, x.op == opBranchLE, r.steps/q.cost)
+	budget := r.steps
+	if q.index != nil || q.join != nil {
+		budget = r.loopBudget()
+	} else if !q.append && dst.kind != KindInt || r.pending() {
+		return false
+	}
+	n := iterations(i.n, hi, x.op == opBranchLE, budget/q.cost)
 	if n < 4 {
 		return false
 	}
@@ -404,32 +427,43 @@ func (q *countLoop) run(f *frame, x *instruction, hi int64) bool {
 		return false
 	}
 	if q.append {
+		poll := r.mustPoll()
+		if poll {
+			n = min(n, 1024)
+		}
 		a, count := r.reservePacked(dst, n)
 		if count == 0 {
 			return false
 		}
 		for count > 0 {
-			batch := min(count, int64(32))
+			batch := min(count, 256)
+			if poll {
+				batch = r.checkedLaps(batch, q.cost, false)
+				if batch == 0 {
+					return false
+				}
+			}
 			off := len(a.items)
 			a.items = a.items[:off+int(batch)]
-			for k := int64(0); k < batch; k++ {
-				j := int64(off) + k
-				a.items[j].setInts(j, t.eval(i.n+k))
-			}
+			t.appendInts(a.items[off:], int64(off), i.n)
 			a.next = int64(len(a.items))
 			a.hasInt = true
 			i.n += batch
 			count -= batch
 			r.alloc(int(batch) * 128)
-			r.step(batch * q.cost)
+			r.steps -= batch * q.cost
+			if r.replay != nil {
+				return false
+			}
+			r.deliverError()
 		}
 	} else {
-		if dst.kind != KindInt {
-			return false
-		}
-		if t.mod == 0 && progression(r, t, i, dst, n, q.cost) || t.mod != 0 && remainderSum(r, t, i, dst, n, q.cost) {
+		if count, ok := r.series(t, i.n, dst, n, q.cost, false); ok {
+			i.n += count
+			r.deliverError()
 			return i.n > hi || i.n == hi && x.op == opBranchLT
 		}
+		n = min(n, r.loopBudget()/q.cost)
 		for n > 0 {
 			batch := min(n, int64(32))
 			sum := dst.n
@@ -444,7 +478,7 @@ func (q *countLoop) run(f *frame, x *instruction, hi int64) bool {
 			dst.n = sum
 			i.n += batch
 			n -= batch
-			r.step(batch * q.cost)
+			r.commitLoop(batch * q.cost)
 		}
 	}
 	return i.n > hi || i.n == hi && x.op == opBranchLT
@@ -468,12 +502,13 @@ func (r *run) reservePacked(dst *Value, n int64) (*array, int64) {
 	return a, n
 }
 
-// Only consider local, nonescaping scratch arrays. Reject instructions
+// Select a candidate for scratch storage. Locals are eligible at return,
+// main variables only at their next assignment. Reject instructions
 // capable of publishing cells (including references, calls, closures,
 // modules, and global/static bindings). The runtime also checks ownership
 // and rejects shared snapshots, associative arrays and composite results.
 func (f *function) privateLocal() int {
-	if f.generator || f.name == "{main}" || len(f.captures) > 0 {
+	if f.generator || len(f.captures) > 0 {
 		return 0
 	}
 	for _, p := range f.params {
@@ -522,4 +557,21 @@ func (vm *VM) recycle(v Value) {
 	if cap(a.items) > 0 && (vm.spare == nil || cap(a.items) > cap(vm.spare.items)) && a.resetPacked() {
 		vm.spare = a
 	}
+}
+
+// A top-level result must remain intact between calls. Only reclaim
+// our own packed output immediately before the variable is overwritten.
+// Indexed writes add an owner even for integers. Require that same VM,
+// no snapshots, no reference traversal and no remaining reference cells.
+func (vm *VM) recycleOverwritten(old, src Value) {
+	a := old.arr()
+	if a.origin != packedScratch || a == src.arr() || a.shared.Load() ||
+		a.id != nil && a.id != vm.id || a.extra != nil || a.small || a.byRef || a.shape.Load() != 0 ||
+		len(a.items) < 32 || cap(a.items) > 4096 || cap(a.items) < src.Len() ||
+		vm.spare != nil && cap(vm.spare.items) >= cap(a.items) || !plainIntegers(a) {
+		return
+	}
+	a.id = nil
+	a.truncatePacked(true)
+	vm.spare = a
 }

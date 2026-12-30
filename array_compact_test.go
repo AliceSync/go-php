@@ -90,3 +90,43 @@ func TestCursorAcrossIndexChanges(t *testing.T) {
 		}
 	}
 }
+
+// A named slice follows the reflection path and provides a per-row
+// reference for key normalization, field order, limits and errors.
+func TestFromGoRecordBatch(t *testing.T) {
+	type generic []map[string]any
+	rows := []map[string]any{
+		nil, {}, {"id": 1, "k": []int{1, 2}}, {"k": []int{4}, "id": 2},
+		{"k": 3, "same-size": nil}, {"same-size": true, "k": "v"},
+		{"-2": 7, "2": 8}, {"2": 1, "-2": 2}, {"": true, "00": "a"}, {"": false, "00": "b"},
+	}
+	for n := 7; n <= 9; n++ {
+		for j := range 3 {
+			m := map[string]any{}
+			for k := range n {
+				m[fmt.Sprintf("field%d", k)] = j + k
+			}
+			rows = append(rows, m)
+		}
+	}
+	vm := php.New()
+	must(t, vm.Set("a", rows))
+	must(t, vm.Set("b", generic(rows)))
+	got, err := vm.Eval(ctx, `if ($a !== $b) return false;
+		$copy=$a; $a[3]["k"][0]=90; $a[6][]=3; $a[8][]=10;
+		return $copy===$b && $a[2]["k"][0]===1 && $copy[3]["k"][0]===4
+			&& array_keys($a[6])===[-2,2,3] && array_keys($a[8])===["","00",0];`)
+	want(t, got, err, php.Bool(true))
+	loop := []map[string]any{{"a": 1}, {"a": nil}}
+	loop[1]["a"] = loop
+	for _, bad := range [][]map[string]any{
+		loop, {{"a": 1, "b": 2}, {"a": uint64(1) << 63, "b": make(chan int)}},
+		{{"b": 1, "c": 2}, {"a": make(chan int), "b": uint64(1) << 63}},
+	} {
+		_, fast := php.FromGo(bad)
+		_, slow := php.FromGo(generic(bad))
+		if fast == nil || slow == nil || fast.Error() != slow.Error() {
+			t.Fatalf("conversion errors differ: %v, %v", fast, slow)
+		}
+	}
+}
