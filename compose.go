@@ -76,6 +76,9 @@ func (c *class) checkRequirements(r *run) {
 	for name, req := range c.requirements {
 		r.step(1)
 		actual := c.method(name)
+		if actual == nil && c.throwable && name == "__tostring" && !req.static && len(req.method.params) == 0 {
+			continue
+		}
 		if actual == nil || actual.abstract {
 			if !c.abstract && (c.kind == "class" || c.kind == "enum") {
 				fail("Error", "missing implementation %s::%s", c.name, req.name)

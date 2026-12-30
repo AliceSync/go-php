@@ -105,6 +105,7 @@ type function struct {
 	positional      bool
 	directRefs      bool
 	recursive       bool
+	localNumbers    bool // bounded scalar helper, derived after verification
 	hasBorrows      bool
 	generator       bool
 	module          bool
@@ -113,11 +114,13 @@ type function struct {
 	order           *comparator
 	leaf            *intLeaf
 	record          *recordPlan
+	collectionTest  *simplePredicate // verified, scalar collection callback
 	formula         *intFormula
 	mutation        *intMutation
 	paths           []intPath
-	thisSlot        int // slot+1, zero when the body does not use $this
-	packedLocal     int // slot+1, zero if none
+	thisSlot        int              // slot+1, zero when the body does not use $this
+	packedLocal     int              // slot+1, zero if none
+	location        *closureLocation // lexical names only, rebuilt after image checks
 	plans           map[int]fastPlan
 	bodyStart       int
 	name, file, ret string
@@ -168,7 +171,14 @@ type callArg struct {
 	name      string
 }
 type callSite struct {
-	genOp           uint8 // a fixed Generator call, rechecked on each receiver
+	builtin         builtin // resolved static global or namespace fallback, never serialized
+	window          *builtinWindow
+	genOp           uint8         // a fixed Generator call, rechecked on each receiver
+	pair            builtinPair   // adjacent statically bound calls, derived on load
+	viewOps         uint8         // consecutive order/key transforms feeding a numeric reduction
+	fixedFormat     *fixedSprintf // compiled short sprintf template
+	localResult     bool          // newly created array assigned to a verified private local
+	releaseInput    bool          // discard the private result of the preceding call
 	firstClass      bool
 	contiguous      bool // argument registers can be borrowed as a window
 	gather          bool // copy nonadjacent arguments to the private frame tail
@@ -358,6 +368,9 @@ func (c *compiler) compileClass(x *classSyntax) *classDef {
 		a := &member{enumCase: m.enumCase, name: m.name, typ: m.typ, access: m.access, static: m.static, constant: m.constant, final: m.final, line: m.line, abstract: m.abstract, readonly: m.readonly}
 		if m.fn != nil {
 			a.method = c.compileFunction(m.fn)
+			if loc := a.method.location; loc != nil {
+				loc.class = x.name
+			}
 			for _, param := range m.fn.params {
 				if param.visibility != "" {
 					if (param.readonly || x.readonly) && param.typ == "" {

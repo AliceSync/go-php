@@ -76,7 +76,7 @@ func (v Value) read() Value {
 func (v *Value) target() *Value {
 	if v.kind == kindRef {
 		if v.n != 0 {
-			return &v.data.(*loopCell).value
+			return &v.data.(*bindingCell).value
 		}
 		return v.data.(*Value)
 	}
@@ -91,11 +91,13 @@ func reference(v *Value) Value {
 	return v.promote()
 }
 
+// The tagged reference form tracks a cell until explicit promotion.
+// A VM reusing global cells retains only ones that never escaped.
 // A by-reference foreach borrows the current element. Once the variable
 // advances, is unset or leaves its local scope, that temporary reference
 // must not make a future array copy alias the original. Explicit aliases
 // and captures turn it into an ordinary persistent reference.
-type loopCell struct {
+type bindingCell struct {
 	value    Value
 	bindings int
 	escaped  bool
@@ -103,21 +105,21 @@ type loopCell struct {
 
 func borrow(v *Value) Value {
 	if v.kind != kindRef {
-		*v = Value{kind: kindRef, n: 1, data: &loopCell{value: v.read()}}
+		*v = Value{kind: kindRef, n: 1, data: &bindingCell{value: v.read()}}
 	}
 	if v.n != 0 {
-		v.data.(*loopCell).bindings++
+		v.data.(*bindingCell).bindings++
 	}
 	return *v
 }
 func (v Value) dropBinding() {
 	if v.kind == kindRef && v.n != 0 {
-		v.data.(*loopCell).bindings--
+		v.data.(*bindingCell).bindings--
 	}
 }
 func (v Value) promote() Value {
 	if v.kind == kindRef && v.n != 0 {
-		c := v.data.(*loopCell)
+		c := v.data.(*bindingCell)
 		c.escaped = true
 		return Value{kind: kindRef, data: &c.value}
 	}
@@ -125,7 +127,7 @@ func (v Value) promote() Value {
 }
 func (v Value) copyMember() Value {
 	if v.kind == kindRef && v.n != 0 {
-		c := v.data.(*loopCell)
+		c := v.data.(*bindingCell)
 		if c.bindings == 0 && !c.escaped {
 			return c.value.share()
 		}
@@ -319,8 +321,12 @@ func (a *array) reserve(n int) {
 	}
 }
 
-// Reserve at most eight slots for short projections. All elements still
-// go through the usual append checks. No keys or values are written here.
+// The first append gives us a length hint, not a promise: later code
+// may filter, break or throw. Bound speculative capacity for longer
+// projections across the entire run. Every entry is still charged at the
+// original append, including after a partial or interrupted projection.
+const maxListHints = 256
+
 func (a *array) reserveList(r *run, it *Value) {
 	if it.kind != kindIterator || it.n != 1 || a.next != 0 || !a.packed() {
 		return
@@ -330,9 +336,17 @@ func (a *array) reserveList(r *run, it *Value) {
 		return
 	}
 	n := len(rows.items)
-	if n > 2 && n <= inlinePairs && n <= r.vm.limits.MaxArray && int64((n-1)*128) <= r.memory {
-		a.items = make([]Pair, 0, n)
+	if n <= 2 || n > maxListHints || n > r.vm.limits.MaxArray || int64((n-1)*128) > r.memory {
+		return
 	}
+	if n > inlinePairs {
+		total := int(r.listHints) + n
+		if total > maxListHints || int64(total*128) > r.memory/8 {
+			return
+		}
+		r.listHints = uint16(total)
+	}
+	a.items = make([]Pair, 0, n)
 }
 
 // Store fields directly in their final slot. A whole Pair temporary is
@@ -711,9 +725,13 @@ func fromIntegers[T int | int64](values []T, depth int) (Value, error) {
 		return Null(), fmt.Errorf("Go value nesting exceeds 64")
 	}
 	v := makeList(len(values))
-	a := v.arr()
+	// makeList returns a zeroed backing array. Fill only the scalar fields:
+	// both interface words are already nil. Reused arrays need setInts.
+	items := v.arr().items
 	for i, x := range values {
-		a.items[i].setInts(int64(i), int64(x))
+		p := &items[i]
+		p.Key.kind, p.Key.n = KindInt, int64(i)
+		p.Value.kind, p.Value.n = KindInt, int64(x)
 	}
 	return v.publish(1), nil
 }

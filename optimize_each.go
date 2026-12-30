@@ -216,7 +216,10 @@ func (q *eachLoop) run(f *frame, site *iterSite, it *Value) bool {
 	if q.enumValue {
 		return false
 	}
-	a := it.data.(*array)
+	a, isArray := it.data.(*array)
+	if !isArray {
+		return false
+	}
 	if q.choose != nil {
 		return q.choose.run(f, site, it, dst, val, key, a)
 	}
@@ -431,6 +434,18 @@ func (t transform) sumBatch(items []Pair, sum int64) (int64, bool) {
 
 func sumInt32(items []Pair) (int64, bool) {
 	var sum int64
+	for len(items) >= 4 {
+		a, b, c, d := &items[0].Value, &items[1].Value, &items[2].Value, &items[3].Value
+		if a.kind != KindInt || b.kind != KindInt || c.kind != KindInt || d.kind != KindInt {
+			return 0, false
+		}
+		// A signed 32-bit integer shifted by 2^31 is in [0, 2^32).
+		if ((uint64(a.n)+(1<<31))|(uint64(b.n)+(1<<31))|(uint64(c.n)+(1<<31))|(uint64(d.n)+(1<<31)))>>32 != 0 {
+			return 0, false
+		}
+		sum += (a.n + b.n) + (c.n + d.n)
+		items = items[4:]
+	}
 	for i := range items {
 		v := &items[i].Value
 		if v.kind != KindInt || int64(int32(v.n)) != v.n {
@@ -441,9 +456,28 @@ func sumInt32(items []Pair) (int64, bool) {
 	return sum, true
 }
 
+// integerPrefix stops before any conversion or promotion to float. At
+// most 256 int32 terms can shift the accumulator by 2^39 in either
+// direction, so regrouping cannot hide an overflowing intermediate sum.
+func integerPrefix(items []Pair, sum int64) (int64, int) {
+	if len(items) >= 8 && len(items) <= 256 && sum >= -(1<<62) && sum <= 1<<62 {
+		if part, ok := sumInt32(items); ok {
+			return sum + part, len(items)
+		}
+	}
+	for i := range items {
+		v := &items[i].Value
+		next := sum + v.n
+		if v.kind != KindInt || (sum^next)&(v.n^next) < 0 {
+			return sum, i
+		}
+		sum = next
+	}
+	return sum, len(items)
+}
+
 // A pure integer reduction needs neither a mapping buffer nor callback
-// state. Commit batches of up to 32 entries, checking
-// every addition in order: intermediate overflow promotes to a PHP float.
+// state. Only commit complete batches of up to 32 entries.
 func (q *eachLoop) reduceIntegers(f *frame, site *iterSite, it, dst, val, key *Value, items []Pair, n int64) bool {
 	r := f.r
 	poll := r.mustPoll()
@@ -455,17 +489,9 @@ func (q *eachLoop) reduceIntegers(f *frame, site *iterSite, it, dst, val, key *V
 	for n > 0 {
 		batch := min(n, width)
 		part := items[it.n : it.n+batch]
-		sum := dst.n
-		for i := range part {
-			v := &part[i].Value
-			if v.kind != KindInt {
-				return false
-			}
-			next := sum + v.n
-			if (sum^next)&(v.n^next) < 0 {
-				return false
-			}
-			sum = next
+		sum, done := integerPrefix(part, dst.n)
+		if done != len(part) {
+			return false
 		}
 		// The identity reduction contains only opcodes. A batch of
 		// at most 32 entries spans at most one periodic poll. If it

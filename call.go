@@ -9,6 +9,9 @@ type arguments struct {
 	values []Value
 	meta   []callArg
 	caller *frame
+	// Internal callbacks are weak and may receive non-writable arguments.
+	callback      bool
+	privateResult bool // only array_sum or array_values may consume this temporary
 }
 
 func (r *run) hostArgs(args []Value) arguments {
@@ -72,6 +75,22 @@ func (a arguments) ref(i int) *place {
 	}
 	return a.meta[i].ref
 }
+
+// Internal callbacks warn and use a temporary when the argument isn't
+// a PHP reference. Direct calls still require a writable location.
+func (r *run) outputRef(a arguments, i int) *place {
+	if a.callback && (i >= len(a.meta) || a.meta[i].ref == nil) {
+		r.diagnose(DiagnosticByReference)
+		return nil
+	}
+	return a.ref(i)
+}
+func (a arguments) writeResult(target *place, v Value) {
+	if target != nil {
+		a.caller.write(target, v)
+	}
+}
+
 func (m callArg) named() bool        { return m.name != "" || m.emptyName }
 func (a arguments) named(i int) bool { return i < len(a.meta) && a.meta[i].named() }
 func (a arguments) name(i int) string {
@@ -109,7 +128,10 @@ func (f *frame) integerPair(site *callSite) (Value, bool) {
 }
 func (f *frame) call(site *callSite, ins *instruction, pc int) (Value, *Error) {
 	r := f.r
-	if len(site.args) == 2 && site.op == "call" && r.vm.native != nil && !r.vm.noFast {
+	// A namespace-local PHP or Go function can shadow a global builtin,
+	// even if it was installed after this program was compiled.
+	direct := site.builtin != nil && !r.vm.noFast && (site.fallback == "" || r.vm.funcs[site.name] == nil && r.vm.native[site.name] == nil)
+	if !direct && len(site.args) == 2 && site.op == "call" && r.vm.native != nil && !r.vm.noFast {
 		if v, ok := f.integerPair(site); ok {
 			return v, nil
 		}
@@ -117,7 +139,19 @@ func (f *frame) call(site *callSite, ins *instruction, pc int) (Value, *Error) {
 	a := arguments{caller: f, meta: site.args}
 	if n := len(site.args); n > 0 {
 		r.alloc(n * 32)
-		if site.contiguous {
+		if w := site.window; direct && w != nil {
+			start := len(f.slots)
+			end := start + len(w.args)
+			a.meta = w.args
+			a.values = f.slots[start:end:end]
+			for i, p := range w.args {
+				if p.src < 0 {
+					a.values[i] = w.defaults[i]
+				} else {
+					a.values[i] = f.slots[p.src]
+				}
+			}
+		} else if site.contiguous {
 			// Borrow a read-only register window for the duration of
 			// the call. Host callbacks receive a separate copy.
 			base := site.args[0].src
@@ -134,6 +168,19 @@ func (f *frame) call(site *callSite, ins *instruction, pc int) (Value, *Error) {
 		}
 	}
 	name := site.name
+	if direct {
+		if site.fallback != "" {
+			name = site.fallback
+		}
+		a.privateResult = site.pair == pairSum || site.pair == pairValues || site.localResult
+		v := site.builtin(r, name, a)
+		if site.releaseInput {
+			slot := site.args[0].src
+			r.vm.recycle(f.slots[slot])
+			f.slots[slot] = Null()
+		}
+		return v, nil
+	}
 	if site.dynamic >= 0 {
 		name = r.text(f.slots[site.dynamic])
 	}
@@ -172,7 +219,7 @@ func (r *run) invokeNamed(fn *function, a arguments, f *frame) (Value, *Error) {
 				return v, nil
 			}
 		}
-		if fn.leaf != nil || fn.paths != nil || fn.formula != nil {
+		if fn.hasScalar() {
 			if v, ok := r.fastLeaf(fn, a, nil, nil); ok {
 				return v, nil
 			}
@@ -218,6 +265,9 @@ func (r *run) callMethod(v Value, name string, a arguments, f *frame) Value {
 // and overloads depend on the receiver and the current scope. In
 // particular __call and __callStatic must see the original spelling.
 func (r *run) instanceCall(v Value, raw, name string, a arguments, f *frame) (Value, *Error) {
+	if v.kind == KindClosure && nameIs(raw, "__invoke") {
+		return r.indirect(v, a, f)
+	}
 	if v.kind != KindObject {
 		fail("Error", "method %s on %s", raw, v.kind)
 	}
@@ -261,7 +311,7 @@ func (r *run) resolvedMethod(v Value, o *object, m *field, a arguments, f *frame
 			if result, ok := r.mutate(m, o, a); ok {
 				return result, nil
 			}
-		} else if fn.leaf != nil || fn.paths != nil || fn.formula != nil {
+		} else if fn.hasScalar() {
 			if result, ok := r.fastLeaf(fn, a, o, m.owner); ok {
 				return result, nil
 			}
@@ -285,9 +335,10 @@ func (r *run) staticCall(v Value, raw, name string, a arguments, f *frame) (Valu
 		return r.enumCall(c, name, a, f), nil
 	}
 	m := c.method(name)
-	if m == nil && c.throwable && f != nil && f.self.kind == KindObject && f.self.obj().class.derives(c) && name == "__construct" {
-		r.initThrowable(f.self.obj(), a, f)
-		return Null(), nil
+	if m == nil && c.throwable && f != nil && f.self.kind == KindObject && f.self.obj().class.derives(c) {
+		if result, ok := r.throwableMethod(f.self.obj(), name, a, f); ok {
+			return result, nil
+		}
 	}
 	if (m == nil || !visible(m, f)) && name != "__callstatic" {
 		if hook := c.method("__callstatic"); hook != nil {
@@ -325,6 +376,8 @@ func (r *run) functionExists(raw string) bool {
 	return r.vm.hasFunction(lower(raw))
 }
 
+// Verify callability in the initiating PHP scope. Do not run a magic
+// method while checking it. The original spelling is used at invocation.
 func (r *run) callable(v Value) bool {
 	switch v.kind {
 	case KindClosure:
@@ -334,42 +387,72 @@ func (r *run) callable(v Value) bool {
 	case KindString:
 		raw := strings.TrimPrefix(v.str(), "\\")
 		if c, m, ok := strings.Cut(raw, "::"); ok {
-			m = lower(m)
-			key := lower(c)
-			cl := r.vm.classNamed(key)
-			if cl == nil {
-				cl = r.autoload(c, key)
-			}
-			if cl == nil {
-				return false
-			}
-			if cl.enumMethod(m) {
-				return true
-			}
-			fn := cl.method(m)
-			return fn != nil && !fn.abstract && fn.static && fn.access == "public"
+			return r.callableMethod(String(c), m)
 		}
 		return r.functionExists(raw)
 	case KindArray:
-		if v.Len() != 2 {
-			return false
-		}
-		x, _ := v.Lookup(Int(0))
-		m, _ := v.Lookup(Int(1))
-		if m.kind != KindString {
-			return false
-		}
-		if x.kind == KindObject {
-			if x.obj().gen != nil {
-				return generatorMethodName(lower(m.str()))
-			}
-			return x.obj().class.method(lower(m.str())) != nil
-		}
-		if x.kind == KindString {
-			return r.callable(String(x.str() + "::" + m.str()))
+		if v.Len() == 2 {
+			x, _ := v.Lookup(Int(0))
+			m, _ := v.Lookup(Int(1))
+			return m.kind == KindString && r.callableMethod(x, m.str())
 		}
 	}
 	return false
+}
+
+func (r *run) callbackKey(s string) string {
+	if len(s) > 1024 {
+		return r.asciiCase(Null(), s, false).str()
+	}
+	return lower(s)
+}
+
+func throwableMethodName(key string) bool {
+	switch key {
+	case "__construct", "__tostring", "getmessage", "getcode", "getfile", "getline", "getprevious", "gettrace", "gettraceasstring":
+		return true
+	}
+	return false
+}
+
+func (r *run) callableMethod(receiver Value, raw string) bool {
+	key := r.callbackKey(raw)
+	f := r.current
+	if receiver.kind == KindClosure {
+		return key == "__invoke"
+	}
+	if receiver.kind == KindObject {
+		o := receiver.obj()
+		if o.gen != nil {
+			return generatorMethodName(key)
+		}
+		c := o.class
+		if c.enumMethod(key) || c.throwable && throwableMethodName(key) {
+			return true
+		}
+		m := instanceMethod(c, key, f)
+		return m != nil && !m.abstract && visible(m, f) || c.method("__call") != nil
+	}
+	if receiver.kind != KindString {
+		return false
+	}
+	name := strings.TrimPrefix(receiver.str(), "\\")
+	classKey := r.callbackKey(name)
+	c := r.vm.classNamed(classKey)
+	if c == nil {
+		c = r.autoload(name, classKey)
+	}
+	if c == nil {
+		return false
+	}
+	if c.enumMethod(key) {
+		return true
+	}
+	m := c.method(key)
+	if m != nil && visible(m, f) {
+		return m.static && !m.abstract
+	}
+	return c.method("__callstatic") != nil
 }
 func (r *run) callValue(v Value, a arguments, f *frame) Value {
 	return mustResult(r.indirect(v, a, f))
@@ -377,9 +460,9 @@ func (r *run) callValue(v Value, a arguments, f *frame) Value {
 func (r *run) indirectName(name string, a arguments, f *frame) (Value, *Error) {
 	raw := strings.TrimPrefix(name, "\\")
 	if c, m, ok := strings.Cut(raw, "::"); ok {
-		return r.staticCall(String(c), lower(m), "", a, f)
+		return r.staticCall(String(c), m, r.callbackKey(m), a, f)
 	}
-	return r.named(lower(raw), a, f)
+	return r.named(r.callbackKey(raw), a, f)
 }
 
 func (r *run) indirect(v Value, a arguments, f *frame) (Value, *Error) {
@@ -397,6 +480,11 @@ func (r *run) indirect(v Value, a arguments, f *frame) (Value, *Error) {
 				return v, nil
 			}
 		}
+		if !r.vm.noFast && cl.fn.hasScalar() {
+			if v, ok := r.fastLeaf(cl.fn, a, nil, nil); ok {
+				return v, nil
+			}
+		}
 		sc := cl.scope
 		sc.closure = cl
 		return r.invokePHP(cl.fn, sc, a, f, false)
@@ -407,7 +495,7 @@ func (r *run) indirect(v Value, a arguments, f *frame) (Value, *Error) {
 			x, _ := v.Lookup(Int(0))
 			m, _ := v.Lookup(Int(1))
 			if m.kind == KindString {
-				if x.kind == KindObject {
+				if x.kind == KindObject || x.kind == KindClosure {
 					return r.instanceCall(x, m.str(), "", a, f)
 				}
 				if x.kind == KindString {
@@ -418,6 +506,16 @@ func (r *run) indirect(v Value, a arguments, f *frame) (Value, *Error) {
 	}
 	fail("TypeError", "value is not callable")
 	return Null(), nil
+}
+
+func (f *frame) bindReference(slot, i int, a arguments) {
+	if a.callback && (i >= len(a.meta) || a.meta[i].ref == nil) {
+		f.r.diagnose(DiagnosticByReference)
+		f.slots[slot] = a.values[i].share()
+		return
+	}
+	l := a.ref(i)
+	f.slots[slot] = a.caller.ref(l)
 }
 
 func (f *frame) bindArgs(a arguments) {
@@ -439,8 +537,7 @@ func (f *frame) bindArgs(a arguments) {
 		if plain {
 			for i, p := range params {
 				if p.ref {
-					l := a.ref(i)
-					f.slots[p.slot] = a.caller.ref(l)
+					f.bindReference(p.slot, i, a)
 				} else {
 					f.slots[p.slot] = a.values[i].share()
 				}
@@ -506,8 +603,7 @@ func (f *frame) bindArgs(a arguments) {
 			fail("Error", "duplicate argument $%s", p.name)
 		}
 		if p.ref {
-			l := a.ref(i)
-			f.slots[p.slot] = a.caller.ref(l)
+			f.bindReference(p.slot, i, a)
 		} else {
 			f.slots[p.slot] = v.share()
 		}
@@ -601,8 +697,9 @@ func (r *run) debugName(f *frame) string {
 }
 
 func (f *frame) firstClass(site *callSite, name string) Value {
-	name = lower(name)
 	r := f.r
+	raw := name
+	name = r.callbackKey(name)
 	var target Value
 	switch site.op {
 	case "call":
@@ -619,28 +716,39 @@ func (f *frame) firstClass(site *callSite, name string) Value {
 		c := r.resolve(f.slots[site.target], f)
 		m := c.method(name)
 		if !c.enumMethod(name) {
-			if m == nil || m.abstract || !m.static {
+			if m == nil || !visible(m, f) {
+				if c.method("__callstatic") == nil {
+					fail("Error", "invalid static callable %s", name)
+				}
+			} else if m.abstract || !m.static {
 				fail("Error", "invalid static callable %s", name)
 			}
-			checkAccess(m, f)
 		}
-		target = List(String(c.name), String(name))
+		target = List(String(c.name), String(raw))
 	case "->":
 		obj := f.slots[site.target]
+		if obj.kind == KindClosure && name == "__invoke" {
+			return obj
+		}
 		if obj.kind != KindObject {
 			fail("Error", "callable requires object")
 		}
-		// Generator methods are built-ins and have no field table.
-		if obj.obj().gen == nil || !generatorMethodName(name) {
-			m := obj.obj().class.method(name)
-			if m == nil {
-				fail("Error", "undefined method %s", name)
-			}
-			checkAccess(m, f)
+		if !r.callableMethod(obj, raw) {
+			fail("Error", "undefined or inaccessible method %s", name)
 		}
-		target = List(obj, String(name))
+		target = List(obj, String(raw))
 	default:
 		fail("Error", "invalid first-class callable")
+	}
+	if site.op == "dynamic" && target.kind == KindArray && target.Len() == 2 {
+		// PHP captures the resolved receiver and method, not mutable
+		// reference cells in the original array.
+		obj, _ := target.Lookup(Int(0))
+		method, _ := target.Lookup(Int(1))
+		if obj.kind == KindClosure && method.kind == KindString && nameIs(method.str(), "__invoke") {
+			return obj
+		}
+		target = List(obj, method)
 	}
 	if (site.op == "call" || site.op == "dynamic") && !r.callable(target) {
 		fail("Error", "invalid callable")

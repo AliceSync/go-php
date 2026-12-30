@@ -1,13 +1,13 @@
 # 复测与读数
 
-从仓库根目录校验[嵌入与 SIMD](EMBEDDING_BENCH.md)、[请求控制和自适应测试](CONTROL_BENCH.md)、[项目加载测试](PROJECT_BENCH.md)、[运行时测试](RUNTIME_BENCH.md)、[六组规则初版](SHOWCASE_BENCH.md)、[Web 初版](WEB_BENCH.md)与[首版报告](PERFORMANCE.md)。以下命令不执行 PHP 或测试程序。
+从仓库根目录校验[内置函数与虚拟机池](BUILTIN_BENCH.md)、[嵌入与 SIMD](EMBEDDING_BENCH.md)、[请求控制和自适应测试](CONTROL_BENCH.md)、[项目加载测试](PROJECT_BENCH.md)、[运行时测试](RUNTIME_BENCH.md)、[六组规则初版](SHOWCASE_BENCH.md)、[Web 初版](WEB_BENCH.md)与[首版报告](PERFORMANCE.md)。以下命令不执行 PHP 或测试程序。
 
 ```sh
 sha256sum -c docs/bench/source.sha256
 python3 -I scripts/report.py
 ```
 
-[源码清单](bench/source.sha256)覆盖当前源文件、测试、工具、示例输入和[本轮数据](bench/embedding/)。[对照版本清单](bench/83c7515-source.sha256)对应提交 [`83c7515`](https://github.com/AliceSync/go-php/commit/83c7515bc450df1210b3888e2cf7dad09d1e2740)。[请求控制清单](bench/control-source.sha256)记录当时的测试版本，与该提交的差别为 `go.mod` 声明的 Go 版本。[错误接口清单](bench/errors-source.sha256)对应[错误接口测试](TESTING.md#error-bridge)。[项目清单](bench/project-source.sha256)对应[项目加载测试](PROJECT_BENCH.md)。[上一轮运行时清单](bench/runtime-source.sha256)与[运行时测试](RUNTIME_BENCH.md)对应。[示例版清单](bench/showcase-source.sha256)对应 `0039fb0`，保留该版 `source.sha256` 的原始内容，需在对应提交核对。[订单池清单](bench/web-source.sha256)对应 `dd294ce`。[首版清单](bench/v1-source.sha256)对应 `40ca659`，仅含模块声明和根包运行时代码。修改解释器后校验不通过是正常现象。[统计脚本](../scripts/report.py)汇总 CSV 数据，保留在 `control/` 和 `project/` 下的历史纯文本基准另见各自的报告。它检查样本数量、进程顺序、PHP 模式、迭代次数、大包加载及在线换版记录，再列出各项中位数。早期脚本计时中的 `lower` 是该轮当前版中位耗时较低的项数。另两列分别要求三轮都低至少 10% 或都高至少 10%。`median_ratio` 对每项以对照耗时除以当前耗时，再取中位数，各项权重相同。
+[源码清单](bench/source.sha256)覆盖当前源文件、测试、工具、示例输入和[本轮数据](bench/builtins/)。[v0.1.0 清单](https://github.com/AliceSync/go-php/blob/96bd628de90d20a777646c3963c7a8f20bdb2df0/docs/bench/source.sha256)对应[嵌入测试](bench/embedding/)。[对照版本清单](bench/83c7515-source.sha256)对应提交 [`83c7515`](https://github.com/AliceSync/go-php/commit/83c7515bc450df1210b3888e2cf7dad09d1e2740)。[请求控制清单](bench/control-source.sha256)记录当时的测试版本，与该提交的差别为 `go.mod` 声明的 Go 版本。[错误接口清单](bench/errors-source.sha256)对应[错误接口测试](TESTING.md#error-bridge)。[项目清单](bench/project-source.sha256)对应[项目加载测试](PROJECT_BENCH.md)。[上一轮运行时清单](bench/runtime-source.sha256)与[运行时测试](RUNTIME_BENCH.md)对应。[示例版清单](bench/showcase-source.sha256)对应 `0039fb0`，保留该版 `source.sha256` 的原始内容，需在对应提交核对。[订单池清单](bench/web-source.sha256)对应 `dd294ce`。[首版清单](bench/v1-source.sha256)对应 `40ca659`，仅含模块声明和根包运行时代码。修改解释器后校验不通过是正常现象。[统计脚本](../scripts/report.py)汇总 CSV 数据，保留在 `control/` 和 `project/` 下的历史纯文本基准另见各自的报告。它检查样本数量、进程顺序、PHP 模式、迭代次数、大包加载及在线换版记录，再列出各项中位数。早期脚本计时中的 `lower` 是该轮当前版中位耗时较低的项数。另两列分别要求三轮都低至少 10% 或都高至少 10%。`median_ratio` 对每项以对照耗时除以当前耗时，再取中位数，各项权重相同。
 
 ## 在本机运行
 
@@ -33,10 +33,61 @@ python3 -I scripts/bench.py --core 2 --php /usr/bin/php8.5
 
 [脚本计时器](../scripts/bench.py)可另加 `--before /绝对路径`，而 [Go 计时器](../scripts/bench-go.sh)接收 CPU 编号之后的基线目录。它们会**编译并执行该目录中的代码**。仅使用审查过的本地副本，确保模块声明、基准程序和输入一致。路径相同或摘要相符不能代替代码审查。
 
-比较两份 Go 实现时也可执行逐项配对测试。本轮 [64 项配对](EMBEDDING_BENCH.md#scripts)将 4 P 进程限定在逻辑 CPU 0、2、4、6，单 P 固定在 CPU 2。请根据可用 CPU 调整。先加 `--smoke` 验证命令，再完整计时。
+比较两份 Go 实现时也可执行逐项配对测试。[嵌入测试中的 64 项配对](EMBEDDING_BENCH.md#scripts)将 4 P 进程限定在逻辑 CPU 0、2、4、6，单 P 固定在 CPU 2。请根据可用 CPU 调整。先加 `--smoke` 验证命令，再完整计时。
 
 ```bash
 python3 -I scripts/bench.py --core 2 --before /绝对路径 --pair-cores 0,2,4,6
+```
+
+## 内置函数、虚拟机池与 GC
+
+```bash
+python3 -I scripts/bench.py --builtins --core 2 --smoke
+python3 -I scripts/bench.py --builtins --core 2
+python3 -I scripts/bench.py --builtin-gc --smoke
+python3 -I scripts/bench.py --builtin-gc
+python3 -I scripts/report.py docs/bench/builtins
+# 对照原生 PHP 和本地已审核的 v0.1.0
+python3 -I scripts/bench.py --builtins --core 2 --php "$PHP_CLI"
+python3 -I scripts/bench.py --calls --core 2 --before "$BASELINE" --php "$PHP_CLI"
+python3 -I scripts/bench.py --core 2 --pair-cores 0,1,2,3 --before "$BASELINE"
+```
+
+`--builtin-gc` 在独立进程中运行三组短测和一组加长测试，输出 `gc.csv` 及 `gc-long.csv`。加 `--smoke` 只运行池隔离测试，不生成 CSV。用 `python3 -I scripts/report.py 结果目录` 检查每批的计数、强制停止、重建和 GC 记录。
+
+`PHP_CLI` 和 `BASELINE` 分别指向受信的 PHP 8.5 可执行文件和旧版源码目录，均使用绝对路径。后三条命令分别测 11 个新增场景、6 个业务函数和 64 个两个版本都支持的负载。将 `report.py` 的目录参数换成各命令生成的 `.bench/timing-…` 目录即可检查新结果。加 `--php` 同时测试 CLI、OPcache 和 tracing JIT。可用 `--library-dir` 指定同一来源的受信共享库目录。计时过程不下载或安装工具。核对完整发布数据时，不带目录运行 `python3 -I scripts/report.py`。脚本会确认 `repeat.csv` 按顺序复测了 64 项中配对中位数最低的三项。另有预先指定的[四项专项复测](BUILTIN_BENCH.md#focused)，其独立目录中的 `repeat.csv` 以 `focused.csv` 收录，检查时会核对项目名、顺序和样本数。[样本设计与并发规模](BUILTIN_BENCH.md) · [隔离与 GC 长测](TESTING.md#builtin-checks)
+
+<a id="builtin-profiles"></a>
+
+### 查看 CPU 与分配热点
+
+使用 Linux 的 `taskset` 和 Go 自带的 `pprof`，在 CPU 2 上单独采样。按本机调整 CPU 编号，使用受信的本地源码。采样会改变执行时间，不能与上面的计时样本混用。结果解读见[三个慢项](BUILTIN_BENCH.md#profiles)。
+
+```bash
+(
+set -eu
+PROFILE_DIR=$(mktemp -d)
+printf 'profiles in %s\n' "$PROFILE_DIR"
+export GOTOOLCHAIN=local GOPROXY=off GOWORK=off CGO_ENABLED=0 GOAMD64=v1
+unset GOEXPERIMENT GODEBUG
+go test -c -o "$PROFILE_DIR/php.test" .
+go test -c -o "$PROFILE_DIR/rules.test" ./examples/showcase/rules
+for job in sum invoice freight; do
+  bin="$PROFILE_DIR/php.test"
+  name="^BenchmarkBuiltins$/^planned$/^batch_${job}$"
+  if [ "$job" = freight ]; then
+    bin="$PROFILE_DIR/rules.test"
+    name='^BenchmarkShowcaseCall$/^freight$'
+  fi
+  GOGC=100 GOMAXPROCS=1 taskset -c 2 "$bin" \
+    -test.run '^$' -test.bench "$name" -test.benchtime 8s -test.benchmem \
+    -test.cpuprofile "$PROFILE_DIR/$job.cpu" -test.memprofile "$PROFILE_DIR/$job.mem"
+  go tool pprof -top -nodecount=12 "$bin" "$PROFILE_DIR/$job.cpu"
+  if [ "$job" != sum ]; then
+    go tool pprof -top -nodecount=12 -alloc_space "$bin" "$PROFILE_DIR/$job.mem"
+  fi
+done
+)
 ```
 
 ## 会话、类、文本与 SIMD

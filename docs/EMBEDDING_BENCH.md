@@ -1,5 +1,7 @@
 # 嵌入、SIMD 与 PHP 性能对照
 
+本页保留 v0.1.0 的测量结果，最新的函数、虚拟机池和 GC 数据见[当前实测](BUILTIN_BENCH.md)。
+
 对照 `83c7515`，63 项嵌入负载中有 57 项更快，旧版与新版耗时的配对比中位数为 1.594×。四槽消息预览中，SIMD 对长段混合 UTF-8 有收益，短消息收益不稳定。已加载的业务函数仍慢于 PHP CLI。下表分别给出调用成本、吞吐量和客户端延迟。
 
 [消息预览](#preview) · [字符串与 JSON](#text) · [关闭 AVX2](#portable) · [会话](#sessions) · [宿主调用](#embedding) · [规则与 HTTP](#runtime) · [脚本回归](#scripts) · [延迟](#latency) · [GC](#soak)
@@ -9,7 +11,7 @@
 ## 如何读表
 
 - 本机为 Intel Core Ultra 5 225H，14 个逻辑 CPU，Linux 7.0.0-48 amd64。使用 Go 1.27.5、`GOAMD64=v1`、`CGO_ENABLED=0`、`GOGC=100`，未启用 PGO。单 P 绑定 CPU 2，多 P 默认由系统调度。CPU 频率未锁定。另行标明的表格会改变绑核方式、工具链、GC 目标或实验开关。
-- 旧版为 [`83c7515`](https://github.com/AliceSync/go-php/commit/83c7515bc450df1210b3888e2cf7dad09d1e2740)。[旧版清单](bench/83c7515-source.sha256)与[新版清单](bench/source.sha256)固定两边的代码和测试输入。版本对照使用默认构建。SIMD 对照使用同一版源码，改变 `GOEXPERIMENT=simd`。
+- 旧版为 [`83c7515`](https://github.com/AliceSync/go-php/commit/83c7515bc450df1210b3888e2cf7dad09d1e2740)。[旧版清单](bench/83c7515-source.sha256)与[新版清单](https://github.com/AliceSync/go-php/blob/96bd628de90d20a777646c3963c7a8f20bdb2df0/docs/bench/source.sha256)固定两边的代码和测试输入。版本对照使用默认构建。SIMD 对照使用同一版源码，改变 `GOEXPERIMENT=simd`。
 - 耗时列取对应系列的中位数，单位为 ns/op，越小越好。并行测试的 ns/op 是经过时间除以完成次数，单请求延迟单独测量。分配列按旧版 → 新版或默认 → SIMD 排列，相同值只写一次。偶数个样本取中间两数的均值，因此分配次数也可能显示小数。
 - 配对比先按同轮两次耗时相除，再取中位数。例如旧÷新为 2× 表示新版约用一半时间。它可能不同于两列中位数直接相除。胜出轮数表示分母一方更快的轮数。汇总中各项权重相等。小幅波动只描述本次测量结果。
 

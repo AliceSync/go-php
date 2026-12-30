@@ -3,6 +3,7 @@ package php
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -112,7 +113,7 @@ func (r *run) initThrowable(o *object, a arguments, f *frame) {
 		values[param], seen[param] = v, true
 	}
 	ex := o.exception
-	strict := f != nil && f.fn.strict
+	strict := !a.callback && f != nil && f.fn.strict
 	message, code := ex.data.Message, ex.data.Code
 	if seen[0] {
 		if values[0].kind == KindObject && !strict {
@@ -151,7 +152,7 @@ func (r *run) throwableMethod(o *object, name string, a arguments, f *frame) (Va
 	case "__construct":
 		r.initThrowable(o, a, f)
 		return Null(), true
-	case "getmessage", "getcode", "getfile", "getline", "getprevious", "gettrace", "gettraceasstring":
+	case "__tostring", "getmessage", "getcode", "getfile", "getline", "getprevious", "gettrace", "gettraceasstring":
 		if len(a.values) != 0 {
 			fail("ArgumentCountError", "%s::%s() expects 0 arguments", o.class.name, name)
 		}
@@ -171,16 +172,63 @@ func (r *run) throwableMethod(o *object, name string, a arguments, f *frame) (Va
 		return ex.previous, true
 	case "gettrace":
 		return r.traceArray(ex.data.Trace), true
+	case "__tostring":
+		return r.throwableString(o), true
 	default:
 		var b strings.Builder
-		for i, t := range ex.data.Trace {
-			r.alloc(64 + len(t.File) + len(t.Class) + len(t.Function))
-			fmt.Fprintf(&b, "#%d %s(%d): %s%s%s()\n", i, t.File, t.Line, t.Class, t.Type, t.Function)
-		}
-		r.alloc(32)
-		fmt.Fprintf(&b, "#%d {main}", len(ex.data.Trace))
+		r.writeTrace(&b, ex.data.Trace)
 		return String(b.String()), true
 	}
+}
+
+func (r *run) writeTrace(b *strings.Builder, trace []TraceFrame) {
+	for i, t := range trace {
+		r.alloc(64 + len(t.File) + len(t.Class) + len(t.Function))
+		r.byteWork(len(t.File) + len(t.Class) + len(t.Function))
+		fmt.Fprintf(b, "#%d ", i)
+		r.writeCharged(b, t.File)
+		fmt.Fprintf(b, "(%d): ", t.Line)
+		r.writeCharged(b, t.Class)
+		b.WriteString(t.Type)
+		r.writeCharged(b, t.Function)
+		b.WriteString("()\n")
+	}
+	r.alloc(32)
+	fmt.Fprintf(b, "#%d {main}", len(trace))
+}
+
+// Use only script-visible fields. In particular never format Error.Cause,
+// Go callback arguments or host stack frames. Walk previous iteratively.
+func (r *run) throwableString(o *object) Value {
+	var chain []*object
+	for {
+		r.step(1)
+		r.alloc(8)
+		chain = append(chain, o)
+		prev := o.exception.previous
+		if prev.IsNull() {
+			break
+		}
+		o = prev.obj()
+	}
+	var out strings.Builder
+	for i := len(chain) - 1; i >= 0; i-- {
+		r.step(1)
+		if i != len(chain)-1 {
+			r.writeText(&out, "\n\nNext ")
+		}
+		e := &chain[i].exception.data
+		r.writeText(&out, chain[i].class.name)
+		if e.Message != "" {
+			r.writeText(&out, ": ")
+			r.writeText(&out, e.Message)
+		}
+		r.writeText(&out, " in ")
+		r.writeText(&out, e.File)
+		r.writeText(&out, ":"+strconv.Itoa(e.Line)+"\nStack trace:\n")
+		r.writeTrace(&out, e.Trace)
+	}
+	return String(out.String())
 }
 
 func (r *run) traceArray(trace []TraceFrame) Value {

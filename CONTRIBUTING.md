@@ -17,6 +17,8 @@ bash scripts/test.sh race
 
 `race` 需要已安装的可信 C 编译器。首次核对外部用例时运行 `bash scripts/test.sh upstream`，随后可用 `bash scripts/test.sh offline` 复测。上游 PHPT 正文只进本地缓存。详见[数据边界、清单审核与原生对照](docs/TESTING.md)。
 
+修改内置函数时，同步更新[签名](builtin_args.go)、[可执行示例](examples/builtins/catalog.go)和[行为用例](builtin_v2_test.go)。用 `go run ./examples/builtins -markdown > docs/BUILTINS.md` 生成手册，再按[测试指南](docs/TESTING.md#builtin-checks)核对示例、引用写回和错误类别。
+
 修改文本路径时，先跑默认构建，再用 `GOEXPERIMENT=simd bash scripts/test.sh check`。在 amd64 上增加 `GODEBUG=cpu.avx2=off GOEXPERIMENT=simd go test -count=1 ./...`。向量加载不得越过切片边界，非法输入、尾部字符、取消和预算须有测试。见[字符串和 JSON 的原生对照](docs/TESTING.md#reference)。
 
 修改[Web 示例](docs/WEB.md)时，用 `go test ./pool ./examples/web` 核对并发与计价。更改 `pricing.php` 后，审核差异和预期金额，再更新[原生对照](examples/web/native_test.go)中固定的 SHA-256。`go test -tags loopback -run '^TestLoopback$' -count=1 -v ./examples/web` 只在回环地址临时监听。

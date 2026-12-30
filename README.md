@@ -2,7 +2,7 @@
 
 在 Go 进程内执行 **PHP 8 语法子集**。Go 提供函数和数据，PHP 编写规则、操作对象、排序并返回结果。只依赖 Go 标准库，无需安装 PHP 或启用 cgo。[MIT 许可](LICENSE)
 
-[六组 PHP 示例](docs/SHOWCASE.md) · [Web 示例与虚拟机池](docs/WEB.md) · [使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/EMBEDDING_BENCH.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
+[内置函数手册](docs/BUILTINS.md) · [六组 PHP 示例](docs/SHOWCASE.md) · [Web 示例与虚拟机池](docs/WEB.md) · [使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/BUILTIN_BENCH.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
 
 **适用范围**　适合经过审核的规则脚本。没有完整的 PHP 标准库、Composer 自动加载或 Web 请求环境。支持 SPL 自动加载。`require` 和 `include` 只访问宿主提供的模块或虚拟文件系统。运行不可信代码需要[进程隔离](SECURITY.md)。
 
@@ -22,10 +22,12 @@ go run ./examples/embed
 小余 / 53
 ```
 
-## JSON、字符串与 Go 会话
+## 内置函数、错误与 Go 会话
 
 | 示例 | 运行方式 | 行为 |
 | --- | --- | --- |
+| [内置函数手册](docs/BUILTINS.md) | `go run ./examples/builtins` | 验证 102 个函数示例，再运行 Go 提供单价、PHP 计算订单的流程。加 `-list` 看清单，传 `array_column` 等名称查看单项 |
+| [错误处理](docs/ERRORS.md) | `go run ./examples/errors -all` | 捕获 Go 抛出的异常、向运行中的 PHP 投递错误、检查未捕获异常和诊断、识别超限和强制停止，验证池复用 |
 | [消息预览](examples/json/) | `go run ./examples/json` | 解码 JSON，把超过整数范围的编号保留为字符串，用 `mb_strlen` 和 `mb_substr` 按码点截取，使用 `JsonSerializable` 限定输出字段 |
 | [订单开票](examples/session/) | `go run ./examples/session` | Go 从池里借用一个 VM，构造 PHP 对象、调用方法，读取生成器，再归还槽位。账单合计 3,885 美分 |
 
@@ -85,9 +87,7 @@ go run ./examples/web
 
 ## 在 Go 项目中调用
 
-模块路径为 [`github.com/AliceSync/go-php`](https://github.com/AliceSync/go-php)，包名为 `php`。在已有 Go 模块中运行 `go get github.com/AliceSync/go-php@latest`。没有版本标签时，Go 可能解析到默认分支的伪版本。生产项目建议固定已审核的版本。[发布和安装验证](docs/RELEASING.md)
-
-**从 `83c7515` 升级**　先检查 [Go 绑定与新增内建函数的重名冲突](docs/TEXT_JSON.md)，构造 `pool.Probe` 时[显式写出字段名](docs/SESSION.md#失败和预热)。使用[预编译包](docs/OPCODE.md)时，先升级运行时，再重新编译和封装脚本。
+模块路径为 [`github.com/AliceSync/go-php`](https://github.com/AliceSync/go-php)，包名为 `php`。在已有 Go 模块中运行 `go get github.com/AliceSync/go-php@latest`。本仓库的文档和示例以当前源码为准。接入前检查[重名与部署顺序](docs/UPGRADING.md)。
 
 本地联调时，假设调用方与 `go-php/` 同级，在调用方的 `go.mod` 中加入以下两行。
 
@@ -138,21 +138,17 @@ bash scripts/test.sh offline     # 严格使用本地缓存
 
 ## 性能
 
-Linux amd64，Go 1.27.5，PHP 8.5.4。下表取耗时中位数，配对比按同一轮的对照耗时除以新版耗时后再取中位数。版本对照使用 `83c7515`，向量对照使用同一版源码的默认构建。
+Linux amd64，Go 1.27.5 默认构建，对照 PHP 8.5.4 的 CLI、OPcache 和 tracing JIT。函数调用复用已加载的程序，不计进程启动或编译。以下结果取自同一台机器。
 
 | 负载 | 实测结果 |
 | --- | --- |
-| [63 项嵌入对照](docs/EMBEDDING_BENCH.md#embedding) | 57 项更快，配对比中位数 1.594×。最慢的相对表现为 `Run/Sum10K` 的 0.964× |
-| [Go 连续调用 PHP 16 次](docs/EMBEDDING_BENCH.md#sessions) | 单工作者分开借用 VM 耗时 8.67 µs，共享一次会话耗时 1.48 µs |
-| [64 KiB 混合 UTF-8 计数](docs/EMBEDDING_BENCH.md#text) | `mb_strlen` 从 25,325 ns 降至 10,668 ns。全部 91 项字符串和 JSON 用例中，SIMD 有 33 项更快，配对比中位数 0.990× |
-| [四槽池预览长消息](docs/EMBEDDING_BENCH.md#preview) | 四个工作者处理 2,048 码点的消息，默认每秒 25.7 万条，SIMD 每秒 37.4 万条。短消息没有稳定收益 |
-| [64 项回归](docs/EMBEDDING_BENCH.md#scripts) | 51 项更快，配对比中位数 1.101×。延长复测后，`replaceOutliers` 和 `bitScore` 仍比旧版慢约 6% 和 5% |
-| [50 个固定脚本](docs/EMBEDDING_BENCH.md#scripts) | 相对 PHP CLI、OPcache 和 tracing JIT，分别有 40、40、24 项更快。部分用例可以用公式合并循环 |
-| [规则、VM 与进程内 HTTP](docs/EMBEDDING_BENCH.md#runtime) | 19 项中有 9 项更快，配对比中位数 0.998× |
+| [11 个内置函数场景](docs/BUILTIN_BENCH.md#builtins) | 每次处理 128 项。相比 CLI、OPcache、JIT，分别有 9、9、8 项更快。清理、拆分、拼接并累计长度为 2,505 ns，PHP CLI 为 7,949.9 ns |
+| [返回完整文本和 JSON](docs/BUILTIN_BENCH.md#builtins) | 导出 128 行文本和生成 64 项发票 JSON 的耗时分别为 PHP CLI 的 0.678× 和 2.026× |
+| [六个业务函数](docs/BUILTIN_BENCH.md#calls) | 轮换 18 组输入，Go 调用 PHP 的耗时为原生 CLI 的 3.460× 至 6.285× |
+| [共享 VM 池](docs/BUILTIN_BENCH.md#pool) | 1、4、8、14 个槽位每秒分别完成 254,907、593,824、611,621、337,667 次调用。这里只计总吞吐 |
+| [64 项回归](docs/BUILTIN_BENCH.md#paired) | 与 v0.1.0 逐轮配对，42 项耗时较低，旧版耗时除以当前耗时的中位数为 1.010× |
 
-单独调用六个已加载的业务函数时，Go VM 的耗时仍为关闭 OPcache 的 PHP CLI 的 **3.555 至 7.010 倍**。脚本结构、输入和宿主调用次数都会影响结果。建议用生产负载决定是否启用实验 SIMD，并按[排队延迟](docs/EMBEDDING_BENCH.md#latency)选择池大小。
-
-[实测明细、慢项和原始数据](docs/EMBEDDING_BENCH.md) · [复测命令](docs/BENCHMARKING.md) · [优化条件](docs/OPTIMIZER.md) · [多文件项目历史对照](docs/PROJECT_BENCH.md)
+[原始数据与慢项](docs/BUILTIN_BENCH.md) · [拼接、数组与新建会话](docs/BUILTIN_BENCH.md#focused) · [隔离与 GC 长测](docs/BUILTIN_BENCH.md#gc) · [复测命令](docs/BENCHMARKING.md) · [执行计划与回退](docs/OPTIMIZER.md) · [嵌入与 SIMD 历史数据](docs/EMBEDDING_BENCH.md)
 
 ## 更多示例与文档
 

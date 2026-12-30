@@ -10,6 +10,8 @@
 
 ## 字符串
 
+[函数签名与示例](BUILTINS.md) · [单项运行](../examples/builtins/) · [内置函数对照](TESTING.md#builtin-checks)
+
 用 `function_exists('mb_strlen')` 或 `function_exists('json_validate')` 查询当前 VM 的可用函数。查询包含 Go 绑定，按字面名称查找，不补当前命名空间。一个函数可用不代表整个扩展已实现。
 
 | PHP 函数 | 返回值与边界 |
@@ -21,15 +23,25 @@
 | `strpos($haystack, $needle, $offset = 0)` | 返回首次匹配的字节偏移，未找到返回 `false`。位置 0 和未找到必须用 `===` 区分。起始偏移超界抛 `ValueError` |
 | `str_contains`、`str_starts_with`、`str_ends_with` | 两个参数 `$haystack`、`$needle`。按字节区分大小写。空查找串返回 `true` |
 | `strtoupper($string)`、`strtolower($string)` | 仅转换 ASCII 字母，其他字节原样保留 |
+| `mb_strpos($haystack, $needle, $offset = 0, $encoding = null)` | 以字符为单位返回位置，负偏移从尾部算，越界抛 `ValueError`。未命中返回 `false` |
+| `mb_strtolower`、`mb_strtoupper` | 支持全字符大小写映射，如 `Straße` 转大写得到 `STRASSE`，`ΟΣ` 转小写得到 `ος`。输出长度可能改变 |
+| `trim`、`ltrim`、`rtrim` | 按字节匹配字符清单，支持 `a..z`，不按 Unicode 空白分类 |
+| `explode`、`implode` | 分隔符为空时 `explode` 抛 `ValueError`。正数限制分段数量，0 按 1 处理，负数舍弃末尾若干段。`implode` 接受单个数组或分隔符后接数组 |
+| `str_replace` | 可依次替换多个查找串，数组主题保留键。第四个参数需为可写位置，记录总替换次数 |
+| `sprintf`、`number_format` | 字节宽度和精度、参数选择及限制见[兼容表](COMPATIBILITY.md#builtins)。`number_format` 支持负小数位和自定义分隔符 |
 
 截取时负起点从末尾算，负长度表示去掉末尾的相应长度。省略长度或显式传 `null` 取到末尾。超出范围的起点会截到边界。UTF-8 使用 mbstring 的无效序列分组规则，例如 `"\xe1\x80A"` 计作两个字符，截取全部得到 `"?A"`。不按字形簇计数，不做 Unicode 规范化。
 
 | 函数 | 接受的编码 |
 | --- | --- |
-| `mb_strlen` 和 `mb_substr` | UTF-8、8bit、ASCII、ISO-8859-1、Windows-1252、UTF-16、UTF-32、UCS-2、UCS-4，含后四项的 BE 和 LE 变体 |
+| `mb_strlen`、`mb_substr`、`mb_strpos`、`mb_strtolower`、`mb_strtoupper` | UTF-8、8bit、ASCII、ISO-8859-1、Windows-1252、UTF-16、UTF-32、UCS-2、UCS-4，含后四项的 BE 和 LE 变体 |
 | 仅 `mb_strlen` | GBK、GB18030、GB18030-2022、GB2312、BIG5、SJIS（含 Shift_JIS）、SJIS-win、CP932 |
 
 编码名不区分 ASCII 大小写。常用别名包括 `UTF8`、`binary`、`latin1` 和 `CP936`，完整列表见[编码表](../mbstring.go)。`null` 始终选 UTF-8。未实现进程级配置、编码检测、跨编码转换和其他 mbstring 接口。编码名不受支持、超过 64 字节或含 NUL 时抛 `ValueError`。部分版本的 PHP 会把编码名截断到 NUL，本项目明确拒绝。不要用长度函数验证输入编码。
+
+**异常输入**　`mb_strpos` 按前导字节宽度前进，从末尾倒数时跳过续字节，结果按匹配前的非续字节数计算。损坏的 UTF-8 上，搜索位置可能与 `mb_strlen` 的长度口径不同。[PHP 8.5.4 的搜索实现](https://github.com/php/php-src/blob/php-8.5.4/ext/mbstring/mbstring.c#L1749-L1817)
+
+[原生对照](../builtin_mb_vectors_test.go)覆盖 1,392 组编码输入，每组测试 6 个偏移和两种大小写变换。其中 265 组含损坏的 UTF-8。若正向偏移按前导字节宽度前进后会越过缓冲区，VM 直接抛 `ValueError`，不依赖原生库对这类输入的处理。截断序列边界由 [Go 测试](../mbsearch_test.go)单独检查。需要按位置切分字段时，建议先用 Go 的 `utf8.ValidString` 校验输入和搜索串。Unicode 版本及少见的组合字符上下文也可能影响大小写映射。
 
 下列边界与本机 PHP 8.5.4 对照过，见[原生测例](../scripts/mb_reference_test.go)。
 
@@ -118,6 +130,6 @@ GOEXPERIMENT=simd go run ./examples/json
 - JSON 遇到转义、控制字符或非法序列时，回到逐字节检查。已扫描的片段长度在 192 至 1,023 字节之间时，本次轮询窗口不再尝试向量扫描。通用向量路径的上限是 2,559 字节。`WithOptimizations(false)` 关闭 VM 执行计划和 [JSON 列表与短记录批处理](OPTIMIZER.md)。要禁用实验向量实现，使用默认构建或加 `-tags purego`。
 - 在 Linux amd64 上执行 `python3 -I scripts/bench-text.py --simd --no-avx2` 可单独比较通用向量路径。该开关同时对两份 Go 测试程序禁用 AVX2。正式部署仍需在目标硬件复测。
 
-这些标准库接口仍是实验功能，建议固定 Go 工具链。不要手工设置 `-tags goexperiment.simd`。启用方式见 [Go 1.26](https://go.dev/doc/go1.26) 和 [Go 1.27](https://go.dev/doc/go1.27) 的发布说明。[测试命令](TESTING.md) · [内建函数对照](EMBEDDING_BENCH.md#text) · [消息预览吞吐](EMBEDDING_BENCH.md#preview)
+这些标准库接口仍是实验功能，建议固定 Go 工具链。不要手工设置 `-tags goexperiment.simd`。启用方式见 [Go 1.26](https://go.dev/doc/go1.26) 和 [Go 1.27](https://go.dev/doc/go1.27) 的发布说明。[测试命令](TESTING.md) · [内置函数对照](EMBEDDING_BENCH.md#text) · [消息预览吞吐](EMBEDDING_BENCH.md#preview)
 
 PHP 手册可查 [mb_strlen](https://www.php.net/manual/en/function.mb-strlen.php)、[mb_substr](https://www.php.net/manual/en/function.mb-substr.php)、[json_encode](https://www.php.net/manual/en/function.json-encode.php)、[json_decode](https://www.php.net/manual/en/function.json-decode.php)、[json_validate](https://www.php.net/manual/en/function.json-validate.php) 和 [json_last_error](https://www.php.net/manual/en/function.json-last-error.php)。

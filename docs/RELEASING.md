@@ -4,7 +4,7 @@
 
 ## 选择版本
 
-本文用 `v0.1.0` 演示第一次发布。如何选择版本号、何时使用 `-rc`，见[发布速查](VERSIONING.md)。`v0` 和 `v1` 沿用当前模块路径。从 `v2` 开始，模块路径和项目内导入路径都要带相应主版本后缀，例如 `github.com/AliceSync/go-php/v2`。[Go 版本号规则](https://go.dev/doc/modules/version-numbers)
+本文用 `v0.2.0` 演示下一次发布。如何选择版本号、何时使用 `-rc`，见[发布速查](VERSIONING.md)。`v0` 和 `v1` 沿用当前模块路径。从 `v2` 开始，模块路径和项目内导入路径都要带相应主版本后缀，例如 `github.com/AliceSync/go-php/v2`。[Go 版本号规则](https://go.dev/doc/modules/version-numbers)
 
 ## 检查候选提交
 
@@ -23,11 +23,7 @@
 )
 ```
 
-本版要求 Go 1.26 或更新版本。若对外提供 SIMD 构建，另用 `GOEXPERIMENT=simd bash scripts/test.sh check` 测试。发布时要告知调用者以下变化。
-
-- 新增内建函数、类与常量可能与原有注册冲突，见[迁移说明](TEXT_JSON.md)。
-- `pool.Probe` 增加 `Session` 字段。旧式无字段名的复合字面量要改为[带字段名写法](SESSION.md)。
-- 部署新脚本前先更新加载器。旧版无法加载带新指令或交集类型标志的[字节码](OPCODE.md)。单个生成器作为末尾展开参数时，旧版可能加载成功但在执行时抛 `TypeError`。
+本版要求 Go 1.26 或更新版本。若对外提供 SIMD 构建，另用 `GOEXPERIMENT=simd bash scripts/test.sh check` 测试。发布说明应列出[重名处理和字节码兼容范围](UPGRADING.md)。运行 `go test ./examples/builtins ./examples/errors` 确认手册与可执行示例同步。
 
 按[测试指南](TESTING.md)在受信的本机工具链上运行竞态检测和原生对照。审核新增文件、示例和测试数据，确认没有密钥或本机缓存。提交准备发布的修改，检查 `git log -1` 指向预期提交。
 
@@ -37,7 +33,7 @@
 
 ```bash
 git remote get-url origin
-git ls-remote --tags origin refs/tags/v0.1.0
+git ls-remote --tags origin refs/tags/v0.2.0
 ```
 
 确认第二条命令查询成功且没有输出后执行。
@@ -49,12 +45,12 @@ git ls-remote --tags origin refs/tags/v0.1.0
   test -z "$(git status --porcelain)"
   commit=$(git rev-parse HEAD)
   git push origin main
-  git tag -a v0.1.0 "$commit" -m "go-php v0.1.0"
-  git push origin refs/tags/v0.1.0
+  git tag -a v0.2.0 "$commit" -m "go-php v0.2.0"
+  git push origin refs/tags/v0.2.0
 )
 ```
 
-如标签已经在本地创建，仅最后一步失败，核对 `git show v0.1.0` 后重试标签推送。已公开版本可能被代理和校验数据库长期记录，不要移动、覆盖或重用标签。修复用新版本，例如 `v0.1.1`。[版本维护](https://go.dev/doc/modules/managing-source)
+如标签已经在本地创建，仅最后一步失败，核对 `git show v0.2.0` 后重试标签推送。已公开版本可能被代理和校验数据库长期记录，不要移动、覆盖或重用标签。修复用新版本，例如 `v0.2.1`。[版本维护](https://go.dev/doc/modules/managing-source)
 
 ## 验证公开下载
 
@@ -67,15 +63,15 @@ git ls-remote --tags origin refs/tags/v0.1.0
   cd "$work"
   export GOWORK=off GOPROXY=https://proxy.golang.org
   go mod init example.org/check
-  go list -m github.com/AliceSync/go-php@v0.1.0
-  go get github.com/AliceSync/go-php@v0.1.0
+  go list -m github.com/AliceSync/go-php@v0.2.0
+  go get github.com/AliceSync/go-php@v0.2.0
   go mod verify
   go build github.com/AliceSync/go-php github.com/AliceSync/go-php/pool
 )
 ```
 
-`go list` 应返回 `github.com/AliceSync/go-php v0.1.0`。若代理暂时找不到版本，先确认仓库公开、标签可见、标签中的 `go.mod` 路径和大小写正确，再稍后重试。文档可在 [pkg.go.dev](https://pkg.go.dev/github.com/AliceSync/go-php) 查看，收录可能有延迟。[收录与许可说明](https://pkg.go.dev/about)
+`go list` 应返回 `github.com/AliceSync/go-php v0.2.0`。若代理暂时找不到版本，先确认仓库公开、标签可见、标签中的 `go.mod` 路径和大小写正确，再稍后重试。文档可在 [pkg.go.dev](https://pkg.go.dev/github.com/AliceSync/go-php) 查看，收录可能有延迟。[收录与许可说明](https://pkg.go.dev/about)
 
 ## 下游项目安装
 
-在已有 Go 模块内运行 `go get github.com/AliceSync/go-php@v0.1.0`，参考[嵌入示例](../example_test.go)和[虚拟机池](../pool/example_test.go)。只需要打包工具时运行 `go install github.com/AliceSync/go-php/cmd/gophp@v0.1.0`。以上版本号须替换为实际发布的标签。
+在已有 Go 模块内运行 `go get github.com/AliceSync/go-php@latest`，参考[嵌入示例](../example_test.go)和[虚拟机池](../pool/example_test.go)。只需要打包工具时运行 `go install github.com/AliceSync/go-php/cmd/gophp@latest`。需要复现指定版本时，把 `@latest` 换成已发布的标签。

@@ -128,14 +128,14 @@ func TestInlineReadonlyProperties(t *testing.T) {
 		for _, fast := range []bool{true, false} {
 			vm := New(WithOptimizations(fast))
 			got, e := vm.Run(nil, p)
-			if e != nil || got != Int(234) || !vm.classes["data"].inlineFields {
+			if e != nil || got != Int(234) || !vm.classNamed("data").inlineFields {
 				t.Fatal(params, got, e)
 			}
 		}
 	}
 	vm := New()
 	_, e := vm.Eval(nil, `class MixedRow{function __construct(public readonly int $x,public $y){}}`)
-	if e != nil || vm.classes["mixedrow"].inlineFields {
+	if e != nil || vm.classNamed("mixedrow").inlineFields {
 		t.Fatal("mixed layout", e)
 	}
 }

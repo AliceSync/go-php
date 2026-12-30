@@ -76,13 +76,19 @@ func TestAppendHintPreservesSemantics(t *testing.T) {
 			must(t, err)
 			p, err = php.LoadProgram(b)
 			must(t, err)
-			for n := 0; n <= 10; n++ {
+			for _, n := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 128, 256, 257} {
 				rows := make([]php.Value, n)
 				for i := range rows {
 					rows[i] = php.Int(int64(i + 1))
 				}
 				input := map[string]php.Value{"in": php.List(rows...)}
-				checkPlanBudget(t, p, input, n == 4)
+				if n <= 10 {
+					checkPlanBudget(t, p, input, n == 4)
+				} else {
+					for _, limits := range []php.Limits{{}, {MaxMemory: 65536}, {MaxMemory: 1 << 18}, {MaxSteps: 50}} {
+						sameExecution(t, p, limits, input)
+					}
+				}
 				sameExecution(t, p, php.Limits{MaxArray: max(n, 1)}, input)
 			}
 		})

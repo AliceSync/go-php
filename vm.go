@@ -75,45 +75,46 @@ type staticKey struct {
 // Do not copy it. Only InjectError is designed for concurrent use with
 // execution. Use the Call passed to a native function for reentry.
 type VM struct {
-	lastFn       *function // most recently resolved PHP function, never a caller-provided string
-	projections  []projection
-	orderBuf     []fieldPair
-	memoBuf      *recursionCache
-	modules      *Modules
-	project      *Project
-	prefixes     map[string]string
-	loaders      []Value
-	fsys         *moduleFS
-	included     map[string]bool
-	lastError    *Error
-	observe      func(context.Context, ErrorEvent)
-	diagnostics  *diagnosticState
-	gate         atomic.Pointer[errorRequest]
-	last         Stats
-	state        run
-	noFast       bool
-	noAdaptive   bool
-	typeRollback bool // failed class or enum initialization may shrink a large map
-	jsonError    jsonCode
-	heat         [16]uint8
-	adaptive     *adaptiveCache
-	id           *owner
-	limits       Limits
-	out          io.Writer
-	globals      globalTable
-	consts       map[string]Value
-	funcs        map[string]*function
-	native       map[string]*nativeBinding
-	classes      map[string]*class
-	enums        map[*class]*enumState
-	fieldValues  map[*field]*fieldState
-	statics      map[staticKey]*Value
-	scratch      []*frame
-	finished     [2]*genFrame  // cleared storage from fully finished generators
-	cleared      *reuseBuffers // opt-in, outside the current session and its high-water marks
-	sortBuf      []int64
-	spare        *array
-	inspect      *inspection
+	lastFn         *function // most recently resolved PHP function, never a caller-provided string
+	projections    []projection
+	orderBuf       []fieldPair
+	memoBuf        *recursionCache
+	modules        *Modules
+	project        *Project
+	prefixes       map[string]string
+	loaders        []Value
+	fsys           *moduleFS
+	included       map[string]bool
+	lastError      *Error
+	observe        func(context.Context, ErrorEvent)
+	diagnostics    *diagnosticState
+	gate           atomic.Pointer[errorRequest]
+	last           Stats
+	state          run
+	noFast         bool
+	noAdaptive     bool
+	typeRollback   bool // failed class or enum initialization may shrink a large map
+	jsonError      jsonCode
+	heat           [16]uint8
+	adaptive       *adaptiveCache
+	id             *owner
+	limits         Limits
+	out            io.Writer
+	globals        globalTable
+	consts         map[string]Value
+	funcs          map[string]*function
+	native         map[string]*nativeBinding
+	initialClasses *classPlan // first immutable group, never used as a write target
+	classes        map[string]*class
+	enums          map[*class]*enumState
+	fieldValues    map[*field]*fieldState
+	statics        map[staticKey]*Value
+	scratch        []*frame
+	finished       [2]*genFrame  // cleared storage from fully finished generators
+	cleared        *reuseBuffers // opt-in, outside the current session and its high-water marks
+	sortBuf        []int64
+	spare          *array
+	inspect        *inspection
 }
 
 func New(options ...Option) *VM {
@@ -161,10 +162,28 @@ func (g *globalTable) bind(name string, ref Value) {
 func (vm *VM) global(name string) Value {
 	p := vm.globals.lookup(name)
 	if p.kind != kindRef {
-		p = Value{kind: kindRef, data: &Value{kind: kindUndefined}}
+		p = vm.newGlobalCell()
 		vm.globals.bind(name, p)
 	}
 	return p
+}
+
+// A reusable cell remains a separate allocation. No alias may pin other
+// globals, and no pointer into the VM itself is stored in a PHP value.
+func (vm *VM) newGlobalCell() Value {
+	b := vm.cleared
+	if b == nil || b.active == len(b.globals) {
+		return Value{kind: kindRef, data: &Value{kind: kindUndefined}}
+	}
+	cell := b.globals[b.active]
+	if cell == nil {
+		cell = new(bindingCell)
+		b.globals[b.active] = cell
+	}
+	b.active++
+	cell.bindings = 1
+	cell.value.kind = kindUndefined
+	return Value{kind: kindRef, n: 1, data: cell}
 }
 func (vm *VM) define(name string, v Value) {
 	if _, ok := builtinConstants[name]; ok {
@@ -438,7 +457,7 @@ func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, erro
 	if len(args) > 0 && len(args) <= 3 && args[0].kind == KindInt && !vm.noFast && vm.limits.Timeout == 0 &&
 		(ctx == nil || ctx == context.Background() || ctx == context.TODO()) && len(vm.scratch) > 0 {
 		fn := vm.lastFn
-		if fn != nil && fn.name == name && (fn.leaf != nil || fn.paths != nil || fn.formula != nil) &&
+		if fn != nil && fn.name == name && fn.hasScalar() &&
 			vm.scratch[0] != nil && int(vm.scratch[0].charged) >= fn.size && vm.limits.MaxDepth > 0 {
 			if y, cost, ok := fn.scalarResult(args, vm.limits.MaxSteps); ok {
 				vm.lastError = nil
@@ -635,6 +654,7 @@ type run struct {
 	observerFailed           bool
 	argvBusy                 bool
 	jsonNesting              uint16 // bounded by maxJSONNesting
+	listHints                uint16 // total slots speculatively reserved for longer projections
 	activeSerializer         *object
 	nestedSerializers        map[*object]bool
 }
@@ -784,8 +804,9 @@ func (vm *VM) Reset() error { return vm.reset(false) }
 
 // ResetForReuse starts a new PHP session just like Reset. It may retain
 // cleared storage for eight ordinary frames (up to 256 slots each, 1024
-// in total), two completed generator frames (up to 32 slots each) and small
-// session tables. The next execution is charged as a cold session.
+// in total), two completed generator frames (up to 32 slots each), up to
+// 16 unaliased global cells and small session tables. The next execution
+// is charged as a cold session.
 // Use Reset to release this storage. Neither method resets Go callbacks.
 func (vm *VM) ResetForReuse() error { return vm.reset(true) }
 
@@ -806,6 +827,7 @@ func (vm *VM) reset(reuse bool) error {
 	// a much larger backing table. Reuse only monotone, small tables.
 	// Project VMs repeatedly publish the same bounded subset of types
 	// and paths. Reuse only cleared buckets, never declaration values.
+	vm.initialClasses = nil
 	if reuse && vm.project != nil && !vm.typeRollback && len(vm.classes) <= 1024 {
 		clear(vm.classes)
 	} else {
@@ -854,8 +876,12 @@ func resetTable[K comparable, V any](m map[K]V, reuse bool) map[K]V {
 // Only ResetForReuse creates this storage. A VM used for a single
 // session pays for neither idle frame pointers nor a free field list.
 type reuseBuffers struct {
-	frames [8]*frame
-	fields []*fieldState
+	// Each use starts at zero. Discard the pointer (not the contents)
+	// on promotion to a PHP alias, including argument and capture paths.
+	globals [16]*bindingCell
+	active  int
+	frames  [8]*frame
+	fields  []*fieldState
 }
 
 // Keep only inert allocation buffers. Generators own separate suspended
@@ -864,6 +890,15 @@ func (vm *VM) keepFrames() {
 	if vm.cleared == nil {
 		vm.cleared = new(reuseBuffers)
 	}
+	b := vm.cleared
+	for i, cell := range b.globals[:b.active] {
+		if cell.escaped {
+			b.globals[i] = nil
+		} else {
+			*cell = bindingCell{}
+		}
+	}
+	b.active = 0
 	// A shallow invocation may leave deeper buffers untouched. Count
 	// those against the same bound as the frames returned by this run.
 	remaining := 1024

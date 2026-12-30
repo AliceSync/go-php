@@ -56,7 +56,7 @@ func (r *run) indexValue(v, index Value, quiet bool) Value {
 		}
 		return String(v.str()[i : i+1])
 	case KindObject, KindClosure:
-		fail("Error", "object cannot be indexed")
+		return r.overloadedRead(v, index, quiet, false)
 	}
 	if !quiet {
 		r.diagnose(DiagnosticInvalidOffset)
@@ -69,25 +69,58 @@ func (f *frame) memberName(a access) string {
 	}
 	return a.name
 }
+func (r *run) overloadedRead(v, index Value, quiet, existsOnly bool) Value {
+	if !implements(v, "arrayaccess") {
+		fail("Error", "object cannot be indexed")
+	}
+	if quiet {
+		exists := r.accessMethod(v, "offsetexists", index).Bool()
+		if !exists {
+			return Null()
+		}
+		// The following ISSET instruction only tests for null. An existing
+		// offset can legally contain null, and isset must never call offsetGet.
+		if existsOnly {
+			return Bool(true)
+		}
+	}
+	return r.accessMethod(v, "offsetget", index)
+}
+
+func (r *run) accessMethod(obj Value, name string, args ...Value) Value {
+	r.alloc(32 * len(args))
+	return r.callMethod(obj, name, arguments{values: args}, nil)
+}
+
 func (f *frame) read(l *place, quiet bool) Value {
+	v, _ := f.readPath(l, quiet, false)
+	return v
+}
+func (f *frame) readPath(l *place, quiet, existsOnly bool) (Value, bool) {
+	indirect := false
 	if !quiet && f.r.vm.diagnostics != nil && f.slots[l.base].target().kind == kindUndefined {
 		f.r.diagnose(DiagnosticUndefinedVariable)
 	}
 	v := f.slots[l.base].read()
-	for _, a := range l.path {
+	for i, a := range l.path {
 		switch a.op {
 		case "index":
 			if a.key < 0 {
 				fail("Error", "cannot read []")
 			}
-			v = f.r.indexValue(v, f.slots[a.key], quiet)
+			if v.kind == KindObject && i == len(l.path)-1 {
+				indirect = true
+				v = f.r.overloadedRead(v, f.slots[a.key], quiet, existsOnly)
+			} else {
+				v = f.r.indexValue(v, f.slots[a.key], quiet)
+			}
 		case "static":
 			v = f.r.staticValue(v, a.name, f, quiet)
 		default:
 			v = f.r.property(v, f.memberName(a), f, quiet)
 		}
 	}
-	return v
+	return v, indirect
 }
 func (r *run) writable(p *Value) *array {
 	p = p.target()
@@ -114,6 +147,7 @@ type address struct {
 	typed    *field
 	strIndex int
 	isString bool
+	isOffset bool
 }
 
 // addressOf runs after RHS evaluation. It separates each shared array along
@@ -128,6 +162,31 @@ func (f *frame) addressOf(l *place, unset bool) address {
 		case "index":
 			if unset && (p.kind == KindNull || p.kind == kindUndefined) {
 				return address{}
+			}
+			if p.kind == KindObject && implements(*p, "arrayaccess") {
+				obj := *p
+				var index Value
+				if a.key >= 0 {
+					index = f.slots[a.key]
+				} else if unset {
+					fail("Error", "cannot unset []")
+				}
+				if last {
+					if unset {
+						r.accessMethod(obj, "offsetunset", index)
+						return address{}
+					}
+					return address{setter: obj.obj(), isOffset: true, strIndex: a.key}
+				}
+				// A by-value offsetGet result can only carry a nested change through
+				// an object handle. Separate returned arrays before mutating the copy.
+				value := r.accessMethod(obj, "offsetget", index).share()
+				if value.kind != KindObject {
+					r.diagnose(DiagnosticIndirectModification)
+				}
+				p = &value
+				typed = nil
+				continue
 			}
 			if p.kind == KindString {
 				if a.key < 0 || !last || unset {
@@ -244,6 +303,14 @@ func (f *frame) write(l *place, v Value) {
 		}
 	}
 	a := f.addressOf(l, false)
+	if a.isOffset {
+		var key Value
+		if a.strIndex >= 0 {
+			key = f.slots[a.strIndex]
+		}
+		f.r.accessMethod(Value{kind: KindObject, data: a.setter}, "offsetset", key, v)
+		return
+	}
 	if a.setter != nil {
 		f.r.hook(a.setter, "__set", a.name, f, v)
 		return

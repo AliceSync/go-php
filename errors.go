@@ -7,9 +7,11 @@ import (
 )
 
 var (
-	ErrBusy    = errors.New("PHP VM is in use")
-	ErrLimit   = errors.New("PHP resource limit exceeded")
-	ErrAborted = errors.New("PHP execution aborted by host")
+	// ErrBuiltinConflict indicates a host binding that would mask a PHP builtin.
+	ErrBuiltinConflict = errors.New("function conflicts with a PHP builtin")
+	ErrBusy            = errors.New("PHP VM is in use")
+	ErrLimit           = errors.New("PHP resource limit exceeded")
+	ErrAborted         = errors.New("PHP execution aborted by host")
 )
 
 // Abort turns a host error into a hard stop. PHP catch and finally

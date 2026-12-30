@@ -286,7 +286,7 @@ func TestOpcodeRequiredTypes(t *testing.T) {
 }
 
 func FuzzOpcode(f *testing.F) {
-	for _, src := range []string{imageFixture, `return 1;`, `for($i=0;$i<19;$i++)$a[]=$i;sort($a);`, `function g(){yield 3;}foreach(g() as $v)echo $v;`, `function g(){yield 1;} function f(...$x){return $x;} return f(...g(),...g());`} {
+	for _, src := range []string{imageFixture, builtinBenchSource, `function lines($xs){$a=[];foreach($xs as $x)$a[]=sprintf("%s",trim($x));return implode($a);}`, `return 1;`, `for($i=0;$i<19;$i++)$a[]=$i;sort($a);`, `function g(){yield 3;}foreach(g() as $v)echo $v;`, `function g(){yield 1;} function f(...$x){return $x;} return f(...g(),...g());`} {
 		p, e := Compile(src)
 		if e != nil {
 			f.Fatal(e)

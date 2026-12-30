@@ -27,7 +27,7 @@ go build -mod=readonly -buildvcs=false -o ./gophp ./cmd/gophp
 ./gophp disasm -key private-build/demo.key -aad 'prices/v3' private-build/rules.gph
 ```
 
-GPHO v1 保留原编号，依次追加 `INCLUDE`（62）、`DECLARE_TYPE`（63）和 `PREPARE_UNPACK`（64）。含交集或 DNF 类型的包还设置特性位。可复用的预链接、参数布局和调用缓存不写入包。
+GPHO v1 保留原编号，依次追加 `INCLUDE`（62）、`DECLARE_TYPE`（63）和 `PREPARE_UNPACK`（64）。含交集或 DNF 类型的包还设置特性位。可复用的预链接、参数布局、[内置调用计划](OPTIMIZER.md#builtin-plans)和调用缓存不写入包。新旧运行时可能支持不同的内置函数和对象协议，部署前检查[名称与兼容范围](UPGRADING.md)。
 
 **先升级运行时，再从可信源码重编并重新封装。** 加载成功不能保证运行时支持脚本用到的所有语义。旧包也不会自动获得新的声明时序、闭包名称或生成器展开顺序。
 

@@ -244,6 +244,9 @@ func (fn *function) planFormula() *intFormula {
 }
 
 func (fn *function) scalarResult(args []Value, remaining int64) (int64, int64, bool) {
+	if fn.localNumbers {
+		return fn.evalLocal(args, remaining)
+	}
 	if len(args) == 1 && args[0].kind == KindInt {
 		return fn.intResult(args[0].n, remaining)
 	}

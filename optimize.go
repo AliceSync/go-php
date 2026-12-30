@@ -36,22 +36,35 @@ func (f *function) optimize(g *compileGuard) {
 	f.packedLocal = f.privateLocal()
 	f.leaf = f.planLeaf()
 	f.record = f.planRecord()
+	f.collectionTest = f.planCollectionTest()
 	f.formula = f.planFormula()
 	f.mutation = f.planMutation()
 	f.paths = f.planPaths()
+	f.localNumbers = f.canEvalLocal()
 	f.order = f.planCompare()
 	f.recursive = f.pureRecursion()
 	concatEnd, matchEnd := 0, 0
+	adjacentBuiltins := false
 	for pc := range f.code {
 		if pc&255 == 0 {
 			g.poll()
 		}
 		x := &f.code[pc]
+		if x.op == opClosure {
+			x.aux.(*closureSite).fn.closureLocation().parent = f.closureLocation()
+		}
 		if x.op == opMove && pc > 0 && f.code[pc-1].op == opLoad && f.code[pc-1].a == x.b {
 			x.reclaim = f.packedLocal == x.a+1 || followedBySort(x.a, f.code[pc+1:])
 		}
 		if x.op == opCall {
 			s := x.aux.(*callSite)
+			f.planBuiltin(s)
+			if s.builtin != nil && s.name == "sprintf" && s.window == nil && s.fallback == "" {
+				f.planSprintf(pc, s)
+			}
+			if s.builtin != nil && pc > 0 && f.code[pc-1].op == opCall && f.code[pc-1].aux.(*callSite).builtin != nil {
+				adjacentBuiltins = true
+			}
 			s.contiguous = len(s.args) != 0
 			plain := !f.generator && len(s.args) > 1 && len(s.args) <= 8 && f.size <= 4096-len(s.args)
 			for i, arg := range s.args {
@@ -201,6 +214,10 @@ func (f *function) optimize(g *compileGuard) {
 		}
 		f.addPlan(pc, q)
 	}
+	if adjacentBuiltins {
+		f.planBuiltinPairs(g)
+	}
+	f.planLocalArray()
 }
 func (f *function) addPlan(pc int, q fastPlan) {
 	if f.plans == nil {

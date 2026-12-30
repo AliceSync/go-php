@@ -1,6 +1,6 @@
 # Go 接入指南
 
-[首页与完整程序](../README.md) · [数组与顺序](ARRAYS.md) · [PHP 兼容表](COMPATIBILITY.md) · [限制与错误](OPERATIONS.md) · [加密发布](OPCODE.md)
+[首页与完整程序](../README.md) · [内置函数手册](BUILTINS.md) · [错误处理示例](../examples/errors/) · [数组与顺序](ARRAYS.md) · [PHP 兼容表](COMPATIBILITY.md) · [限制与错误](OPERATIONS.md) · [加密发布](OPCODE.md)
 
 本文以 `php "github.com/AliceSync/go-php"` 导入包。示例函数可直接放进调用方。下方各函数按需导入 `context`、`errors`、`fmt` 和 `time`。
 
@@ -56,7 +56,7 @@ func prices(ctx context.Context) ([]int64, error) {
 
 普通回调错误会成为可捕获的 `HostError`。无错误返回值的回调可调用 `c.Raise(err)` 后立即返回。业务异常用 `php.Throw`，强制终止用 `php.Abort`。用 `vm.LastError()` 查看最近一次执行的诊断。见[双向传递与错误链](ERRORS.md)。
 
-**`Bind`** 适合普通 Go 函数。第一个参数可为 `context.Context` 或 `*php.Call`，之后支持标量、`php.Value`、`[]byte`、`[]php.Value`、`[]php.Pair` 及变参。返回形式为无返回值、单值、`error` 或 `(值, error)`。绑定名不能与已注册函数或内建函数重名。
+**`Bind`** 适合普通 Go 函数。第一个参数可为 `context.Context` 或 `*php.Call`，之后支持标量、`php.Value`、`[]byte`、`[]php.Value`、`[]php.Pair` 及变参。返回形式为无返回值、单值、`error` 或 `(值, error)`。绑定名不能与已注册函数或内置函数重名。`php.BuiltinNames()` 返回按名称排序的独立切片。`errors.Is(err, php.ErrBuiltinConflict)` 可以识别与内置函数的冲突。见[检查方法](UPGRADING.md)。
 
 - Go 整数参数只接收范围内的 PHP 整数，字符串 `"7"` 会报错。浮点参数接受整数或浮点数。`[]byte` 对应 PHP 字符串。
 - `[]php.Value` 只接收按顺序从 0 连续编号的列表。接收任意 PHP 数组用 `[]php.Pair` 或 `php.Value`。绑定参数不支持 Go map。Go 返回值按 `php.FromGo` 规则转换。
@@ -145,7 +145,7 @@ func first(ctx context.Context) (err error) {
 
 `vm.Reset()` 清空 PHP 状态、SPL 队列、动态文件缓存、自适应缓存、执行与诊断统计、最后的异常和 JSON 错误记录，保留 Go 绑定、错误观察器、静态模块或项目、虚拟文件系统、目录映射、限制与输出对象。旧的对象、枚举、闭包和生成器失效。保留的 Go 闭包、缓冲区可能仍含上次请求的数据。
 
-`vm.ResetForReuse()` 也清除 PHP 状态和统计。区别在于它允许保留[已清空的帧缓冲和小表](ARCHITECTURE.md#pool)，新会话的首轮计费与冷启动相同。两种重置均不可在 VM 执行中调用。
+`vm.ResetForReuse()` 也清除 PHP 状态和统计。区别在于它允许保留[已清空的帧、全局变量单元和小表](ARCHITECTURE.md#pool)，新会话的首轮计费与冷启动相同。两种重置均不可在 VM 执行中调用。
 
 `echo`、`print` 和模板文本默认丢弃，仍计入输出预算。需要接收时给 `php.New` 传入 `php.WithOutput(w)`，其中 `w` 实现 `io.Writer`。使用模板时按目标格式转义数据。
 

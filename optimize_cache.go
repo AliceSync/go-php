@@ -19,6 +19,7 @@ const (
 	readPredicates
 	readList
 	readKeyed
+	readLocalArray
 )
 
 func literalRead(x, y *instruction) uint8 {

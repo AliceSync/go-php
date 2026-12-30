@@ -84,7 +84,7 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 	// An idle frame is already cleared on exit. Initialize only live
 	// state here. Keep the full clear on normal and exceptional returns.
 	f.r, f.fn, f.scope, f.slots, f.caller = r, fn, sc, slots, prev
-	f.main, f.line, f.strictArgs = main, fn.line, caller != nil && caller.fn.strict
+	f.main, f.line, f.strictArgs = main, fn.line, caller != nil && caller.fn.strict && !a.callback
 	f.charged = 0
 	r.current = f
 	if vm.inspect != nil {
@@ -206,6 +206,13 @@ func (f *frame) iter(s *iterSite, v Value) Value {
 		if o.gen != nil {
 			return Value{kind: kindIterator, data: o.gen}
 		}
+		if o.class.derives(builtinClasses["traversable"]) {
+			o = r.traversable(v)
+			if o.gen != nil {
+				return Value{kind: kindIterator, data: o.gen}
+			}
+			return Value{kind: kindIterator, data: o}
+		}
 		r.entries(len(o.order))
 		a = makeArray(len(o.order)).arr()
 		for _, slot := range o.order {
@@ -246,6 +253,18 @@ func (f *frame) next(s *iterSite, it *Value) bool {
 		}
 		// The dispatcher either unpacks immediately or shares before executing user code.
 		f.slots[s.val] = gen.value
+		return true
+	}
+	if obj, ok := it.data.(*object); ok {
+		key, val, more := f.r.iteratorStep(obj, it.n == 0, s.key >= 0, true)
+		if !more {
+			return false
+		}
+		it.n++
+		if s.key >= 0 {
+			f.slots[s.key] = key
+		}
+		f.slots[s.val] = val
 		return true
 	}
 	arr := it.data.(*array)
@@ -417,7 +436,11 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			}
 			s[a] = f.constant(names[0])
 		case opLoad:
-			s[a] = s[b].read().share()
+			v := s[b].read()
+			if v.kind == KindArray && (ins.read != readLocalArray || f.main || r.vm.noFast) {
+				v = v.share()
+			}
+			s[a] = v
 		case opMove:
 			target := s[a].target()
 			if ins.reclaim && target.kind == KindArray && s[b].kind == KindArray && f.main && r.depth == 1 && !r.vm.noFast {
@@ -431,7 +454,9 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			if len(l.path) == 1 && l.path[0].op == "->" && !r.vm.noFast && l.path[0].key < 0 {
 				s[a] = f.cachedProperty(s[l.base].read(), l.path[0].name, b != 0, ins, pc).share()
 			} else {
-				s[a] = f.read(l, b != 0).share()
+				exists := b != 0 && pc < end && code[pc].op == opIsset && code[pc].b == a
+				v, _ := f.readPath(l, b != 0, exists)
+				s[a] = v.share()
 			}
 		case opUnary:
 			s[a] = r.unary(ins.aux.(string), s[b])
@@ -443,10 +468,11 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			}
 		case opCount:
 			val := s[b].read()
-			if val.kind != KindArray {
-				fail("TypeError", "count requires an array")
+			if val.kind == KindArray {
+				s[a] = Int(int64(val.Len()))
+			} else {
+				s[a] = r.countValue(val, false, f)
 			}
-			s[a] = Int(int64(val.Len()))
 		case opBranchLT, opBranchLE:
 			r.step(3)
 			lhs := s[b].read()
@@ -572,6 +598,10 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			}
 			*p = r.vm.packed(0)
 		case opAppend:
+			if obj := s[a].target(); obj.kind == KindObject && implements(*obj, "arrayaccess") {
+				r.accessMethod(*obj, "offsetset", Null(), s[b])
+				continue
+			}
 			ar := r.writable(&s[a])
 			r.newEntry(ar)
 			if ins.growFrom != 0 && cap(ar.items) == 0 && !r.vm.noFast {
@@ -612,7 +642,11 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 		case opPrepareUnpack:
 			s[a] = r.prepareUnpack(s[a])
 		case opIndex:
-			s[a] = r.indexValue(s[b], s[c], ins.aux == true).share()
+			if s[b].kind == KindObject && ins.aux == true && pc < end && code[pc].op == opIsset && code[pc].b == a {
+				s[a] = r.overloadedRead(s[b], s[c], true, true)
+			} else {
+				s[a] = r.indexValue(s[b], s[c], ins.aux == true).share()
+			}
 		case opPropTest:
 			s[a] = r.propertyTest(s[b], f.memberName(ins.aux.(access)), f, c != 0)
 		case opProp:
@@ -662,9 +696,14 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 				}
 				*p = next
 			} else {
-				old = f.read(l, false)
+				var indirect bool
+				old, indirect = f.readPath(l, false, false)
 				next = r.increment(old, int64(b))
-				f.write(l, next)
+				if indirect {
+					r.diagnose(DiagnosticIndirectModification)
+				} else {
+					f.write(l, next)
+				}
 			}
 			if c != 0 {
 				s[a] = old
@@ -708,6 +747,21 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			}
 		case opCall:
 			site := ins.aux.(*callSite)
+			if k := int(site.viewOps); k != 0 && !r.vm.noFast && pc+k <= end && f.sumViews(site, code[pc-1:pc+k]) {
+				pc += k
+				continue
+			}
+			if site.pair >= pairFormatLength && !r.vm.noFast {
+				if site.pair == pairFormatLength {
+					if f.formatLength(site, code[pc-1:end]) {
+						pc++
+						continue
+					}
+				} else if n := f.textSequence(site, code[pc-1:end]); n > 0 {
+					pc += n
+					continue
+				}
+			}
 			if site.genOp != 0 && !r.vm.noFast {
 				if target := s[site.target]; target.kind == KindObject && target.obj().gen != nil {
 					var args []Value
@@ -772,6 +826,18 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 							break
 						}
 					}
+					if q.run(f, site, &s[b]) {
+						pc = a
+						continue
+					}
+				case *textList:
+					if !f.main && end == len(code) {
+						if next := q.run(f, site, &s[b], a); next >= 0 {
+							pc = next
+							continue
+						}
+					}
+				case *lengthLoop:
 					if q.run(f, site, &s[b]) {
 						pc = a
 						continue

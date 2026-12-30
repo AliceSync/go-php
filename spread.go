@@ -15,25 +15,25 @@ func (r *run) prepareUnpack(v Value) Value {
 	if v.kind == KindArray {
 		return v
 	}
-	if v.kind != KindObject || v.obj().gen == nil {
-		fail("TypeError", "argument unpack requires an array or Generator")
+	if !implements(v, "traversable") {
+		fail("TypeError", "argument unpack requires an array or Traversable")
 	}
 	r.entries(0)
 	packed := makeArray(0)
-	r.unpackGenerator(packed.arr(), v.obj().gen, true)
+	r.unpackTraversable(packed.arr(), r.traversable(v), true)
 	return packed
 }
 
 func (r *run) spreadArray(dst *array, v Value) {
-	if v.kind == KindObject && v.obj().gen != nil {
-		r.unpackGenerator(dst, v.obj().gen, false)
+	if implements(v, "traversable") {
+		r.unpackTraversable(dst, r.traversable(v), false)
 		return
 	}
 	if v.kind != KindArray {
 		if v.kind == KindObject || v.kind == KindClosure {
 			fail("TypeError", "object does not support array unpacking")
 		}
-		fail("Error", "array unpack requires an array or Generator")
+		fail("Error", "array unpack requires an array or Traversable")
 	}
 	r.step(int64(v.Len()))
 	for i, p := range v.arr().items {
@@ -58,15 +58,13 @@ func (r *run) spreadArray(dst *array, v Value) {
 // Array unpack replaces string values without moving their slots. Argument
 // unpack must stop at the offending yield instead of overwriting a name or
 // advancing past an illegal positional argument.
-func (r *run) unpackGenerator(dst *array, g *generator, arguments bool) {
-	r.startIteration(g)
+func (r *run) unpackTraversable(dst *array, o *object, arguments bool) {
 	named := false
-	for g.status == genPaused {
-		r.step(1)
-		if g.key.kind != KindInt && g.key.kind != KindString {
+	r.eachIterator(o, true, true, func(idx, value Value) {
+		if idx.kind != KindInt && idx.kind != KindString {
 			fail("Error", "unpack keys must be int or string")
 		}
-		k := mustKey(g.key)
+		k := mustKey(idx)
 		if k.text {
 			if arguments {
 				if _, exists := dst.find(k); exists {
@@ -75,14 +73,13 @@ func (r *run) unpackGenerator(dst *array, g *generator, arguments bool) {
 				named = true
 			}
 			r.grow(dst, k)
-			dst.putKey(k, g.key, g.value.read().share())
+			dst.putKey(k, idx, value.read().share())
 		} else {
 			if named {
 				fail("Error", "positional argument after named argument during unpacking")
 			}
 			r.grow(dst, key{i: dst.next})
-			dst.append(g.value.read().share())
+			dst.append(value.read().share())
 		}
-		r.resume(g, Null(), nil, false)
-	}
+	})
 }

@@ -149,6 +149,35 @@ switch ($group) {
             ['receiptBytes', $rows, [130,130,138,137], 23000],
         ];
         break;
+    case 'builtins':
+        if (PHP_VERSION_ID < 80500 || PHP_VERSION_ID >= 80600 || PHP_INT_SIZE !== 8 || PHP_SAPI !== 'cli') {
+            throw new RuntimeException('Requires PHP 8.5 CLI, 64-bit');
+        }
+        require __DIR__ . '/builtins.php';
+        [$ints, $fields, $paths, $rows] = batch_inputs();
+        $export = $invoice = [];
+        $normalized = ['aa.bb.cc', 'north.1', 'a...b', 'text'];
+        for ($i = 0; $i < 128; $i++) {
+            $export[] = str_pad((string)($i + 1), 3, '0', STR_PAD_LEFT).':'.$normalized[$i % 4];
+            if ($i % 2 === 1) {
+                $invoice[] = '{"id":'.($i % 80).',"price":"'.intdiv($i * 11, 100).'.'
+                    .str_pad((string)($i * 11 % 100), 2, '0', STR_PAD_LEFT).'","qty":'.($i + 1).'}';
+            }
+        }
+        $cases = [
+            ['batch_map', $ints, 24512, 40000],
+            ['batch_reduce', $ints, 8128, 40000],
+            ['batch_filters', $ints, 4096, 40000],
+            ['batch_sum', $ints, 8128, 350000],
+            ['batch_range', $ints, 3040, 180000],
+            ['batch_fields', $fields, 544, 30000],
+            ['batch_labels', $ints, 1954, 3000],
+            ['batch_text', $paths, 768, 8000],
+            ['batch_columns', $rows, 76921, 60000],
+            ['batch_export', $paths, implode("\n", $export), 3000],
+            ['batch_invoice', $rows, '['.implode(',', $invoice).']', 3000],
+        ];
+        break;
     default:
         throw new InvalidArgumentException('Unknown benchmark suite');
 }

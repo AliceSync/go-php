@@ -217,7 +217,13 @@ func TestShortArrayGrowth(t *testing.T) {
 }
 
 func TestHostContainerAgreement(t *testing.T) {
+	ints, wide := make([]int, 128), make([]int64, 129)
+	for i := range ints {
+		ints[i] = 17*i - 278
+		wide[i] = int64(i-65) << 56
+	}
 	for _, x := range []any{
+		ints, wide,
 		[]int{-9, 42, 77, 9312}, []int64{1 << 62, -1 << 63}, []int(nil), []Value{Int(17), List(Bool(false))}, []string{"a", "", "z"}, []any{3, "4", nil, true, List(Int(4))},
 		map[string]int64{"0": 12, "-0": 3, "08": 4, "-12": 5, "": 8}, map[string]string{"1": "1", "alpha": "x", "0": "test"},
 		map[string]any{"2": 2, "1": 1, "-5": true, "a": "x", "b": nil, "c": 0, "d": 4, "e": 1, "f": 5}, map[string]Value{"01": Int(3), "3": Bool(true)},
@@ -322,5 +328,52 @@ func BenchmarkArrayIteration(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestLocalArrayStorage(t *testing.T) {
+	p := linkedImage(t, `
+ function project($v){$a=array_column($v,"v","id");return array_sum($a)+array_key_last($a);}
+ function display($v){$a=[];foreach($v as $x)$a[]=sprintf("<%d>",$x);return implode(":",$a);}`)
+	vm := New()
+	if _, err := vm.Run(nil, p); err != nil {
+		t.Fatal(err)
+	}
+	rows := make([]map[string]int64, 96)
+	for i := range rows {
+		rows[i] = map[string]int64{"v": int64(i + 1), "id": int64(i % 48)}
+	}
+	// A duplicate index must update the value, preserving the first position.
+	serve := func() {
+		v, e := FromGo(rows)
+		if e != nil {
+			t.Fatal(e)
+		}
+		total, e := vm.Call(nil, "project", v)
+		if e != nil || total != Int(48*(49+96)/2+47) {
+			t.Fatal(total, e)
+		}
+	}
+	serve()
+	backing := vm.spare
+	if backing == nil || len(backing.items) != 0 || cap(backing.items) < 96 {
+		t.Fatal("no retained private backing")
+	}
+	expect := String("<1>:<5>:<-13>")
+	before, e := vm.Call(nil, "display", List(Int(1), Int(5), Int(-13)))
+	if e != nil || before != expect || vm.spare != backing {
+		t.Fatal(before, e)
+	}
+	for _, pair := range backing.items[:3] {
+		if pair != (Pair{}) {
+			t.Fatal("retained a string")
+		}
+	}
+	serve()
+	if vm.spare != backing || before != expect {
+		t.Fatal("changed snapshot")
+	}
+	if err := vm.ResetForReuse(); err != nil || vm.spare != nil {
+		t.Fatal("crossed session boundary", err)
 	}
 }

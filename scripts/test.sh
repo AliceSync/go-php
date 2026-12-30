@@ -35,6 +35,7 @@ case "$mode" in
         args=(--php "$PHP_CLI")
         if [[ -n ${PHP_LIBRARY_DIR:-} ]]; then args+=(--library-dir "$PHP_LIBRARY_DIR"); fi
         python3 -I scripts/checks/replay.py "${args[@]}"
+        go test -count=1 -tags phpref -run '^TestNativeBuiltin' -v . ./examples/builtins
         exec go test -count=1 -tags phpref -run '^TestNative(Sort|Pricing|Showcase|Integers|LinearSums|EnumStream|Autoload|Imports|Types|Strings|MBString|JSON|JSONBoundaries|JSONVectors|JSONDepth|JSONNumbers|JSONObjects|JSONMutation|JSONScope|JSONOptions|JSONEscapes|JSONPreview|Unpack|Runtime)$' -v ./scripts ./examples/json ./examples/web ./examples/showcase/rules ;;
     upstream|fetch|offline) ;;
     *) usage ;;

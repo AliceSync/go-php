@@ -48,7 +48,8 @@ def cases():
         item = re.match(r"            \['(\w+)',", line)
         if item:
             names[group].append(item[1])
-    require(tuple(names) == SUITES and len({n for a in names.values() for n in a}) == 50,
+    require(len(set(names.get('builtins', []))) == 11, 'unexpected builtin cases')
+    require(tuple(names) == (*SUITES, 'builtins') and len({n for a in names.values() for n in a}) == 61,
             'unexpected case list')
     return names
 
@@ -88,18 +89,24 @@ def parse_php(text, engine):
 
 def measure(args, folder, block, group, engine, names):
     env = {'LC_ALL': 'C', 'GOGC': '100', 'GOMAXPROCS': '1'}
+    selector = group.capitalize()
     if engine in PHP:
         if args.library_dir:
             env['LD_LIBRARY_PATH'] = str(args.library_dir)
         base = f'open_basedir={ROOT}/testdata:{ROOT}/benchmarks/transfer'
         cmd = [args.php, '-n', '-d', base, '-d', 'allow_url_fopen=0', '-d', 'allow_url_include=0',
-               *PHP[engine], DRIVER, group]
+               '-d', 'memory_limit=128M', '-d', 'max_execution_time=120', *PHP[engine], DRIVER, group]
         if args.smoke:
             cmd.append('--check')
     else:
         target = 'transfer' if group in ('transfer', 'scenarios') else 'root'
-        cmd = [folder / f'{engine}-{target}.test', '-test.run=^$', '-test.cpu=1', '-test.benchmem',
-               f'-test.bench=^Benchmark{group.capitalize()}$',
+        binary = engine
+        if group == 'builtins':
+            binary = 'current'
+            selector += '/' + engine
+        pattern = '^Benchmark' + selector.replace('/', '$/^') + '$'
+        cmd = [folder / f'{binary}-{target}.test', '-test.run=^$', '-test.cpu=1', '-test.benchmem',
+               f'-test.bench={pattern}',
                '-test.count=1' if args.smoke else '-test.count=5',
                '-test.benchtime=1x' if args.smoke else '-test.benchtime=240ms']
     proc = subprocess.run(['taskset', '-c', str(args.core), *cmd], cwd=ROOT, env=env, check=True,
@@ -116,7 +123,7 @@ def measure(args, folder, block, group, engine, names):
             require(f'{group}: {len(names)} workloads PASS' in text, 'missing PHP check')
             return [], status
     else:
-        rows = list(parse_go(text, group))
+        rows = list(parse_go(text, selector))
     expected = [(name, i) for name in names for i in range(1, 2 if args.smoke else 6)]
     require([(x[0], x[1]) for x in rows] == expected, f'incomplete run {group} {engine}')
     return rows, status
@@ -125,7 +132,8 @@ def measure(args, folder, block, group, engine, names):
 
 def pairs(args, folder, names):
     """Alternate versions for one workload at a time. Keep CPU affinity identical within a pair."""
-    jobs = [(group.capitalize(), name, 1) for group, work in names.items() for name in work]
+    # These fixtures also run on revisions predating the builtin suite.
+    jobs = [(group.capitalize(), name, 1) for group in SUITES for name in names[group]]
     jobs.extend(('Embedding', name, 1) for name in ('Integers', 'Rows', 'Reuse', 'PairCall'))
     for p in (1, 4):
         jobs.extend(('Request', name, p) for name in ('SharedNew', 'Session'))
@@ -538,11 +546,67 @@ def web(args, folder):
             writer.writerows(results)
 
 
+def builtin_pool(args, folder):
+    """Exercise the same reset, callback, autoload and JSON checks at every pool size."""
+    subprocess.run(['go', 'test', '-c', '-o', folder / 'pool.test', './pool'],
+                   cwd=ROOT, env={**os.environ, **GO}, check=True, timeout=300)
+    rows = []
+    for i in range(1 if args.smoke else 8):
+        counts = [1, 4, 8, 14]
+        for p in counts if i % 2 == 0 else counts[::-1]:
+            row = sample(folder, 'pool.test', 'BuiltinPool', p, args.core, args.smoke)
+            rows.append([i + 1, p, *row])
+        print('pool round', i+1, flush=True)
+    if not args.smoke:
+        with (folder / 'pool.csv').open('x', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f, lineterminator='\n')
+            writer.writerow('round,procs,n,ns_op,bytes_op,allocs_op'.split(','))
+            writer.writerows(rows)
+
+
+def builtin_gc(folder, smoke):
+    """Repeat the same isolation checks with a fixed pool through forced collections."""
+    binary = folder / 'pool-soak.test'
+    subprocess.run(['go', 'test', '-tags=soak', '-c', '-o', binary, './pool'],
+                   cwd=ROOT, env={**os.environ, **GO}, check=True, timeout=300)
+
+    def execute(test, gc):
+        name = 'TestBuiltinPool' + test
+        proc = subprocess.run([binary, '-test.run=^' + name + '$', '-test.cpu=8', '-test.v'],
+                              cwd=ROOT, env={'GOMAXPROCS': '8', 'GOGC': str(gc), 'LC_ALL': 'C'},
+                              text=True, capture_output=True, stdin=subprocess.DEVNULL,
+                              check=True, timeout=1200)
+        require(not proc.stderr and f'--- PASS: {name} ' in proc.stdout and
+                proc.stdout.endswith('PASS\n'), f'failed {name} GOGC={gc}')
+        (folder / f'{test}-{gc}.txt').write_text(proc.stdout, encoding='utf-8')
+        print(test, 'GOGC', gc, flush=True)
+        return proc.stdout
+
+    if smoke:
+        execute('Isolation', 100)
+        return
+    fields = ('requests ok stopped rebuilt heap_bytes objects gc_cycles '
+              'goroutines allocated_bytes pause_ns').split()
+    pattern = re.compile(' '.join(key + r'=(\d+)' for key in fields) + '$', re.MULTILINE)
+    for filename, test, settings, interval in [('gc.csv', 'Soak', (50, 100, 200), 1),
+                                                ('gc-long.csv', 'Retention', (100,), 20)]:
+        with (folder / filename).open('x', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f, lineterminator='\n')
+            writer.writerow(['gogc', *fields])
+            for gc in settings:
+                values = pattern.findall(execute(test, gc))
+                require([int(v[0]) for v in values] == [i * interval * 20004 for i in range(51)],
+                        f'incomplete {test} samples for GOGC={gc}')
+                writer.writerows((gc, *v) for v in values)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--recheck', action='store_true', help='repeat the two Web regression checks with --pair-cores')
     ap.add_argument('--repeat', action='append', metavar='Group/name/procs',
                     help='repeat one paired job for 24 rounds, can be specified more than once')
+    ap.add_argument('--builtin-gc', action='store_true', help='measure VM pool heap retention in four runs')
+    ap.add_argument('--builtins', action='store_true', help='compare builtin calls, native PHP and VM pools')
     ap.add_argument('--calls', action='store_true', help='benchmark the six warm functions, optionally with PHP')
     ap.add_argument('--showcase', action='store_true', help='benchmark all six PHP examples and array iteration')
     ap.add_argument('--embedding', action='store_true', help='compare host calls, classes and sessions')
@@ -552,13 +616,21 @@ def main():
     ap.add_argument('--preview', action='store_true', help='compare default and SIMD builds of the JSON example')
     ap.add_argument('--latency', action='store_true', help='measure queue and VM latency on four shared slots')
     ap.add_argument('--web', action='store_true', help='benchmark the Web example in-process')
-    ap.add_argument('--core', type=int, default=min(os.sched_getaffinity(0)))
+    ap.add_argument('--core', type=int)
     ap.add_argument('--php', type=Path, help='absolute path to trusted PHP 8.5 CLI')
     ap.add_argument('--library-dir', type=Path, help='optional trusted Linux library directory')
     ap.add_argument('--before', type=Path, help='also build this reviewed local baseline repository')
     ap.add_argument('--pair-cores', help='four comma-separated CPU numbers for a paired Go comparison')
     ap.add_argument('--smoke', action='store_true', help='check all results without collecting timings')
     args = ap.parse_args()
+    if args.builtin_gc and any(v is not None and v is not False for k, v in vars(args).items()
+                               if k not in ('builtin_gc', 'smoke')):
+        ap.error('--builtin-gc accepts only --smoke')
+    if args.core is None:
+        args.core = min(os.sched_getaffinity(0))
+    if args.builtins and (args.calls or args.showcase or args.before or args.repeat or args.recheck or
+                          args.web or args.latency or args.embedding or args.runtime or args.preview or args.pair_cores):
+        ap.error('--builtins accepts only --core, --php, --library-dir and --smoke')
     if args.long_deadlines and not args.runtime:
         ap.error('--long-deadlines is only valid with --runtime')
     if args.embedding and args.runtime:
@@ -601,6 +673,10 @@ def main():
     output.mkdir(mode=0o700, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='timing-', dir=output))
     print(folder, flush=True)
+    if args.builtin_gc:
+        builtin_gc(folder, args.smoke)
+        print('PASS', folder)
+        return
     if args.showcase or args.web or args.calls or args.latency or args.runtime or args.embedding or args.preview:
         if args.embedding:
             embedding(args, folder)
@@ -618,7 +694,11 @@ def main():
             web(args, folder)
         print('PASS', folder)
         return
-    build(folder, 'current', ROOT, bool(args.pair_cores))
+    if args.builtins:
+        subprocess.run(['go', 'test', '-c', '-o', folder / 'current-root.test', '.'],
+                       cwd=ROOT, env={**os.environ, **GO}, check=True, timeout=300)
+    else:
+        build(folder, 'current', ROOT, bool(args.pair_cores))
     if args.before:
         build(folder, 'before', args.before, bool(args.pair_cores))
     names = cases()
@@ -628,8 +708,10 @@ def main():
         return
     samples, runtimes = [], []
     for block, order in enumerate(ORDERS[:1] if args.smoke else ORDERS, 1):
-        for group in SUITES:
+        for group in ('builtins',) if args.builtins else SUITES:
             for engine in order:
+                if args.builtins:
+                    engine = {'current': 'planned', 'before': 'generic'}.get(engine, engine)
                 if (engine == 'before' and not args.before) or (engine in PHP and not args.php):
                     continue
                 print(block, group, engine, flush=True)
@@ -637,6 +719,8 @@ def main():
                 samples.extend((block, group, engine, *row) for row in rows)
                 if runtime:
                     runtimes.append((block, group, engine, *runtime))
+    if args.builtins:
+        builtin_pool(args, folder)
     if not args.smoke:
         for filename, header, data in [
             ('timings', 'block,group,engine,function,sample,n,ns_op,bytes_op,allocs_op', samples),

@@ -41,6 +41,7 @@ type delegation struct {
 	dst, index int
 	array      *array
 	child      *generator
+	iterator   *object
 }
 type genHandler struct {
 	block        *tryBlock
@@ -182,18 +183,23 @@ func (g *generator) delegateTo(pc, dst int, src Value) {
 		if d.child.status == genDone {
 			fail("Error", "cannot yield from a closed generator")
 		}
+	case implements(src, "traversable"):
+		// An aggregate's cursor is an iterator even when getIterator
+		// returns a generator. Only direct delegation forwards send,
+		// throw and the child's return value.
+		d.iterator = g.r.traversable(src)
 	default:
-		fail("Error", "yield from requires an array or a Generator")
+		fail("Error", "yield from requires an array or Traversable")
 	}
 	g.pc, g.recv = pc, -1
 }
 
 func (g *generator) delegating() bool {
-	return g.delegate.child != nil || g.delegate.array != nil
+	return g.delegate.child != nil || g.delegate.array != nil || g.delegate.iterator != nil
 }
 
-// Forward each send/throw to the active child. Array delegation ignores
-// send values and preserves the source's keys, including integer keys.
+// Only a direct child receives send/throw. Other iterable sources
+// preserve keys, discard sends and return null on exhaustion.
 func (g *generator) forward(sent Value, injected *Error) bool {
 	d := &g.delegate
 	r := g.r
@@ -214,7 +220,14 @@ func (g *generator) forward(sent Value, injected *Error) bool {
 		if injected != nil {
 			panic(injected)
 		}
-		if d.index < len(d.array.items) {
+		if d.iterator != nil {
+			key, val, ok := r.iteratorStep(d.iterator, d.index == 0, true, true)
+			if ok {
+				d.index++
+				g.key, g.value = key, val
+				return true
+			}
+		} else if d.index < len(d.array.items) {
 			item := d.array.items[d.index]
 			d.index++
 			g.key, g.value = item.Key, item.Value.read().share()
@@ -415,7 +428,7 @@ func (r *run) resume(g *generator, sent Value, injected *Error, closing bool) {
 		d := g.delegate
 		g.delegate = delegation{}
 		var closeErr *Error
-		if d.child != nil || d.array != nil {
+		if d.child != nil || d.array != nil || d.iterator != nil {
 			f.slots[d.dst] = Null()
 			if d.child != nil {
 				closeErr = r.closeDelegate(d.child)

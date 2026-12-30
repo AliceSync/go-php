@@ -60,10 +60,25 @@ return [$same, array_keys($a), array_keys($b)]; // [true, [0, 8], [0, 1]]
 
 **与 PHP 的差异**
 
-- [PHP 数组展开](https://www.php.net/manual/en/language.types.array.php)在本 VM 支持数组和生成器。`[...$generator]` 逐项消费，整数键及能转换为整数键的字符串按追加顺序重排，重复字符串键覆盖原位置。需要自定键策略时用 `foreach`。不支持自定义 `Traversable`。
-- `f(...$generator)` 中的整数键提供位置参数，字符串键提供命名参数。重复名称、命名参数后出现位置参数、产出非整数且非字符串的键均会报错。生成器不能提供可写的引用形参。多个展开来源之间的重名检查可能在其他实参表达式执行后才触发，避免依赖异常前的副作用顺序。
+- [PHP 数组展开](https://www.php.net/manual/en/language.types.array.php)在本 VM 支持数组和 `Traversable`，包括生成器、`Iterator` 和 `IteratorAggregate`。`[...$generator]` 逐项消费，整数键及能转换为整数键的字符串按追加顺序重排，重复字符串键覆盖原位置。需要自定键策略时用 `foreach`。
+- `f(...$generator)` 中的整数键提供位置参数，字符串键提供命名参数。重复名称、命名参数后出现位置参数、产出非整数且非字符串的键均会报错。迭代器产出的值不能为引用形参提供可写地址。多个展开来源之间的重名检查可能在其他实参表达式执行后才触发，避免依赖异常前的副作用顺序。
 - 展开会占用步骤、数组容量和分配预算。已经结束的生成器不能重新展开，停在首次 `yield` 时会包含当前项。需要保留未读部分时用显式遍历。[展开实现](../spread.go) · [PHP 对照](../scripts/spread_reference_test.go)
-- `array_keys` 只接受一个参数，`count` 只统计一层数组。没有预置 `array_merge`、`array_search`、`array_map` 或 `array_filter`。[全部内建函数](COMPATIBILITY.md#builtins)
+
+## 内置函数如何处理键
+
+[全部签名与可运行示例](BUILTINS.md) · [数组原生对照](../builtin_vectors_test.go)
+
+| 操作 | 结果 |
+| --- | --- |
+| `array_keys`、`array_values`、`array_column` 省略索引列 | 结果从 0 连续编号。`array_keys` 可传过滤值和严格比较开关。提取列时忽略缺少目标列的行，保留显式 `null` |
+| `array_key_first`、`array_key_last`、`array_search` | 返回实际键。空数组的首尾键为 `null`，搜索失败为 `false`，键 `0` 有效 |
+| `array_slice`、`array_reverse` | 默认重编整数键，保留字符串键。传 `preserve_keys: true` 保留所有键。`array_chunk` 默认对每个分块重编全部键 |
+| `array_merge`、`array_combine`、`array_flip` | 合并时所有整数键重排。重复字符串键、新组合键或翻转后的同名键在原位置覆盖。翻转时非整数且非字符串的值被跳过，可产生警告 |
+| `array_map`、`array_filter` | 单数组映射与过滤保留键。多数组映射按迭代位置配对，输出重新编号，较短输入补 `null`。普通元素按值传给回调，显式引用元素可通过引用形参更新原变量 |
+| `array_diff`、`array_intersect`、`array_unique` | 保留输入键。前两者按字符串表示比较，去重默认按字符串比较。混合布尔、数字和字符串时，`SORT_REGULAR` 的宽松相等不一定有传递性 |
+| `iterator_to_array` | 默认保留键，同键后值覆盖前值。传 `false` 则按访问顺序保留每个产出值 |
+
+`COUNT_RECURSIVE` 对同一个子数组出现在不同分支的情况分别计数。遇到当前路径上的循环引用时，计入该元素并停止向下递归，可通过 `DiagnosticCountRecursion` 观察。数组内的 `Countable` 对象按普通元素处理。
 
 <a id="iterate"></a>
 
@@ -118,6 +133,7 @@ string b 10
 string a 10
 ```
 
+- `[]int` 和 `[]int64` 逐项复制到新分配的 PHP 顺序数组，键从 0 开始。之后修改 Go 切片不影响已经传入的值。[转换与存储测试](../array_layout_test.go)
 - [Go 的 map 遍历顺序未指定](https://go.dev/ref/spec#For_range)。`php.FromGo` 对字符串键的 map **先按原始字符串的字节序排序，再转换键**。例如输入键为 `"2"`、`"10"`、`"08"`，得到 `["08", 10, 2]`。稳定排序遇到相等值时保留这个顺序。
 - `[]map[string]any` 按切片顺序生成记录列表。相邻记录最多 8 个字段、键集合完全相同且都保留为字符串时，复用上一行排好的键，各行的值和数组存储独立。遇到数字键、字段变化或更大的记录时逐行排序。见[批量转换测试](../array_compact_test.go)。
 - `p, ok := v.PairAt(i)` 读取从 0 开始的**遍历位置**。非数组、负数或越界返回 `false`。可按 `i < v.Len()` 顺序读取而无需分配整个切片。单项的引用和对象语义与 `Pairs()` 相同。分次读取不构成快照。

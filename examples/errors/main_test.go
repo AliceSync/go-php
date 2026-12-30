@@ -21,3 +21,19 @@ func TestQuote(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestErrorCases(t *testing.T) {
+	var b bytes.Buffer
+	if err := more(context.Background(), &b); err != nil {
+		t.Fatal(err)
+	}
+	const want = `binding public=Unavailable code=503 private_cause=true
+uncaught type=JsonException source=payload.php:2
+diagnostic result=invalid warnings=1 promoted=1
+hard_stop step_limit=true aborted=true
+pool caught=DivisionByZeroError next=25 clean=true
+`
+	if b.String() != want {
+		t.Fatal(b.String())
+	}
+}

@@ -6,12 +6,25 @@
 
 在仓库根目录执行 `go run ./examples/errors`。[示例](../examples/errors/main.go)模拟报价服务不可用。Go 投递一个带私有原因的 `RuntimeException`，PHP 捕获后返回缓存价格 850，Go 仍能用 `errors.Is` 识别原始故障。
 
+运行 `go run ./examples/errors -all` 可一次验证以下路径。[同步示例源码](../examples/errors/cases.go) · [输出断言](../examples/errors/main_test.go)
+
+| 场景 | PHP 中的结果 | Go 中的判断 |
+| --- | --- | --- |
+| 报价期间异步投递 | `catch` 返回缓存价 850 | 用执行句柄投递。观察器收到 `Caught=true`，`LastError` 保留原始原因 |
+| Go 回调返回 `php.Throw` | 捕获取得公开消息 `Unavailable` | `last.Code` 为 503，`errors.Is(last, cause)` 能识别私有原因 |
+| JSON 格式错误且启用抛错 | 未捕获的 `JsonException` | `errors.Is(err, php.ErrorKind("JsonException"))` 判断类别，`errors.As` 读取 `payload.php` 第 2 行 |
+| 数组求和遇到非法值 | 指定类别的警告升级为 `RuntimeException`，捕获后返回 `invalid` | `LastDiagnostics` 中 `Warnings` 和 `Promoted` 均为 1 |
+| 步数耗尽或宿主强制中止 | `catch` 和 `finally` 都无法拦截 | 用 `errors.Is` 判断 `php.ErrLimit`、`php.ErrAborted` 和原始原因。外部资源由 Go 释放 |
+| 单槽池连续处理两次除法 | 第一次捕获除零错误，第二次返回 25 | 第一次 `Report.LastError.Kind` 是 `DivisionByZeroError`，第二次 `LastError` 为 `nil` |
+
+## 接口选择
+
 | 需要做什么 | 选用的接口 | 生效时机 |
 | --- | --- | --- |
 | 从 Go 函数抛错 | `Bind` 或 `Register` 直接返回 `error`。没有错误返回值的回调可用 `c.Raise(err)` | Go 回调返回时 |
 | 从另一个 goroutine 通知指定执行 | [`php.WithExecution`](REQUEST.md) 返回的 `target.InjectError(err)`，也可直接对独占 VM 调用 `vm.InjectError(err)` | 解释器到达检查点或本次执行退出时 |
 | 先给 PHP 一个异常对象 | `vm.NewThrowable(ctx, err)`，再用 `SetValue` 或作为函数实参传入 | PHP 可以查看、保存、返回或 `throw` |
-| 向暂停的生成器抛错 | `vm.ThrowInto(ctx, gen, err)` | 当前 `yield` 处，支持 `yield from`。返回值与 `Next` 一致 |
+| 向暂停的生成器抛错 | `vm.ThrowInto(ctx, gen, err)` | 当前 `yield` 处。直接委托子生成器时转发给子生成器，委托迭代器或数组时由外层处理。返回值与 `Next` 一致 |
 | 读取脚本返回的异常对象 | `vm.ThrowableError(v)` | 立即返回 `(*php.Error, error)`，不执行脚本 |
 | 获取本次执行的结果和诊断 | 先检查执行返回的 `err`，再按需取 `vm.LastError()` 或 `pool.Report.LastError` | 本次执行结束后 |
 | 观察多次捕获或最终失败 | `php.WithErrorObserver(fn)` 或 `pool.Config.OnError` | 匹配 `catch` 时和未处理的错误离开 VM 时同步通知 |
@@ -122,7 +135,8 @@ case err != nil:
 
 - `errors.As(err, &pe)` 需要先声明 `var pe *php.Error`。`pe.Catchable()` 描述该错误在执行期间能否被 PHP 捕获。仅看 `Kind` 无法区分普通 `HostError` 与回调 panic。
 - `errors.Is(err, php.ErrorKind("TypeError"))` 按规范名称精确匹配错误链，不匹配父类。只判断最外层时读取 `pe.Kind`。`pe.Cause` 保存 Go 原因，`pe.Previous` 保存 PHP 上一个异常。
-- [PHP Throwable 接口](https://www.php.net/manual/en/class.throwable.php)在本项目中支持 `getMessage()`、`getCode()`、`getFile()`、`getLine()`、`getPrevious()`、`getTrace()` 和 `getTraceAsString()`。显式创建的异常记录构造位置，重抛保留该位置。Go 的 `File`、`Line` 与之对应，`Column` 通常仅在语法错误时有值。
+- [PHP Throwable 接口](https://www.php.net/manual/en/class.throwable.php)在本项目中支持 `getMessage()`、`getCode()`、`getFile()`、`getLine()`、`getPrevious()`、`getTrace()`、`getTraceAsString()` 和 `__toString()`。显式创建的异常记录构造位置，重抛保留该位置。Go 的 `File`、`Line` 与之对应，`Column` 通常仅在语法错误时有值。
 - 调用栈最多记录 32 个 PHP 调用点，省略实参、接收对象和 Go 栈。Go 的 `Trace` 元素包含 `File`、`Line`、`Function`、`Class` 和 `Type`。传给 Go 的错误快照最多保留 64 层 `Previous`，不携带 VM 对象句柄。
+- 默认字符串形式按顺序列出前序异常、公开消息、脚本位置和 PHP 调用栈，不拼接 Go 的 `Cause`。实现 `__toString()` 的子类可调用 `parent::__toString()`。转换和拼接也消耗内存与步数。传给外部用户前仍要过滤脚本路径和业务数据。
 - 快照会复制调用栈及前序异常。原始 Go `Cause` 仍按引用保留，要求宿主避免并发修改。默认 JSON 编码跳过 `Cause`、`ErrorEvent.Error` 和 `pool.Report.LastError`。消息、路径和栈仍可能含敏感数据，只记录经过筛选的字段。
 - 强制停止不会回滚已写入的数据或外部操作。宿主资源用 Go 的 `defer` 释放，回调和文件系统配合上下文取消。

@@ -199,6 +199,9 @@ func (d *imageReader) class(depth int) *classDef {
 		m.abstract, m.readonly, m.enumCase = fl&8 != 0, fl&16 != 0, fl&32 != 0
 		if fl&64 != 0 {
 			m.method = d.fn(depth+1, namedRole)
+			if loc := m.method.location; loc != nil {
+				loc.class = c.name
+			}
 			requireImage(m.method.name == m.name && !m.constant && fl&128 == 0, "invalid method")
 		}
 		if fl&128 != 0 {

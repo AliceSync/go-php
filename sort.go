@@ -31,7 +31,7 @@ func sortArray(r *run, name string, a arguments) Value {
 	default:
 		arity(name, a, 1, 2)
 	}
-	target := a.ref(0)
+	target := r.outputRef(a, 0)
 	v := a.values[0]
 	if v.kind != KindArray {
 		fail("TypeError", "%s expects an array", name)
@@ -53,16 +53,17 @@ func sortArray(r *run, name string, a arguments) Value {
 			mode |= 8
 		}
 	case len(a.values) > 1:
-		mode = a.values[1].Int()
+		mode = r.intArg(a, 1, 0)
 	}
 	fold := mode&8 != 0
 	mode &^= 8
-	if mode != 0 && mode != 1 && mode != 2 && mode != 6 {
-		fail("ValueError", "unsupported sort flag")
+	if mode != 0 && mode != 1 && mode != 2 && mode != 5 && mode != 6 {
+		// The single-array sort family falls back to SORT_REGULAR.
+		mode = 0
 	}
 	r.entries(v.Len())
 	if reset && !user && mode == 0 && v.Len() >= 32 && plainIntegers(v.arr()) {
-		a.caller.write(target, r.sortIntegers(v.arr(), reverse, false))
+		a.writeResult(target, r.sortIntegers(v.arr(), reverse, false))
 		return Bool(true)
 	}
 	var pair []Value
@@ -93,7 +94,7 @@ func sortArray(r *run, name string, a arguments) Value {
 				}
 			}
 			pair[0], pair[1] = l.share(), h.share()
-			args := arguments{values: pair}
+			args := arguments{values: pair, callback: true}
 			result := r.callValue(callback, args, a.caller)
 			// The first call sets peak depth and grows ordinary scratch.
 			warmed = plan != nil
@@ -111,8 +112,8 @@ func sortArray(r *run, name string, a arguments) Value {
 	// comparisons succeed the result does not exist. Non-projected sorts
 	// still take a snapshot before invoking an arbitrary callback.
 	if plan != nil && !keys {
-		if arr := plan.sorted(r, v.arr(), reset, a.caller.main && r.depth == 1, less); arr != nil {
-			a.caller.write(target, Value{kind: KindArray, data: arr})
+		if arr := plan.sorted(r, v.arr(), reset, a.caller != nil && a.caller.main && r.depth == 1, less); arr != nil {
+			a.writeResult(target, Value{kind: KindArray, data: arr})
 			return Bool(true)
 		}
 	}
@@ -145,7 +146,7 @@ func sortArray(r *run, name string, a arguments) Value {
 	} else {
 		arr.reindex()
 	}
-	a.caller.write(target, Value{kind: KindArray, data: arr})
+	a.writeResult(target, Value{kind: KindArray, data: arr})
 	return Bool(true)
 }
 func upperASCII(c byte) byte {
@@ -385,7 +386,7 @@ func multiSort(r *run, name string, args arguments) Value {
 				fail("ValueError", "array sizes are inconsistent")
 			}
 			r.entries(size)
-			cols = append(cols, column{input: v.arr(), target: args.ref(i)})
+			cols = append(cols, column{input: v.arr(), target: r.outputRef(args, i)})
 			continue
 		}
 		if len(cols) == 0 || v.kind != KindInt {
@@ -399,7 +400,7 @@ func multiSort(r *run, name string, args arguments) Value {
 			}
 			c.direction = true
 			c.reverse = v.n == 3
-		case 0, 1, 2, 6, 10, 14:
+		case 0, 1, 2, 5, 6, 8, 9, 10, 13, 14:
 			if c.flag {
 				fail("TypeError", "duplicate sort flag")
 			}
@@ -447,7 +448,7 @@ func multiSort(r *run, name string, args arguments) Value {
 		a.reindex()
 		a.next = int64(size)
 		a.hasInt = true
-		args.caller.write(c.target, out)
+		args.writeResult(c.target, out)
 	}
 	return Bool(true)
 }
@@ -460,6 +461,11 @@ func (r *run) sortCompare(l, h Value, mode int64, fold bool) int {
 	switch mode {
 	case 1:
 		return cmp(l.Float(), h.Float())
+	case 5:
+		// strcoll in the C locale stops at the first NUL.
+		x, _, _ := strings.Cut(r.text(l), "\x00")
+		y, _, _ := strings.Cut(r.text(h), "\x00")
+		return strings.Compare(x, y)
 	case 2, 6:
 		x, y := r.text(l), r.text(h)
 		if mode == 6 {

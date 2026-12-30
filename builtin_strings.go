@@ -13,7 +13,7 @@ func init() {
 }
 
 func (a arguments) strict() bool {
-	return a.caller != nil && a.caller.fn.strict
+	return !a.callback && a.caller != nil && a.caller.fn.strict
 }
 
 func (r *run) stringArg(a arguments, i int) string {
@@ -21,7 +21,10 @@ func (r *run) stringArg(a arguments, i int) string {
 	if v.kind == KindString {
 		return v.str()
 	}
-	if !a.strict() && (v.kind < KindArray || v.kind == KindObject && v.obj().class.method("__tostring") != nil) {
+	if !a.strict() && (v.kind < KindArray || v.stringable()) {
+		if v.IsNull() {
+			r.diagnose(DiagnosticDeprecatedNull)
+		}
 		return r.text(v)
 	}
 	fail("TypeError", "argument %d must be of type string, %s given", i+1, v.kind)
@@ -37,6 +40,7 @@ func (r *run) intArg(a arguments, i int, def int64) int64 {
 		return v.n
 	}
 	if !a.strict() && v.IsNull() {
+		r.diagnose(DiagnosticDeprecatedNull)
 		return 0
 	}
 	r.stringWork(v)
@@ -46,6 +50,9 @@ func (r *run) intArg(a arguments, i int, def int64) int64 {
 func (r *run) boolArg(a arguments, i int) bool {
 	v := a.values[i]
 	if v.kind == KindBool || !a.strict() && v.kind < KindArray {
+		if v.IsNull() {
+			r.diagnose(DiagnosticDeprecatedNull)
+		}
 		return v.Bool()
 	}
 	fail("TypeError", "argument %d must be of type bool, %s given", i+1, v.kind)

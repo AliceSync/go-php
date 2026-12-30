@@ -111,15 +111,31 @@ func parentScope(f *frame) *class {
 // Builtin descriptors contain no script state. Only this initialization
 // constructs them. All user fields, including inherited static properties,
 // are resolved in the per-VM class table.
+func builtinInterface(name string, methods map[string]int) *class {
+	c := &class{name: name, kind: "interface", requirements: make(map[string]*member, len(methods))}
+	for fn, n := range methods {
+		c.requirements[lower(fn)] = &member{name: fn, access: "public", abstract: true, method: &function{name: fn, params: make([]parameter, n)}}
+	}
+	return c
+}
+
 var builtinClasses = func() map[string]*class {
 	classes := make(map[string]*class, 18)
 	traversable := &class{name: "Traversable", kind: "interface"}
-	iterator := &class{name: "Iterator", kind: "interface", interfaces: map[*class]bool{traversable: true}}
+	iterator := builtinInterface("Iterator", map[string]int{"current": 0, "key": 0, "next": 0, "rewind": 0, "valid": 0})
+	aggregate := builtinInterface("IteratorAggregate", map[string]int{"getIterator": 0})
+	iterator.interfaces = map[*class]bool{traversable: true}
+	aggregate.interfaces = map[*class]bool{traversable: true}
+	classes["iteratoraggregate"] = aggregate
+	classes["stringable"] = builtinInterface("Stringable", map[string]int{"__toString": 0})
+	classes["countable"] = builtinInterface("Countable", map[string]int{"count": 0})
+	classes["arrayaccess"] = builtinInterface("ArrayAccess", map[string]int{"offsetExists": 1, "offsetGet": 1, "offsetSet": 2, "offsetUnset": 1})
 	classes["traversable"] = traversable
 	classes["iterator"] = iterator
 	classes["generator"] = &class{name: "Generator", kind: "generator", final: true, interfaces: map[*class]bool{iterator: true, traversable: true}}
 	unit := &class{name: "UnitEnum", kind: "interface"}
 	classes["unitenum"] = unit
+	classes["roundingmode"] = roundingModeClass(unit)
 	classes["backedenum"] = &class{name: "BackedEnum", kind: "interface", interfaces: map[*class]bool{unit: true}}
 	classes["stdclass"] = &class{name: "stdClass"}
 	classes["jsonserializable"] = &class{name: "JsonSerializable", kind: "interface", requirements: map[string]*member{
@@ -133,13 +149,44 @@ var builtinClasses = func() map[string]*class {
 		{"CompileError", "error"}, {"ParseError", "compileerror"},
 		{"HostError", "runtimeexception"}, {"OutputError", "runtimeexception"},
 	} {
-		classes[lower(spec[0])] = &class{name: spec[0], parent: classes[spec[1]], throwable: true}
+		c := &class{name: spec[0], parent: classes[spec[1]], throwable: true}
+		if c.parent == nil {
+			c.interfaces = map[*class]bool{classes["stringable"]: true}
+		}
+		classes[lower(spec[0])] = c
 	}
 	return classes
 }()
 
+// declaredClass excludes built-in types. A VM uses either the first
+// read-only table or a mutable table containing all installed types.
+func (vm *VM) declaredClass(name string) *class {
+	if p := vm.initialClasses; p != nil {
+		if p.single != nil {
+			if p.singleKey == name {
+				return p.single
+			}
+			return nil
+		}
+		return p.types[name]
+	}
+	return vm.classes[name]
+}
+
+// The first linked group is a read-only view. Move its descriptors to
+// private storage before installing another group or a dynamic declaration.
+// Mutable static fields, enum cases and object state are always VM-local.
+func (vm *VM) writableClasses() map[string]*class {
+	all := table(&vm.classes)
+	if p := vm.initialClasses; p != nil {
+		p.copyTo(all)
+		vm.initialClasses = nil
+	}
+	return all
+}
+
 func (vm *VM) classNamed(name string) *class {
-	if c := vm.classes[name]; c != nil {
+	if c := vm.declaredClass(name); c != nil {
 		return c
 	}
 	return builtinClasses[name]
@@ -261,9 +308,18 @@ func (r *run) declareClasses(defs []*classDef) {
 		} else if c.interfaces[r.vm.classNamed("unitenum")] {
 			fail("Error", "only enums may implement UnitEnum")
 		}
+		if m := c.methods["__tostring"]; m != nil && m.access == "public" && !m.static {
+			table(&c.interfaces)[builtinClasses["stringable"]] = true
+		}
+		if c.kind != "interface" && c.derives(builtinClasses["traversable"]) {
+			iter, agg := c.derives(builtinClasses["iterator"]), c.derives(builtinClasses["iteratoraggregate"])
+			if iter == agg {
+				fail("Error", "%s must implement exactly one of Iterator and IteratorAggregate", c.name)
+			}
+		}
 		c.checkRequirements(r)
 		c.inlineFields = canInlineFields(c.fields)
-		table(&r.vm.classes)[n] = c
+		r.vm.writableClasses()[n] = c
 
 	}
 	for _, d := range defs {
@@ -555,6 +611,9 @@ func (r *run) resolveConstant(c *class, name string, f *frame) (*Value, bool) {
 	}
 	return r.fieldValue(m), m.access == "public"
 }
+func (v Value) stringable() bool {
+	return v.kind == KindObject && (v.obj().class.throwable || v.obj().class.method("__tostring") != nil)
+}
 func (r *run) text(v Value) string {
 	if v.kind < KindObject {
 		if v.kind == KindArray {
@@ -562,7 +621,7 @@ func (r *run) text(v Value) string {
 		}
 		return v.String()
 	}
-	if v.kind == KindObject && v.obj().class.method("__tostring") != nil {
+	if v.stringable() {
 		x := r.callMethod(v, "__tostring", arguments{}, r.current)
 		if x.kind == KindString {
 			return x.str()
@@ -670,7 +729,7 @@ func (r *run) coerce(v Value, typ string, strict bool, f *frame) Value {
 				return v
 			}
 		case "iterable":
-			if v.kind == KindArray || v.kind == KindObject && v.obj().gen != nil {
+			if v.kind == KindArray || implements(v, "traversable") {
 				return v
 			}
 		case "callable":
@@ -686,6 +745,9 @@ func (r *run) coerce(v Value, typ string, strict bool, f *frame) Value {
 	if allowFloat && v.kind == KindInt {
 		return Float(v.Float())
 	}
+	if !strict && allowString && v.stringable() {
+		return String(r.text(v))
+	}
 	if !strict && !v.IsNull() && v.kind < KindArray {
 		if allowInt || allowFloat {
 			n, ok := v, true
@@ -697,6 +759,9 @@ func (r *run) coerce(v Value, typ string, strict bool, f *frame) Value {
 					return Int(n.Int())
 				}
 				if allowInt && !(allowFloat && v.kind == KindString) && n.dbl() >= -0x1p63 && n.dbl() < 0x1p63 {
+					if r.vm.diagnostics != nil && float64(n.Int()) != n.dbl() {
+						r.diagnose(DiagnosticLossyConversion)
+					}
 					return Int(n.Int())
 				}
 				if allowFloat {

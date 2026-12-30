@@ -1,0 +1,585 @@
+package php
+
+import (
+	"math"
+	"strings"
+)
+
+func init() {
+	for _, name := range strings.Fields("array_key_first array_key_last array_slice array_reverse array_merge array_column array_chunk array_combine array_flip array_sum array_diff array_intersect array_unique") {
+		builtins[name] = arrayBuiltin
+	}
+}
+
+func arrayArg(a arguments, i int) *array {
+	if a.values[i].kind != KindArray {
+		fail("TypeError", "argument %d must be array", i+1)
+	}
+	return a.values[i].arr()
+}
+
+// Copy a container member without losing a PHP reference or sharing
+// mutable children across subsequent by-value writes.
+func (r *run) memberCopy(dst *array, v Value) Value {
+	v = v.copyMember()
+	if v.kind == kindRef {
+		dst.id = r.vm.id
+	}
+	return v
+}
+
+func arrayBuiltin(r *run, name string, a arguments) Value {
+	switch name {
+	case "array_merge":
+		return r.mergeArrays(a)
+	case "array_diff", "array_intersect":
+		return r.arraySet(a, name == "array_intersect")
+	case "array_slice":
+		arity(name, a, 2, 4)
+	case "array_column", "array_chunk":
+		arity(name, a, 2, 3)
+	case "array_reverse", "array_unique":
+		arity(name, a, 1, 2)
+	case "array_combine":
+		arity(name, a, 2, 2)
+	default:
+		arity(name, a, 1, 1)
+	}
+	src := arrayArg(a, 0)
+	rows := src.items
+	n := len(rows)
+	switch name {
+	case "array_key_first", "array_key_last":
+		if n == 0 {
+			return Null()
+		}
+		if name == "array_key_first" {
+			return rows[0].Key
+		}
+		return rows[n-1].Key
+	case "array_slice":
+		offset := r.intArg(a, 1, 0)
+		length := int64(n)
+		if len(a.values) > 2 && !a.values[2].IsNull() {
+			length = r.intArg(a, 2, 0)
+		}
+		lo, hi := substringRange(n, offset, length)
+		keep := len(a.values) > 3 && r.boolArg(a, 3)
+		if src.packed() && (!keep || lo == 0) && !r.vm.noFast {
+			return r.listRange(rows[lo:hi], false, a.privateResult)
+		}
+		return r.arrayRange(rows[lo:hi], keep, false)
+	case "array_reverse":
+		keep := len(a.values) > 1 && r.boolArg(a, 1)
+		if !keep && src.packed() && !r.vm.noFast {
+			return r.listRange(rows, true, a.privateResult)
+		}
+		return r.arrayRange(rows, keep, true)
+	case "array_column":
+		return r.column(rows, a)
+	case "array_chunk":
+		length := r.intArg(a, 1, 0)
+		keep := len(a.values) > 2 && r.boolArg(a, 2)
+		if length <= 0 {
+			fail("ValueError", "array_chunk(): length must be greater than zero")
+		}
+		size := int(min(length, int64(max(1, n))))
+		chunks := n/size + asInt(n%size != 0)
+		r.entries(chunks)
+		out := makeList(chunks)
+		for i := 0; i < chunks; i++ {
+			r.step(1)
+			part := rows[i*size : min(n, (i+1)*size)]
+			var chunk Value
+			if keep {
+				chunk = r.arrayRange(part, true, false)
+			} else {
+				chunk = r.listRange(part, false, false)
+			}
+			out.arr().items[i] = Pair{Int(int64(i)), chunk}
+		}
+		return out
+	case "array_sum":
+		return r.arraySum(rows)
+	case "array_unique":
+		return r.unique(rows, r.intArg(a, 1, 2))
+	}
+	var values []Pair
+	if name == "array_combine" {
+		values = arrayArg(a, 1).items
+		if len(values) != n {
+			fail("ValueError", "array_combine(): keys and values must have the same number of elements")
+		}
+	}
+	r.entries(n)
+	out := makeArray(n)
+	dst := out.arr()
+	for i, p := range rows {
+		r.step(1)
+		k := p.Value.read()
+		v := p.Key
+		if name == "array_combine" {
+			if k.kind != KindInt && k.kind != KindString {
+				k = String(r.text(k))
+			}
+			v = r.memberCopy(dst, values[i].Value)
+		} else if k.kind != KindInt && k.kind != KindString {
+			r.diagnose(DiagnosticInvalidArrayValue)
+			continue
+		}
+		r.stringWork(k)
+		dst.putKey(mustKey(k), k, v)
+	}
+	return out
+}
+
+// A packed result has known final offsets. No intermediate hash lookups,
+// capacity checks or key normalization are necessary.
+func (r *run) listRange(rows []Pair, reverse, private bool) Value {
+	n := len(rows)
+	r.entries(n)
+	r.step(int64(n))
+	out := r.builtinArray(n, private)
+	dst := out.arr()
+	dst.items = dst.items[:n]
+	dst.next, dst.hasInt = int64(n), n > 0
+	for i := range rows {
+		if i&1023 == 1023 {
+			r.poll()
+		}
+		j := i
+		if reverse {
+			j = n - 1 - i
+		}
+		dst.items[i] = Pair{Int(int64(i)), r.memberCopy(dst, rows[j].Value)}
+	}
+	return out
+}
+
+// Integer keys are renumbered independently of intervening string keys.
+func (r *run) arrayRange(rows []Pair, keep, reverse bool) Value {
+	n := len(rows)
+	r.entries(n)
+	r.step(int64(n))
+	out := makeArray(n)
+	dst := out.arr()
+	for i := 0; i < n; i++ {
+		if i&1023 == 1023 {
+			r.poll()
+		}
+		j := i
+		if reverse {
+			j = n - i - 1
+		}
+		p := &rows[j]
+		v := r.memberCopy(dst, p.Value)
+		if !keep && p.Key.kind == KindInt {
+			dst.append(v)
+		} else {
+			dst.insert(mustKey(p.Key), p.Key, v)
+		}
+	}
+	return out
+}
+func (r *run) mergeArrays(a arguments) Value {
+	size := 0
+	for i := range a.values {
+		src := arrayArg(a, i)
+		if size <= r.vm.limits.MaxArray && len(src.items) <= r.vm.limits.MaxArray-size {
+			size += len(src.items)
+		} else {
+			size = -1
+			break
+		}
+	}
+	// Repeated string keys may still fit. For large merges account as we insert.
+	fixed := size >= 0
+	if !fixed {
+		size = 0
+		for i := range a.values {
+			arrayArg(a, i)
+		}
+	}
+	r.entries(size)
+	out := makeArray(size)
+	dst := out.arr()
+	for _, input := range a.values {
+		r.step(1)
+		for _, p := range input.arr().items {
+			r.step(1)
+			v := r.memberCopy(dst, p.Value)
+			if p.Key.kind == KindInt {
+				if !fixed {
+					r.newEntry(dst)
+				}
+				dst.append(v)
+			} else {
+				r.stringWork(p.Key)
+				k := mustKey(p.Key)
+				if !fixed {
+					r.grow(dst, k)
+				}
+				dst.putKey(k, p.Key, v)
+			}
+		}
+	}
+	return out
+}
+
+func (r *run) columnKey(a arguments, i int) Value {
+	if i >= len(a.values) {
+		return Null()
+	}
+	v := a.values[i]
+	if v.kind == KindString || v.kind == KindInt || v.IsNull() {
+		return v
+	}
+	return r.coerce(v, "string|int", a.strict(), a.caller)
+}
+
+func (r *run) columnRead(row, field Value, f *frame) (Value, bool) {
+	r.stringWork(field)
+	switch row.kind {
+	case KindArray:
+		return row.arr().lookup(mustKey(field))
+	case KindObject:
+		o := row.obj()
+		name := field.String()
+		if len(name) != 0 && name[0] == 0 {
+			return Null(), false
+		}
+		if missing(o, name, f) {
+			if !r.hasHook(o, "__isset", name) || !r.hook(o, "__isset", name, f).Bool() {
+				return Null(), false
+			}
+			if r.hasHook(o, "__get", name) {
+				return r.hook(o, "__get", name, f), true
+			}
+		}
+		if p := propertyField(o, name, f); p != nil {
+			if !visible(p, f) || p.static {
+				return Null(), false
+			}
+			name = p.storage
+		}
+		if x := o.slot(name); x != nil && x.kind != kindUndefined {
+			return x.read(), true
+		}
+	}
+	return Null(), false
+}
+
+func (r *run) column(rows []Pair, a arguments) Value {
+	col, idx := r.columnKey(a, 1), r.columnKey(a, 2)
+	r.entries(len(rows))
+	out := r.builtinArray(len(rows), a.privateResult)
+	dst := out.arr()
+	// Resolve the two fixed selectors once. A row must confirm each
+	// candidate position, even when neighbouring rows have equal sizes.
+	fast := !r.vm.noFast && len(rows) >= 4 && col.Len() < 1024 && idx.Len() < 1024
+	var ck, ik key
+	var ci, ii int
+	if fast {
+		ck = mustKey(col)
+		if !idx.IsNull() {
+			ik = mustKey(idx)
+		}
+		if len(rows) >= 8 && ck.text && ck.i != 0 && (idx.IsNull() || ik.text && ik.i != 0) && dst.extra == nil {
+			rows = rows[r.denseColumn(dst, rows, ck, ik):]
+		}
+	}
+	for i := range rows {
+		r.step(1)
+		row := rows[i].Value.read()
+		v := row
+		if fast && row.kind == KindArray {
+			src := row.arr()
+			if !col.IsNull() {
+				x := ck.hinted(src, &ci)
+				if x == nil {
+					continue
+				}
+				v = x.read()
+			}
+			v = v.share()
+			if !idx.IsNull() {
+				if x := ik.hinted(src, &ii); x != nil {
+					k := x.read()
+					// A dense integer index may overwrite, but never move, an earlier row.
+					if k.kind == KindInt && dst.packed() && uint64(k.n) <= uint64(len(dst.items)) {
+						if k.n < int64(len(dst.items)) {
+							dst.items[k.n].Value = v
+						} else {
+							dst.append(v)
+						}
+					} else {
+						r.stringWork(k)
+						dst.putKey(mustKey(k), k, v)
+					}
+					continue
+				}
+			}
+			dst.append(v)
+			continue
+		}
+		if !col.IsNull() {
+			var ok bool
+			v, ok = r.columnRead(row, col, a.caller)
+			if !ok {
+				continue
+			}
+		}
+		v = v.share()
+		if !idx.IsNull() {
+			if k, ok := r.columnRead(row, idx, a.caller); ok {
+				r.stringWork(k)
+				dst.putKey(mustKey(k), k, v)
+				continue
+			}
+		}
+		dst.append(v)
+	}
+	return out
+}
+
+// Common records have the same short field names at the same offsets.
+// Validate both complete byte tags on every row. Stop before the first
+// missing, reordered, referenced or non-dense element. No lookups in
+// this prefix can invoke user code or make an array shared.
+func (r *run) denseColumn(dst *array, rows []Pair, col, idx key) int {
+	first := &rows[0].Value
+	if first.kind != KindArray {
+		return 0
+	}
+	ci, ok := first.arr().find(col)
+	if !ok {
+		return 0
+	}
+	ii := 0
+	if idx.text {
+		ii, ok = first.arr().find(idx)
+		if !ok {
+			return 0
+		}
+	}
+	buf := dst.items[:len(rows)]
+	n, done := 0, 0
+	for done < len(rows) {
+		end := min(len(rows), done+int(r.steps&255)+1)
+		begin := done
+		for done < end {
+			row := &rows[done].Value
+			if row.kind != KindArray {
+				break
+			}
+			fields := row.arr().items
+			if ci >= len(fields) || fields[ci].Key.kind != KindString || fields[ci].Key.n != col.i || fields[ci].Value.kind >= KindArray {
+				break
+			}
+			k := n
+			if idx.text {
+				if ii >= len(fields) || fields[ii].Key.kind != KindString || fields[ii].Key.n != idx.i {
+					break
+				}
+				index := &fields[ii].Value
+				if index.kind != KindInt || uint64(index.n) > uint64(n) {
+					break
+				}
+				k = int(index.n)
+			}
+			if k == n {
+				buf[n].Key = Int(int64(n))
+				n++
+			}
+			buf[k].Value = fields[ci].Value
+			done++
+		}
+		r.step(int64(done - begin))
+		if done != end {
+			break
+		}
+	}
+	dst.items, dst.next, dst.hasInt = buf[:n], int64(n), n > 0
+	return done
+}
+
+func (r *run) arraySum(rows []Pair) Value {
+	total := Int(0)
+	if !r.vm.noFast && len(rows) >= 8 {
+		if len(rows) < 1024 && r.steps >= int64(len(rows)) {
+			if sum, ok := sumInt32(rows); ok {
+				r.sumSteps(len(rows))
+				return Int(sum)
+			}
+		}
+		// Commit only a run of integers with every intermediate sum
+		// representable. The first overflow and all conversions use PHP's
+		// normal path. Never skip a budget or cancellation checkpoint.
+		var sum int64
+		for len(rows) > 0 {
+			n := min(len(rows), int(r.steps&255)+1)
+			var i int
+			sum, i = integerPrefix(rows[:n], sum)
+			r.step(int64(i))
+			rows = rows[i:]
+			if i != n {
+				break
+			}
+		}
+		total = Int(sum)
+	}
+	for _, p := range rows {
+		r.step(1)
+		v := p.Value.read()
+		switch v.kind {
+		case KindNull, KindBool:
+			v = Int(v.n)
+		case KindString:
+			r.stringWork(v)
+			x, ok := numeric(v.str(), false)
+			if !ok {
+				x, ok = numeric(v.str(), true)
+				if !ok {
+					r.diagnose(DiagnosticInvalidArrayValue)
+					continue
+				}
+				r.diagnose(DiagnosticNonNumeric)
+			}
+			v = x
+		case KindInt, KindFloat:
+		default:
+			r.diagnose(DiagnosticInvalidArrayValue)
+			continue
+		}
+		if total.kind == KindInt && v.kind == KindInt {
+			total = addInt(total.n, v.n)
+		} else {
+			total = Float(total.Float() + v.Float())
+		}
+	}
+	return total
+}
+
+func (r *run) arraySet(a arguments, intersect bool) Value {
+	if len(a.values) == 0 {
+		fail("ArgumentCountError", "expected at least one array")
+	}
+	for i := range a.values {
+		arrayArg(a, i)
+	}
+	if len(a.values) == 1 {
+		return a.values[0].share()
+	}
+	// Record the last consecutive array containing a string. Duplicates in
+	// one array never count for a subsequent array.
+	seen := make(map[string]int)
+	for i, v := range a.values[1:] {
+		r.step(1)
+		for _, p := range v.arr().items {
+			r.step(1)
+			s := r.text(p.Value.read())
+			r.byteWork(len(s))
+			if !intersect || seen[s] == i {
+				if _, has := seen[s]; !has {
+					r.alloc(64)
+				}
+				seen[s] = i + 1
+			}
+		}
+	}
+	rows := a.values[0].arr().items
+	r.entries(len(rows))
+	out := makeArray(len(rows))
+	for _, p := range rows {
+		r.step(1)
+		s := r.text(p.Value.read())
+		r.byteWork(len(s))
+		found := seen[s]
+		if intersect && found == len(a.values)-1 || !intersect && found == 0 {
+			out.arr().insert(mustKey(p.Key), p.Key, r.memberCopy(out.arr(), p.Value))
+		}
+	}
+	return out
+}
+
+func (r *run) unique(rows []Pair, flag int64) Value {
+	n := len(rows)
+	r.entries(n)
+	out := makeArray(n)
+	dst := out.arr()
+	mode, fold := flag&^8, flag&8 != 0
+	if mode == 2 || mode == 5 {
+		r.alloc(48 * n)
+		seen := make(map[string]struct{}, n)
+		for _, p := range rows {
+			r.step(1)
+			s := r.text(p.Value.read())
+			r.byteWork(len(s))
+			if mode == 5 {
+				s, _, _ = strings.Cut(s, "\x00")
+			} else if fold {
+				s = r.asciiCase(Null(), s, false).str()
+			}
+			if _, ok := seen[s]; ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			dst.insert(mustKey(p.Key), p.Key, r.memberCopy(dst, p.Value))
+		}
+		return out
+	}
+	if mode != 0 && mode != 1 && mode != 6 {
+		mode = 0
+	}
+	if mode == 1 {
+		r.alloc(32 * n)
+		seen := make(map[float64]struct{}, n)
+		for _, p := range rows {
+			r.step(1)
+			r.stringWork(p.Value.read())
+			x := p.Value.read().Float()
+			if _, ok := seen[x]; ok {
+				continue
+			}
+			if !math.IsNaN(x) {
+				seen[x] = struct{}{}
+			}
+			dst.insert(mustKey(p.Key), p.Key, r.memberCopy(dst, p.Value))
+		}
+		return out
+	}
+	r.alloc(n * 9)
+	indices := make([]int, n)
+	duplicate := make([]bool, n)
+	for i := range indices {
+		indices[i] = i
+	}
+	compare := func(x, y int) int {
+		r.step(1)
+		return r.sortCompare(rows[x].Value.read(), rows[y].Value.read(), mode, fold)
+	}
+	// Loose equality need not be transitive. PHP compares the next
+	// candidate to the last *retained* item, keeping the earlier original
+	// position even when the temporary sort has permuted equal entries.
+	sortOrdinals(indices, func(i, j int) bool { return compare(i, j) > 0 })
+	if n > 1 {
+		kept := indices[0]
+		for _, i := range indices[1:] {
+			if compare(kept, i) != 0 {
+				kept = i
+				continue
+			}
+			if i < kept {
+				i, kept = kept, i
+			}
+			duplicate[i] = true
+		}
+	}
+	for i, p := range rows {
+		r.step(1)
+		if !duplicate[i] {
+			dst.insert(mustKey(p.Key), p.Key, r.memberCopy(dst, p.Value))
+		}
+	}
+	return out
+}

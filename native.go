@@ -146,6 +146,9 @@ func (vm *VM) register(name string, fn NativeFunc, typed any) error {
 	if !qualifiedName(n) || fn == nil {
 		return fmt.Errorf("invalid function binding %q", name)
 	}
+	if builtins[n] != nil {
+		return fmt.Errorf("%w: %s", ErrBuiltinConflict, name)
+	}
 	if vm.hasFunction(n) {
 		return fmt.Errorf("duplicate function %s", name)
 	}

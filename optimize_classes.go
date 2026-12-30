@@ -99,6 +99,16 @@ func (p *Program) linkPlan(ctx context.Context, external []projectDep) *classPla
 	return q
 }
 
+func (q *classPlan) copyTo(dst map[string]*class) {
+	if q.single != nil {
+		dst[q.singleKey] = q.single
+		return
+	}
+	for key, typ := range q.types {
+		dst[key] = typ
+	}
+}
+
 func (q *classPlan) install(r *run) bool {
 	// Let ordinary linking handle conflicts, errors, and any cancellation
 	// checkpoint in the middle of the group, with exact partial accounting.
@@ -106,24 +116,22 @@ func (q *classPlan) install(r *run) bool {
 		return false
 	}
 	vm := r.vm
-	if q.single != nil {
-		if vm.classes[q.singleKey] != nil {
+	if vm.classes == nil && vm.initialClasses == nil {
+		vm.initialClasses = q
+	} else if q.single != nil {
+		if vm.declaredClass(q.singleKey) != nil {
 			return false
 		}
-		r.steps -= q.steps
-		r.memory -= q.memory
-		table(&vm.classes)[q.singleKey] = q.single
-		return true
-	}
-	for key := range q.types {
-		if vm.classes[key] != nil {
-			return false
+		vm.writableClasses()[q.singleKey] = q.single
+	} else {
+		for key := range q.types {
+			if vm.declaredClass(key) != nil {
+				return false
+			}
 		}
+		q.copyTo(vm.writableClasses())
 	}
 	r.steps -= q.steps
 	r.memory -= q.memory
-	for key, typ := range q.types {
-		table(&vm.classes)[key] = typ
-	}
 	return true
 }

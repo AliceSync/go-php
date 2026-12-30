@@ -104,11 +104,17 @@ func (d *listing) function(f *function) {
 	} else if f.order != nil {
 		d.write("  [int.comparator]\n")
 	}
+	if f.collectionTest != nil {
+		d.write("  [collection.predicate]\n")
+	}
 	if f.record != nil {
 		d.write("  [row.return]\n")
 	}
 	if f.mutation != nil {
 		d.write("  [int.mutation]\n")
+	}
+	if f.localNumbers {
+		d.write("  [int.local]\n")
 	}
 	if f.formula != nil {
 		d.write("  [int.formula]\n")
@@ -136,6 +142,34 @@ func (d *listing) function(f *function) {
 			d.write("  %q", y[0])
 		case *callSite:
 			d.write("  %q %q argc=%d", y.op, y.name, len(y.args))
+			if y.fixedFormat != nil {
+				d.write("  [text.sprintf]")
+			}
+			if y.viewOps != 0 {
+				d.write("  [array.sum-view]")
+			}
+			switch y.pair {
+			case pairFormatLength:
+				d.write("  [text.sprintf-length]")
+			case pairNumberLength:
+				d.write("  [text.number-length]")
+			case pairNumberFormat:
+				d.write("  [text.number-format]")
+			case pairTrimLength:
+				d.write("  [text.trim-length]")
+			case pairTrimSplit:
+				d.write("  [text.trim-split]")
+			case pairSplitJoin:
+				d.write("  [text.split-join]")
+			case pairSplitJoinFormat:
+				d.write("  [text.split-join-format]")
+			case pairSplitJoinLength:
+				d.write("  [text.split-join-length]")
+			case pairSum:
+				d.write("  [array.sum-input]")
+			case pairValues:
+				d.write("  [array.values-input]")
+			}
 		case *iterSite:
 			d.write("  key=%d value=%d ref=%t", y.key, y.val, y.byRef)
 		case *place:
@@ -150,6 +184,8 @@ func (d *listing) function(f *function) {
 			d.write("  %v", y)
 		}
 		switch x.read {
+		case readLocalArray:
+			d.write("  [array.local-read]")
 		case readField:
 			d.write("  [index.literal]")
 		case readNested:

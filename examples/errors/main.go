@@ -74,7 +74,16 @@ func run(parent context.Context, w io.Writer) error {
 }
 
 func main() {
-	if err := run(context.Background(), os.Stdout); err != nil {
+	ctx := context.Background()
+	if len(os.Args) > 2 || len(os.Args) == 2 && os.Args[1] != "-all" {
+		log.Fatal("usage: errors [-all]")
+	}
+	if err := run(ctx, os.Stdout); err != nil {
 		log.Fatal(err)
+	}
+	if len(os.Args) == 2 {
+		if err := more(ctx, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
 	}
 }

@@ -164,7 +164,7 @@ func (r *run) enumCall(c *class, name string, a arguments, f *frame) Value {
 		fail("Error", "unknown named argument $%s", n)
 	}
 	v := a.values[0]
-	strict := f != nil && f.fn.strict
+	strict := !a.callback && f != nil && f.fn.strict
 	if !strict && v.IsNull() {
 		v = Int(0)
 	}

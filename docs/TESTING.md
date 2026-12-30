@@ -5,6 +5,10 @@
 | 目的 | 命令 | 需要联网 |
 | --- | --- | --- |
 | 运行默认测试 | `go test ./...` | 否 |
+| [内置函数、手册与订单](#builtin-checks) | `go run ./examples/builtins`、`go test -count=1 ./examples/builtins` | 否 |
+| [Go 与 PHP 双向错误处理](ERRORS.md) | `go run ./examples/errors -all` | 否 |
+| [内置函数性能与并发](BUILTIN_BENCH.md) | `python3 -I scripts/bench.py --builtins`，可加 `--smoke` 仅核对结果 | 否 |
+| [池隔离、超限重建与 GC](BUILTIN_BENCH.md#gc) | `python3 -I scripts/bench.py --builtin-gc`，可加 `--smoke` 只验证隔离 | 否 |
 | [消息预览与异常](TEXT_JSON.md) | `go run ./examples/json` | 否 |
 | [池内多次调用](SESSION.md) | `go run ./examples/session` | 否 |
 | [实验 SIMD](TEXT_JSON.md) 与回退 | `GOEXPERIMENT=simd bash scripts/test.sh check`、`GOEXPERIMENT=simd go test -tags purego ./...` | 否 |
@@ -34,15 +38,79 @@
 
 | 位置 | 内容 | 原因 |
 | --- | --- | --- |
-| [examples](../examples/) | 22 份示例脚本和 1 份原生计时驱动 | Go 示例通过 `go:embed` 使用真实模块。[原生计时驱动](../examples/showcase/rules/testdata/timing.php)单独运行 |
-| [testdata](../testdata/) | 6 份工作负载、1 个共用计时驱动、[956 组输入和预期值](../testdata/php85.json) | Go 与 PHP 使用同一份业务逻辑。断网仍能发现类型、排序、返回值或输出变化 |
+| [examples](../examples/) | 23 份示例脚本和 1 份原生计时驱动 | Go 示例通过 `go:embed` 使用真实模块。[原生计时驱动](../examples/showcase/rules/testdata/timing.php)单独运行 |
+| [testdata](../testdata/) | 7 份工作负载、1 个共用计时驱动、[956 组输入和预期值](../testdata/php85.json) | Go 与 PHP 使用同一份业务逻辑。断网仍能发现类型、排序、返回值或输出变化 |
 | [benchmarks](../benchmarks/) | 2 份轮换输入脚本、订单服务的 2 个模块和 1 个参考入口 | 供完整请求及不同输入复测 |
 | [scripts/checks](../scripts/checks/) | 3 份原生对照脚本、变化输入预期值、数组顺序模型及校验工具 | 用原生结果或独立的 Go 模型检查 VM 输出 |
 | [scripts/php-src.lock](../scripts/php-src.lock) | 上游提交、文件数、相对路径和 SHA-256 | 固定测试范围与内容，不包含上游测试正文 |
 | [docs/bench](bench/) | 本次报告使用的样本、运行配置与验证记录 | 无需重跑数千次计时即可复核结果 |
 | `.phpt-cache/`、`.bench/` | 上游原文、本机基准、临时构建和历史中间数据 | [Git 忽略](../.gitignore)，不随源码分发 |
 
-项目内的 38 份 PHP 文件是本项目编写的脚本。不要全局忽略 `*.php`，否则新克隆的仓库会缺少编译输入。Git 的[忽略规则](https://git-scm.com/docs/gitignore)只影响未跟踪文件。发布前用 `git ls-files -- .phpt-cache .bench` 检查，预期无输出。用文件管理器压缩整个工作目录时，忽略规则不会生效。发布源码包时仅纳入已审核的项目文件。
+项目内的 40 份 PHP 文件是本项目编写的脚本。不要全局忽略 `*.php`，否则新克隆的仓库会缺少编译输入。Git 的[忽略规则](https://git-scm.com/docs/gitignore)只影响未跟踪文件。发布前用 `git ls-files -- .phpt-cache .bench` 检查，预期无输出。用文件管理器压缩整个工作目录时，忽略规则不会生效。发布源码包时仅纳入已审核的项目文件。
+
+<a id="builtin-checks"></a>
+
+## 内置函数、手册与资源限制
+
+[手册](BUILTINS.md)由[同一份可执行示例](../examples/builtins/catalog.go)生成。修改函数时同步维护签名、示例和预期结果。默认测试逐项检查 `php.BuiltinNames()`、样例执行结果和已提交的文档。
+
+```bash
+go run ./examples/builtins -markdown > docs/BUILTINS.md
+go test -count=1 ./examples/builtins ./examples/errors
+go test -count=1 -run '^Test(Builtin|Scalar)' . ./pool
+go test -run '^$' -fuzz '^FuzzBuiltinInputs$' -fuzztime=5m -parallel=4 .
+go test -run '^$' -fuzz '^FuzzOpcode$' -fuzztime=150s -parallel=2 .
+go test -run '^$' -fuzz '^FuzzSpecializations$' -fuzztime=150s -parallel=2 .
+```
+
+- [行为用例](../builtin_v2_test.go)在编译结果和重新加载的指令包上分别启停优化，逐项比较严格返回值或异常类。另从既有指令包验证读取和重编码，检查命名空间遮蔽及注册名称冲突。
+- [执行限制](../builtin_limits_test.go)验证步数、调用深度、内存、数组上限、取消、诊断与异常位置。[整数计划](../optimizer_local_test.go)、[十进制位数](../optimizer_builtin_internal_test.go)和[连续调用测试](../optimizer_builtin_test.go)比较优化开关下的计量、边界、取消和错误。
+- [局部数组](../optimizer_array_local_test.go)检查引用、快照和名称遮蔽。[格式化列表](../optimizer_text_list_test.go)逐字节核对完整输出，覆盖空行、32 KiB 边界、对象转换、预算及中断。[连续编号](../optimizer_string_test.go)核对整数进位和每个分配边界。[整数分组](../optimizer_builtin_internal_test.go)覆盖 8 和 256 项的临界长度及先溢出再抵消的情况。[累加测试](../optimizer_builtin_test.go)对照 1,024 项前后、类型转换及步数耗尽时的状态。
+- [类表](../class_group_test.go)让 12 个 VM 共用同一程序，各自加载同名且常量不同的子类，验证静态属性、失败回滚及两种重置路径。
+- [池隔离](../pool/builtin_test.go)共享同一份加载后的程序。每次请求检查静态变量、全局变量、自动加载器、JSON 状态、引用和遍历结果。每 127 次强制一次不可捕获的超限，在最后逐槽复用后核对失败、重建与空闲数量。
+- 开启 [phpref](#reference) 后，原生 PHP 逐条执行手册示例并通过反射检查签名。另核对[排序、文本、导出及列提取](../builtin_vectors_test.go)、[大小写与编码](../builtin_mb_vectors_test.go)、[舍入、格式化和 Unicode 标量](../builtin_reference_test.go)。损坏的 UTF-8 定位差异见[编码边界](TEXT_JSON.md)。
+
+```bash
+# 在 shell 中先配置下文说明的 PHP_CLI、PHP_MBSTRING 等变量
+go test -count=1 -tags phpref -run '^TestNativeBuiltin' -v . ./examples/builtins
+for gc in 50 100 200; do
+  GOGC="$gc" go test -count=1 -cpu=8 -tags soak -run '^TestBuiltinPoolSoak$' -v ./pool
+done
+GOGC=100 go test -count=1 -cpu=8 -tags soak -run '^TestBuiltinPoolRetention$' -v ./pool
+go test -tags soak -cpu=8 -count=1 -run '^(TestShowcaseSoak|TestPreviewSoak|TestPricingSoak)$' \
+  ./examples/showcase/rules ./examples/json ./examples/web
+```
+
+### 当前源码验证记录
+
+Linux amd64，主工具链为本机 Go 1.27.5。另用 Ubuntu 的 Go 1.26.8、PHP 8.5.4 CLI 与同版 mbstring，以及竞态检测所需的 GCC 15.2。测试前用系统已有的 Ubuntu 归档密钥校验 InRelease 签名，再核对软件包索引和[各包的 SHA-256](bench/tools.txt)。只解包到临时目录，未安装系统软件包。[源码与采样摘要](bench/source.sha256) · [计时与 GC](BUILTIN_BENCH.md)
+
+| 检查 | 结果 |
+| --- | --- |
+| Go 1.26.8、1.27.5 | 默认和 `GOEXPERIMENT=simd` 构建均通过 `check` 与 `reference`。1.27.5 另测 `purego`、关闭 AVX2 的回退和本地缓存的 24 个 PHPT |
+| 跨平台编译 | Go 1.27.5、`CGO_ENABLED=0` 下，`go build ./...` 通过 Linux arm64、macOS arm64、Windows amd64 交叉编译。仅在 Linux amd64 执行测试 |
+| Go 1.27.5 默认测试 | `go test -count=1 ./...` 通过 18 个包、542 个顶层测试和 5,883 个子测试。开启 `phpref` 后，根包和 `pool` 的语句覆盖率分别为 95.0% 和 92.3% |
+| 竞态检测 | `bash scripts/test.sh race` 通过 20 个包，含额外标签启用的基准包。使用 GCC 15.2 和 cgo。另在 1、4、8、14 P 分别重复 3 次根包与池的隔离测试，并在竞态检测下跑完 1,000,200 次调用 |
+| 原生对照 | 956 条既有用例、105 条内置行为用例和 102 个手册示例通过。下文列出[分组样本](#reference)。[编码边界](TEXT_JSON.md)中的截断步长另用 Go 测试验证 |
+| [模糊测试](../builtin_fuzz_test.go) | 42 个固定脚本只变更输入数据。4 个工作者运行 5 分钟，执行 3,327,133 次，含重复样本。优化开关下的结果、错误和计量一致 |
+| 字节码与执行计划模糊测试 | 2 个工作者分别运行 150 秒。[`FuzzOpcode`](../opcode_test.go) 执行 3,350,568 次，检查格式拒绝和有效包往返。[`FuzzSpecializations`](../opcode_fuzz_test.go) 执行 934,866 次，比较普通与优化执行。含重复样本，未发现失败样本 |
+| [池与 GC](BUILTIN_BENCH.md#gc) | 三组共 3,000,600 次调用，包含 23,625 次预期超限。加长测试另运行 20,004,000 次，包含 157,481 次预期超限。逐批核对重建与空闲计数 |
+| 业务长测 | 订单计价 10,000,000 次，六组规则交错调用 1,036,800 次，消息预览 100,000 次。消息预览中预期失败与重建各 40 次 |
+| 下游模块 | Go 1.26.8 和 1.27.5 用独立模块、空缓存和本地文件代理演练从 v0.1.0 升级，未使用 `replace`。两版的 README 最小程序均返回 42。旧版现场编译的类、枚举和生成器程序升级后结果和键序一致，字节码可按原字节写回。另验证 `@latest` 解析、`go mod verify`、加载字节码后入池、Go 绑定、除零异常、失败后重建、两套示例和 `gophp` 安装。公开下载需在[推送标签后另行验证](RELEASING.md) |
+
+<a id="pool-cycles"></a>
+
+### 在同一进程中更换池
+
+另用 `GOGC=100 go test -tags soak -cpu=8 -count=3 -run '^TestBuiltinPoolRetention$' -v ./pool` 在同一测试进程内连续创建三个池。每轮执行 20,004,000 次，合计 60,012,000 次。共 472,443 次预期超限，重建数相同。每轮中点是 10,002,000 次，表中数值为两次强制 GC 之后的 `HeapAlloc` 字节数。每个采样点均有 2 个 goroutine，含测试程序。
+
+| 轮次 | 建池后 | 中点 | 结束 | 后半程变化 | 末 10 个采样点范围 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 294,752 | 493,272 | 519,816 | 26,544 | 513,880 – 526,872 |
+| 2 | 502,088 | 531,720 | 526,232 | -5,488 | 518,616 – 533,064 |
+| 3 | 508,472 | 523,208 | 531,208 | 8,000 | 528,904 – 538,040 |
+
+第二、三轮结束时的堆占用分别比上一轮多 6,416 和 4,976 字节。运行时及测试进程的驻留对象也计入其中。结合[上下文回收](../pool/pool_test.go)与[全局变量清理](../reuse_globals_test.go)检查对象生命周期，不能仅凭堆曲线判断是否存在泄漏。
 
 ## 中断位置与可见状态
 
@@ -99,7 +167,7 @@ go run scripts/checks/arrays.go
 
 先核实本地 `PHP_CLI` 的来源及版本，再检查[运行器](../scripts/checks/replay.py)、[参考程序](../scripts/checks/reference.php)和[固定数据](../testdata/php85.json)。`reference` 校验两份输入的摘要及 CLI 版本，在临时目录中逐项启动 `php -n`，限制目录、网络文件访问、内存与时间。需要指定共享库时，仅传入一个受信目录的绝对路径 `PHP_LIBRARY_DIR`。此模式只执行本项目编写的对照程序。
 
-对照 `mb_strlen`、`mb_substr` 和消息预览时，另提供与该 PHP CLI 匹配的、已审核的本地扩展。未设置时仅跳过 `TestNativeMBString` 和 `TestNativeJSONPreview`。所有路径都必须是绝对路径，示例路径按本机实际情况修改。
+对照多字节函数和消息预览时，另提供与该 PHP CLI 匹配的、已审核的本地扩展。未设置 `PHP_MBSTRING` 时，跳过 `TestNativeMBString`、`TestNativeJSONPreview`、`TestNativeBuiltinUnicode`、`TestNativeBuiltinMBVectors`、`TestNativeBuiltinBindingsMB` 和 `TestNativeBuiltinManualMB`。所有路径都必须是绝对路径，示例路径按本机实际情况修改。
 
 ```bash
 PHP_CLI=/usr/bin/php8.5 PHP_MBSTRING=/usr/lib/php/20250925/mbstring.so \
@@ -108,6 +176,8 @@ PHP_CLI=/usr/bin/php8.5 PHP_MBSTRING=/usr/lib/php/20250925/mbstring.so \
 
 | 原生对照 | 这轮核对的内容 |
 | --- | --- |
+| [内置函数](#builtin-checks) | 全部 102 个函数的手册示例和反射签名。另核对 736 组数组、960 组文本、384 组导出与列提取、1,392 组编码及 1,112,064 个 Unicode 标量 |
+| [数值与格式](../builtin_numeric_reference_test.go) | 13,528 组舍入和格式化、9,756 个二进制浮点输入组合、1,134 组整数格式、2,944 组 `sprintf`，覆盖负零、极大值、动态精度和非法组合 |
 | [字符串](../scripts/strings_reference_test.go) | 4,688 组输入 × 8 个函数。另对照 100 个严格与弱类型调用和 18 次函数名查询，比较返回值或异常类别 |
 | [mbstring](../scripts/mb_reference_test.go) | 26 个编码名称 × 4,951 条输入。另遍历 65,536 种双字节组合，每种检查 13 个计数结果。再核对 89,118 次截取和 4,896 组偏移边界（含 544 次非法参数），覆盖字节序、截断字符、非法字节和向量边界 |
 | [JSON](../scripts/json_reference_test.go) | 12,921 条常规和随机样本、240,896 条字节与语法边界样本、4,941 条分块与 Unicode 边界样本、234 条长数字输入。合计 258,992 条，每条对比 14 个结果，共 3,625,888 项。比较编码字节、校验结果、解码类型、再次编码结果和错误码 |
@@ -154,7 +224,7 @@ cmp scripts/checks/variations.csv "$out/variations.csv"
 
 ## 会话、字符串与 JSON
 
-[当前源码摘要](bench/source.sha256) · [验证记录](bench/embedding/verification.txt) · [性能与复测](EMBEDDING_BENCH.md)
+[该轮源码摘要](https://github.com/AliceSync/go-php/blob/96bd628de90d20a777646c3963c7a8f20bdb2df0/docs/bench/source.sha256) · [验证记录](bench/embedding/verification.txt) · [性能与复测](EMBEDDING_BENCH.md)
 
 | 检查 | Linux amd64 上的结果 |
 | --- | --- |

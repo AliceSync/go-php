@@ -32,6 +32,16 @@ const (
 	DiagnosticMissingInclude
 	DiagnosticArrayToString
 	DiagnosticDynamicProperty
+	DiagnosticCountRecursion
+	DiagnosticNonNumeric
+	DiagnosticTrimRange
+	DiagnosticInvalidArrayValue
+	DiagnosticIndirectModification
+	DiagnosticByReference
+	DiagnosticLossyConversion
+	DiagnosticDeprecatedNull
+	DiagnosticFormatPrecision
+	DiagnosticNumericCast
 )
 
 func (c DiagnosticCategory) String() string {
@@ -50,6 +60,26 @@ func (c DiagnosticCategory) String() string {
 		return "Array to string conversion"
 	case DiagnosticDynamicProperty:
 		return "Dynamic property created"
+	case DiagnosticCountRecursion:
+		return "Recursion detected"
+	case DiagnosticNonNumeric:
+		return "Non-numeric value encountered"
+	case DiagnosticTrimRange:
+		return "Invalid character range"
+	case DiagnosticInvalidArrayValue:
+		return "Unsupported array member type"
+	case DiagnosticIndirectModification:
+		return "Indirect modification has no effect"
+	case DiagnosticByReference:
+		return "Argument should be passed by reference"
+	case DiagnosticLossyConversion:
+		return "Lossy scalar conversion"
+	case DiagnosticDeprecatedNull:
+		return "Null passed to a non-nullable scalar parameter"
+	case DiagnosticNumericCast:
+		return "Value cannot be represented in numeric format"
+	case DiagnosticFormatPrecision:
+		return "Floating-point precision truncated"
 	}
 	return "Unknown diagnostic"
 }
@@ -127,7 +157,7 @@ func (r *run) diagnose(category DiagnosticCategory) {
 	}
 	cfg := &d.config
 	level := DiagnosticWarning
-	if category == DiagnosticDynamicProperty {
+	if category == DiagnosticDynamicProperty || category == DiagnosticIndirectModification || category == DiagnosticLossyConversion || category == DiagnosticDeprecatedNull || category == DiagnosticFormatPrecision {
 		level = DiagnosticNotice
 	}
 	if cfg.Levels != 0 && cfg.Levels&level == 0 || cfg.Categories != 0 && cfg.Categories&category == 0 {

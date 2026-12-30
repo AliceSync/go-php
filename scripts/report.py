@@ -46,13 +46,16 @@ def runtime(path, sequence):
             'missing or out-of-order PHP configuration')
 
 
-def timings(folder, initial=False):
+def timings(folder, initial=False, *, builtin=False):
     prefix = 'initial-' if initial else ''
-    groups = {'scenarios': 5} if initial else GROUPS
+    groups = {'scenarios': 5} if initial else {'builtins': 11} if builtin else GROUPS
     data, names, iterations = defaultdict(list), {}, {}
     order, engines = [], set()
     for r in read(folder / (prefix + 'timings.csv')):
         block, group, mode, name = int(r['block']), r['group'], r['engine'], r['function']
+        if builtin:
+            require(mode in NATIVE or mode in ('planned', 'generic'), r)
+            mode = {'planned': 'current', 'generic': 'before'}.get(mode, mode)
         key = block, group, mode
         if not order or key != order[-1]:
             order.append(key)
@@ -156,7 +159,7 @@ def check_go(folder, published):
 
 
 def paired(folder, names=None, filename='paired.csv'):
-    repeat = filename in ('web-repeat.csv', 'repeat.csv')
+    repeat = filename in ('web-repeat.csv', 'repeat.csv', 'focused.csv')
     rounds = 24 if repeat else 6
     scaling = filename == 'runtime-scale.csv'
     if scaling:
@@ -419,6 +422,91 @@ def checked_sample(row):
     return result
 
 
+def builtin_samples(folder, published=False):
+    names, times, engines = timings(folder, builtin=True)
+    expected = ('map', 'reduce', 'filters', 'sum', 'range', 'fields', 'labels', 'text',
+                'columns', 'export', 'invoice')
+    require(tuple(names) == tuple('batch_' + name for name in expected), 'unexpected builtin inputs')
+    require('before' in engines and (not published or len(engines) == 5), 'missing builtin mode')
+    alloc = defaultdict(list)
+    for row in read(folder / 'timings.csv'):
+        if row['engine'] == 'planned':
+            alloc[row['function']].append((int(row['bytes_op']), int(row['allocs_op'])))
+    print('Builtin samples', len(times) * 15)
+    print('workload planned generic', *engines[2:], 'generic_over_planned bytes allocs')
+    for name in names:
+        values = [median(times[name, mode]) for mode in engines]
+        print(name, *values, round(values[1] / values[0], 3), *map(median, zip(*alloc[name])))
+    for mode in engines[1:]:
+        wins, fast, slow, ratio = compare(names, times, mode)
+        print('generic' if mode == 'before' else mode, f'{wins}/{len(names)}', fast, slow, round(ratio, 3))
+
+    sizes, seen, samples = (1, 4, 8, 14), [], defaultdict(list)
+    for row in read(folder / 'pool.csv'):
+        p = int(row['procs'])
+        seen.append((int(row['round']), p))
+        samples[p].append(checked_sample(row))
+    require(seen == [(i, p) for i in range(1, 9) for p in (sizes if i % 2 else sizes[::-1])],
+            'unexpected builtin pool order')
+    base = median(x[0] for x in samples[1])
+    print('pool ns_op ops_sec speedup min_ops_sec max_ops_sec bytes allocs')
+    for p in sizes:
+        ns, sizes_b, counts = zip(*samples[p])
+        t = median(ns)
+        print(p, t, round(1e9/t), round(base/t, 3), round(1e9/max(ns)), round(1e9/min(ns)),
+              median(sizes_b), median(counts))
+    if published or (folder / 'gc.csv').exists() or (folder / 'gc-long.csv').exists():
+        builtin_gc(folder)
+        builtin_gc(folder, long_run=True)
+    if published or (folder / 'paired.csv').exists():
+        legacy, _, _ = timings(DATA / 'embedding')
+        print('Paired regressions, v0.1.0 / current')
+        slowest = []
+        for filename in ('paired.csv', 'repeat.csv', 'focused.csv'):
+            if filename != 'paired.csv' and not published and not (folder / filename).exists():
+                continue
+            ratios = paired(folder, legacy, filename)
+            results = sorted((median(v), k) for k, v in ratios.items())
+            if filename == 'paired.csv':
+                slowest = [job for _, job in results[:3]]
+            elif filename == 'focused.csv':
+                require(list(ratios) == [('Extended/labels', 1), ('Embedding/Integers', 1),
+                                         ('Scale/FreshSession', 1), ('Extended/totalItems', 1)],
+                        'unexpected focused workloads')
+            elif published:
+                require(list(ratios) == slowest, 'expected repeat of the three lowest paired ratios')
+            print(filename, 'samples', 2 * sum(map(len, ratios.values())),
+                  'faster', sum(r > 1 for r, _ in results), 'of', len(results),
+                  'median', round(median(r for r, _ in results), 3))
+            print('benchmark procs median min max')
+            for ratio, job in results:
+                values = ratios[job]
+                print(*job, round(ratio, 3), round(min(values), 3), round(max(values), 3))
+
+
+def builtin_gc(folder, long_run=False):
+    last, seen = {}, []
+    filename = 'gc-long.csv' if long_run else 'gc.csv'
+    settings, interval = ((100,), 20) if long_run else ((50, 100, 200), 1)
+    for row in read(folder / filename):
+        gc, n = int(row['gogc']), int(row['requests'])
+        seen.append((gc, n))
+        stops = (n // 20004 * 20000 + 126) // 127
+        cycles = int(row['gc_cycles'])
+        allocated, pause = int(row['allocated_bytes']), int(row['pause_ns'])
+        require(allocated >= int(row['heap_bytes']) and pause >= 0 and
+                (gc not in last or allocated > last[gc][-2] and pause >= last[gc][-1]), row)
+        require(int(row['stopped']) == int(row['rebuilt']) == stops and
+                int(row['ok']) == n - stops and 0 < int(row['objects']) <= int(row['heap_bytes']) and
+                int(row['goroutines']) > 0 and (gc not in last or cycles >= last[gc][-3] + 2), row)
+        last[gc] = (n, stops, int(row['heap_bytes']), int(row['objects']), cycles, allocated, pause)
+    require(seen == [(gc, i * interval * 20004) for gc in settings for i in range(51)],
+            f'unexpected samples in {filename}')
+    print('GOGC requests stopped heap_bytes objects gc_cycles allocated_bytes pause_ns')
+    for gc, values in last.items():
+        print(gc, *values)
+
+
 def embedding(folder):
     labels = {
         'Run': 'Sum10K Append1K Update1K Foreach1K Sort1K SortShuffled1K CustomSort1K CustomShuffled1K GoNative GoBind',
@@ -585,6 +673,9 @@ def main():
         text_functions(latest / 'go126', False, go_only=True, no_avx2=False)
         print('Go 1.27 text comparison with AVX2 disabled')
         text_functions(latest / 'noavx2', False, no_avx2=True)
+        print('Builtin and pool comparison, warm functions against v0.1.0')
+        builtin_samples(root / 'builtins', True)
+        calls(root / 'builtins', True)
     print('PASS')
 
 
@@ -593,6 +684,16 @@ def summarize(root, published, latest=False, optimization=False, embedded=False)
         for file in ('timings.csv', 'php.csv', 'paired.csv', 'web.csv', 'showcase.csv',
                      'calls.csv', 'calls-php.csv', 'web-loopback.csv', 'repeat.csv', 'latency.csv'):
             require((root / file).is_file(), f'missing {file}')
+    if (root / 'pool.csv').exists():
+        builtin_samples(root)
+        if (root / 'calls.csv').exists():
+            calls(root, False)
+        return
+    # The legacy host suite has its own gc.csv, alongside go.csv.
+    if (root / 'gc-long.csv').exists():
+        builtin_gc(root)
+        builtin_gc(root, long_run=True)
+        return
     names = None
     if published or (root / 'timings.csv').exists():
         names, times, engines = timings(root)

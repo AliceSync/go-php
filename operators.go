@@ -169,7 +169,7 @@ func (r *run) compare(a, b Value, strict bool, depth int) int {
 		if b.kind == KindInt || b.kind == KindFloat {
 			return numberCompare(Int(1), b)
 		}
-		if b.kind == KindString && a.kind == KindObject && a.obj().class.method("__tostring") != nil {
+		if b.kind == KindString && a.stringable() {
 			return stringCompare(r.text(a), b.str())
 		}
 		return 1

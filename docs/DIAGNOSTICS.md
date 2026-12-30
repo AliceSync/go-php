@@ -25,7 +25,7 @@ if err != nil {
 fmt.Println(v.Bool(), stats.Warnings, stats.Dropped) // false 1 0
 ```
 
-`WithDiagnostics(php.DiagnosticConfig{})` 只计数。`Levels` 和 `Categories` 分别按级别和类别过滤，两者都匹配才处理。各自为零表示不限制，可用 `|` 组合。过滤发生在统计、通知、提升之前。
+当前支持 12 类 Warning 和 5 类 Notice。`php.WithDiagnostics(php.DiagnosticConfig{})` 只计数。`Levels` 和 `Categories` 分别按级别和类别过滤，两者都匹配才处理。各自为零表示不限制，可用 `|` 组合。过滤发生在统计、通知、提升之前。
 
 | 级别 | 类别常量 | 范围 |
 | --- | --- | --- |
@@ -36,6 +36,18 @@ fmt.Println(v.Bool(), stats.Warnings, stats.Dropped) // false 1 0
 | `DiagnosticWarning` | `DiagnosticMissingInclude` | `include` 或 `include_once` 查找失败。缺失的 `require`、非法路径、文件系统故障沿用原有异常规则 |
 | `DiagnosticWarning` | `DiagnosticArrayToString` | 在 `echo`、拼接和显式字符串转换等解释器文本转换路径遇到数组 |
 | `DiagnosticNotice` | `DiagnosticDynamicProperty` | 给普通用户类创建未声明的实例属性，在写入前通知。既有属性、由 `__set` 处理的写入和 `stdClass` 及其子类不触发 |
+| `DiagnosticWarning` | `DiagnosticCountRecursion` | 递归计数遇到当前路径中的数组，跳过循环边 |
+| `DiagnosticWarning` | `DiagnosticNonNumeric` | `array_sum` 读取带非数字尾部的数值字符串 |
+| `DiagnosticWarning` | `DiagnosticTrimRange` | 清理字符清单中的无效范围 |
+| `DiagnosticWarning` | `DiagnosticInvalidArrayValue` | `array_flip` 或 `array_sum` 跳过不支持的元素 |
+| `DiagnosticWarning` | `DiagnosticByReference` | 内部回调向引用形参传入普通值，只允许改写临时副本 |
+| `DiagnosticWarning` | `DiagnosticNumericCast` | `sprintf` 的数值字段接收对象，或整数字段接收超出范围的浮点数、无穷或 NaN |
+| `DiagnosticNotice` | `DiagnosticIndirectModification` | 间接修改按值返回的 `ArrayAccess` 偏移，无对象句柄可写回 |
+| `DiagnosticNotice` | `DiagnosticLossyConversion` | 弱类型整数形参转换时丢失小数部分 |
+| `DiagnosticNotice` | `DiagnosticDeprecatedNull` | 部分非空标量内置参数在弱类型模式下接收 `null` |
+| `DiagnosticNotice` | `DiagnosticFormatPrecision` | `sprintf` 浮点精度被截到 53 |
+
+运行 `go run ./examples/errors -all` 可查看[按类别提升警告](../examples/errors/cases.go)的例子。开关和错误快照见[诊断测试](../builtin_limits_test.go)。
 
 在池中设置 `pool.Config.Diagnostics`，传入 `*php.DiagnosticConfig`。建池时复制配置，回调可跨槽位并发执行。调用结束后从 `pool.Report.Diagnostics` 读取本次计数。见[池内验证](../pool/runtime_test.go)。
 

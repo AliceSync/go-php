@@ -42,7 +42,7 @@
 | 3 | `NAME` | `t00` | 按主名称和回退名称解析常量 |
 | 4 | `REQUIRE` | `ttb` | 用 B 请求已批准模块，C 选择 once 模式，结果写入 A |
 | 5 | `YIELD` | `t??` | 产出键 B、值 C，恢复时由 A 接收发送的值 |
-| 6 | `YIELD_FROM` | `tt0` | 委托 B，结束时把返回值写入 A |
+| 6 | `YIELD_FROM` | `tt0` | 委托 B。直接委托生成器，结束时把子生成器返回值写入 A。数组和其他 `Traversable` 写入 `null` |
 | 7 | `LOAD` | `tr0` | 读 B 到 A 并保留数组快照 |
 | 8 | `MOVE` | `rt0` | 把 B 写入 A 所指单元 |
 | 9 | `UNARY` | `tt0` | 按指定一元运算符处理 B |
@@ -52,7 +52,7 @@
 | 13 | `MUL` | `ttt` | B 乘 C |
 | 14 | `LT` | `ttt` | B 小于 C |
 | 15 | `LE` | `ttt` | B 小于等于 C |
-| 16 | `COUNT` | `tv0` | 取得变量 B 的数组长度 |
+| 16 | `COUNT` | `tv0` | 取得 B 的数组长度，或调用 `Countable::count()` |
 | 17 | `ADD_SLOT` | `vv0` | 将变量 B 累加到变量 A |
 | 18 | `INC_SLOT` | `vd0` | 对变量 A 应用 B 的增减量 |
 | 19 | `BRANCH_LT` | `jvV` | B 小于 C 时继续，否则跳到 A。C 为 -1 时使用附带整数 |
@@ -69,7 +69,7 @@
 | 30 | `SORT` | `tv0` | 对变量 B 执行内置排序，结果布尔值写入 A |
 | 31 | `PUSH` | `tt0` | 向构造中的数组 A 追加 B |
 | 32 | `PUT` | `ttt` | 设置构造中的数组 A 的键 B 和值 C |
-| 33 | `SPREAD` | `tt0` | 展开数组 B 到 A |
+| 33 | `SPREAD` | `tt0` | 将 B 中的数组或 `Traversable` 展开到数组 A |
 | 34 | `INDEX` | `ttt` | 取 B 的下标 C |
 | 35 | `PROP` | `ttb` | 用元数据的成员名访问对象 B |
 | 36 | `PROP_TEST` | `ttb` | 对对象 B 的属性执行 isset 或 empty，C 选择测试 |
@@ -86,7 +86,7 @@
 | 47 | `INSTANCE` | `ttt` | 检查 B 是否为 C 指定的类型 |
 | 48 | `ECHO` | `t00` | 向宿主输出 A 的文本 |
 | 49 | `RETURN` | `?00` | 返回 A，省略时为 null |
-| 50 | `ITER` | `t?0` | 由 B 建立迭代器，按引用遍历时使用附带位置 |
+| 50 | `ITER` | `t?0` | 按 B 的类型初始化数组、生成器或对象迭代状态，引用遍历使用附带位置 |
 | 51 | `NEXT` | `jt0` | 推进迭代器 B，耗尽时跳到 A |
 | 52 | `GLOBAL` | `v00` | 将变量 A 绑定到同名全局变量 |
 | 53 | `STATIC_LOCAL` | `jv0` | 将 B 绑定到函数静态单元，已初始化时跳到 A |
@@ -100,8 +100,8 @@
 | 61 | `JOIN` | `t00` | 拼接附带寄存器列表中的值到 A |
 | 62 | `INCLUDE` | `ttb` | 按 B 引入文件，C 选择 once，缺失时 A 为 `false` |
 | 63 | `DECLARE_TYPE` | `000` | 在顶层语句位置解析依赖并声明类型，保留此前执行的注册和引入 |
-| 64 | `PREPARE_UNPACK` | `t00` | 后面还有实参时，在计算下一项前将 A 中的生成器展开为临时数组。数组沿用快照，其他值报错 |
+| 64 | `PREPARE_UNPACK` | `t00` | 后面还有实参时，在计算下一项前将 A 中的 `Traversable` 展开为临时数组。数组沿用快照，其他值报错 |
 
-`[row.return]`、`[foreach.record]`、`[match.guards]` 等是[可选执行计划](OPTIMIZER.md)。`[class.prelinked]` 标注已预链接的类描述。这些标记在编译或校验加载后生成，不占用指令编号，也不写入包。
+`[row.return]`、`[foreach.record]`、`[array.local-read]`、`[foreach.sprintf-join]` 等是[可选执行计划](OPTIMIZER.md)。`[class.prelinked]` 标注已预链接的类描述。这些标记在编译或校验加载后生成，不占用指令编号，也不写入包。
 
 格式以[编号定义](../program.go)、[写入器](../opcode_write.go)、[读入器](../opcode_read.go)和[操作数校验](../opcode_verify.go)为准。运行逻辑见[解释器](../execute.go)、[生成器](../generator.go)和[执行计划](OPTIMIZER.md)。测试固定了版本 1 的最小程序字节和较大样本摘要。更改既有编号或含义要升级格式版本。

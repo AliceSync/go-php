@@ -41,6 +41,12 @@ func RunFiles(t *testing.T, harness string, sources map[string][]byte, data []by
 // It is never searched for automatically.
 func RunMB(t *testing.T, harness string, file, data []byte) *json.Decoder {
 	t.Helper()
+	return RunFilesMB(t, harness, programFile(file), data)
+}
+
+// RunFilesMB is RunFiles with the same explicit mbstring opt-in as RunMB.
+func RunFilesMB(t *testing.T, harness string, sources map[string][]byte, data []byte) *json.Decoder {
+	t.Helper()
 	path := os.Getenv("PHP_MBSTRING")
 	if path == "" {
 		t.Skip("set PHP_MBSTRING to a reviewed local mbstring extension for this optional test")
@@ -49,7 +55,7 @@ func RunMB(t *testing.T, harness string, file, data []byte) *json.Decoder {
 	if err != nil || !filepath.IsAbs(path) || !info.Mode().IsRegular() || strings.ContainsAny(path, "\r\n") {
 		t.Fatal("expected an absolute path to a reviewed mbstring extension")
 	}
-	return runCLI(t, harness, programFile(file), data, path)
+	return runCLI(t, harness, sources, data, path)
 }
 
 func runCLI(t *testing.T, harness string, sources map[string][]byte, data []byte, extension string) *json.Decoder {
