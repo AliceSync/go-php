@@ -228,7 +228,8 @@ func TestHostContainerAgreement(t *testing.T) {
 		map[string]int64{"0": 12, "-0": 3, "08": 4, "-12": 5, "": 8}, map[string]string{"1": "1", "alpha": "x", "0": "test"},
 		map[string]any{"2": 2, "1": 1, "-5": true, "a": "x", "b": nil, "c": 0, "d": 4, "e": 1, "f": 5}, map[string]Value{"01": Int(3), "3": Bool(true)},
 	} {
-		want, err := fromContainer(x, 0)
+		reference := converter(DefaultLimits())
+		want, err := reference.container(x, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -242,8 +243,9 @@ func TestHostContainerAgreement(t *testing.T) {
 			}
 		}
 		for _, depth := range []int{63, 64} {
-			_, e1 := fromGo(x, depth)
-			_, e2 := fromContainer(x, depth)
+			fast, slow := converter(DefaultLimits()), converter(DefaultLimits())
+			_, e1 := fast.value(x, depth)
+			_, e2 := slow.container(x, depth)
 			if (e1 == nil) != (e2 == nil) {
 				t.Fatalf("%T depth=%d: %v %v", x, depth, e1, e2)
 			}

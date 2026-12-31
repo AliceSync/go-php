@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AliceSync/go-php/internal/hostfault"
 	"github.com/AliceSync/go-php/internal/requestctx"
 )
 
@@ -34,6 +35,10 @@ type Option func(*VM)
 
 func WithLimits(l Limits) Option {
 	return func(v *VM) {
+		if err := l.Validate(); err != nil {
+			v.setupErr = err
+			return
+		}
 		if l.Timeout > 0 {
 			v.limits.Timeout = l.Timeout
 		}
@@ -99,6 +104,8 @@ type VM struct {
 	adaptive       *adaptiveCache
 	id             *owner
 	limits         Limits
+	setupErr       error
+	beforeRun      Limits
 	out            io.Writer
 	globals        globalTable
 	consts         map[string]Value
@@ -117,17 +124,17 @@ type VM struct {
 	inspect        *inspection
 }
 
+// New creates an isolated VM. If an option fails, execution and Limits
+// return that error. Use NewChecked to fail during configuration instead.
 func New(options ...Option) *VM {
-	vm := &VM{id: &owner{}, limits: DefaultLimits(), out: io.Discard}
-	for _, opt := range options {
-		opt(vm)
-	}
-	// Instrumentation must observe reads, instructions and whole frames.
-	if vm.inspect != nil || vm.diagnostics != nil {
-		vm.noFast = true
+	vm, err := NewChecked(options...)
+	if err != nil {
+		vm = newVM()
+		vm.setupErr = err
 	}
 	return vm
 }
+func newVM() *VM { return &VM{id: &owner{}, limits: DefaultLimits(), out: io.Discard} }
 
 // Delay empty table allocation until the first declaration of each kind.
 func table[K comparable, V any](p *map[K]V) map[K]V {
@@ -212,6 +219,9 @@ func (vm *VM) release()      { vm.gate.Store(nil) }
 
 // Set stores a Go or PHP value as a global. The leading $ is optional.
 func (vm *VM) Set(name string, x any) error {
+	if err := vm.ready(); err != nil {
+		return err
+	}
 	if !vm.acquire() {
 		return ErrBusy
 	}
@@ -222,6 +232,9 @@ func (vm *VM) Set(name string, x any) error {
 // SetValue stores an existing PHP value without converting it through any.
 // It applies the same name, ownership and size checks as Set.
 func (vm *VM) SetValue(name string, v Value) error {
+	if err := vm.ready(); err != nil {
+		return err
+	}
 	if !vm.acquire() {
 		return ErrBusy
 	}
@@ -238,7 +251,8 @@ func (vm *VM) set(name string, x any) error {
 	if !validName(name) || name == "this" {
 		return fmt.Errorf("invalid PHP variable name %q", name)
 	}
-	v, err := FromGo(x)
+	b := converter(vm.limits)
+	v, err := b.value(x, 0)
 	if err != nil {
 		return err
 	}
@@ -250,9 +264,12 @@ func (vm *VM) storeGlobal(name string, v Value) error {
 	if err := vm.accept(v); err != nil {
 		return err
 	}
+	vm.writeGlobal(name, v)
+	return nil
+}
+func (vm *VM) writeGlobal(name string, v Value) {
 	binding := vm.global(name)
 	*binding.target() = v.share()
-	return nil
 }
 func (vm *VM) Get(name string) (Value, bool) {
 	if !vm.acquire() {
@@ -272,6 +289,9 @@ func (vm *VM) get(name string) (Value, bool) {
 
 // Define installs a case-sensitive scalar or array constant.
 func (vm *VM) Define(name string, x any) error {
+	if err := vm.ready(); err != nil {
+		return err
+	}
 	if !vm.acquire() {
 		return ErrBusy
 	}
@@ -285,11 +305,8 @@ func (vm *VM) Define(name string, x any) error {
 	if _, ok := vm.consts[name]; ok {
 		return fmt.Errorf("duplicate constant %s", name)
 	}
-	v, err := FromGo(x)
+	v, err := vm.convert(x)
 	if err != nil {
-		return err
-	}
-	if err = vm.accept(v); err != nil {
 		return err
 	}
 	table(&vm.consts)[name] = v.share()
@@ -338,7 +355,7 @@ func (vm *VM) checkValue(x Value, d int, seen map[*array]dataShape) (dataShape, 
 			return 0, fmt.Errorf("reference traversal belongs to another VM")
 		}
 		if len(a.items) > vm.limits.MaxArray {
-			return 0, fmt.Errorf("host array too large")
+			return 0, denied("host array too large", LimitArray, int64(vm.limits.MaxArray), 0, int64(len(a.items)), false)
 		}
 		if shape := dataShape(a.shape.Load()); shape.fits(d, vm.limits.MaxArray) {
 			return shape, nil
@@ -448,6 +465,9 @@ func (r *run) link(p *Program) {
 
 // Call invokes a registered Go function or a PHP function in this VM.
 func (vm *VM) Call(ctx context.Context, name string, args ...Value) (Value, error) {
+	if err := vm.ready(); err != nil {
+		return Null(), err
+	}
 	if !vm.acquire() {
 		return Null(), ErrBusy
 	}
@@ -518,6 +538,9 @@ func (r *run) construct(name string, args []Value) Value {
 	return r.newObject(r.resolve(String(name), nil), a, nil)
 }
 func (vm *VM) execute(ctx context.Context, fn func(*run) Value) (v Value, err error) {
+	if err := vm.ready(); err != nil {
+		return Null(), err
+	}
 	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
 		if !vm.gate.CompareAndSwap(nil, &acceptingErrors) {
 			return Null(), ErrBusy
@@ -557,7 +580,7 @@ func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value, req *Reques
 	r := &vm.state
 	// The deferred exit clears the entire run before releasing the VM,
 	// including on failure. Avoid clearing the same storage twice.
-	r.vm, r.ctx = vm, ctx
+	r.vm, r.ctx, r.request = vm, ctx, req
 	r.steps, r.memory, r.remaining = vm.limits.MaxSteps, vm.limits.MaxMemory, vm.limits.MaxOutput
 	vm.lastError = nil
 	if vm.diagnostics != nil {
@@ -568,7 +591,7 @@ func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value, req *Reques
 		// A successful call with no observer work closes admission and
 		// releases ownership with one CAS. Clear all state before releasing.
 		vm.last = r.stats()
-		if x == nil && r.cancel == nil && r.lastCaught == nil && req == nil && handle == nil {
+		if x == nil && r.cancel == nil && r.lastCaught == nil && req == nil && handle == nil && !r.restricted {
 			deadline := r.deadline
 			*r = run{}
 			if vm.gate.CompareAndSwap(&acceptingErrors, nil) {
@@ -593,6 +616,9 @@ func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value, req *Reques
 				vm.lastError = failure.snapshot()
 			}
 		}
+		if r.restricted {
+			vm.limits, vm.beforeRun = vm.beforeRun, Limits{}
+		}
 		*r = run{}
 		if req != nil {
 			req.finish(vm)
@@ -604,7 +630,7 @@ func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value, req *Reques
 	}()
 	r.deadline = contextDeadline(ctx)
 	if req != nil && (vm.limits.Timeout > 0 || !req.directContext(ctx)) {
-		r.request = req
+		r.checkRequest = true
 		if end := contextDeadline(req.ctx); !end.IsZero() && (r.deadline.IsZero() || end.Before(r.deadline)) {
 			r.deadline = end
 		}
@@ -615,6 +641,9 @@ func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value, req *Reques
 		}
 	}
 	r.poll()
+	if r.restricted && vm.limits.MaxArray < vm.beforeRun.MaxArray {
+		r.checkRunArrays()
+	}
 	v = fn(r).share()
 	r.poll()
 	return v, nil
@@ -652,6 +681,8 @@ type run struct {
 	lastCaught               *Error
 	request                  *Request
 	observerFailed           bool
+	checkRequest             bool
+	restricted               bool
 	argvBusy                 bool
 	jsonNesting              uint16 // bounded by maxJSONNesting
 	listHints                uint16 // total slots speculatively reserved for longer projections
@@ -664,9 +695,18 @@ type run struct {
 // A nested callback must see the original deadline, never a fresh timeout.
 func (r *run) context() context.Context {
 	if r.vm.limits.Timeout > 0 && r.cancel == nil {
-		r.ctx, r.cancel = requestctx.WithDeadline(r.ctx, r.deadline)
+		r.ctx, r.cancel = newDeadlineContext(r.ctx, r.deadline)
 	}
 	return r.ctx
+}
+
+func newDeadlineContext(ctx context.Context, end time.Time) (context.Context, context.CancelFunc) {
+	defer func() {
+		if x := recover(); x != nil {
+			panic(hostPanic("HostError", "Go context panic", x))
+		}
+	}()
+	return requestctx.WithDeadline(ctx, end)
 }
 
 func (r *run) mustPoll() bool {
@@ -694,11 +734,11 @@ func (r *run) pollFailure() *Error {
 		return r.aborted
 	}
 	err := contextStatusAt(r.ctx, r.deadline)
-	if err == nil && r.request != nil {
+	if err == nil && r.checkRequest {
 		err = contextStatusAt(r.request.ctx, r.deadline)
 	}
 	if err != nil {
-		return &Error{Kind: "Cancelled", Message: err.Error(), Cause: err}
+		return cancelled(err)
 	}
 	return nil
 }
@@ -706,54 +746,113 @@ func (r *run) pollFailure() *Error {
 // The time returned by a custom Context has no meaning when ok is false.
 // Keep the zero value reserved for the absence of a deadline.
 func contextDeadline(ctx context.Context) time.Time {
+	d, err := readDeadline(ctx)
+	if err != nil {
+		panic(err)
+	}
+	return d
+}
+
+func contextPanic(err *error) {
+	if x := recover(); x != nil {
+		*err = hostPanic("HostError", "Go context panic", x)
+	}
+}
+
+func readDeadline(ctx context.Context) (deadline time.Time, err error) {
+	defer contextPanic(&err)
 	d, ok := ctx.Deadline()
 	if !ok {
-		return time.Time{}
+		return time.Time{}, nil
 	}
 	if d.IsZero() {
-		return time.Unix(0, 0)
-	} // an explicitly expired deadline
-	return d
+		return time.Unix(0, 0), nil
+	}
+	return d, nil
+}
+
+func readContextError(ctx context.Context) (err error) {
+	defer contextPanic(&err)
+	return ctx.Err()
 }
 
 // Checking the absolute deadline also works if a CPU-bound execution has
 // not yielded a processor to the goroutine responsible for the context timer.
-func contextStatus(ctx context.Context) error { return contextStatusAt(ctx, contextDeadline(ctx)) }
+func contextStatus(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	d, err := readDeadline(ctx)
+	if err != nil {
+		return err
+	}
+	return contextStatusAt(ctx, d)
+}
 
 func contextStatusAt(ctx context.Context, deadline time.Time) error {
-	err := ctx.Err()
-	if err == nil && !deadline.IsZero() && !time.Now().Before(deadline) {
-		err = context.DeadlineExceeded
+	if ctx != context.Background() && ctx != context.TODO() {
+		if err := readContextError(ctx); err != nil {
+			return err
+		}
 	}
-	return err
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func cancelled(err error) *Error {
+	if _, ok := err.(*hostfault.Panic); ok {
+		return &Error{Kind: "HostError", Message: "Go context panic", Cause: err, forced: true}
+	}
+	if e, ok := err.(*Error); ok && e != nil && e.forced {
+		return e
+	}
+	// Only standard cancellation messages are public. Never call a custom
+	// Err().Error() while reporting a context failure.
+	message := context.Canceled.Error()
+	if err == context.DeadlineExceeded {
+		message = context.DeadlineExceeded.Error()
+	}
+	return &Error{Kind: "Cancelled", Message: message, Cause: err}
 }
 
 func checkContext(ctx context.Context, deadline time.Time) {
 	if err := contextStatusAt(ctx, deadline); err != nil {
-		panic(&Error{Kind: "Cancelled", Message: err.Error(), Cause: err})
+		panic(cancelled(err))
 	}
 }
 func (r *run) step(n int64) {
 	old := r.steps
-	r.steps -= n
-	if r.steps < 0 {
-		limit("instruction budget exceeded")
+	if n < 0 || n > old {
+		r.steps = 0
+		panic(r.budgetError(LimitSteps, old, n))
 	}
+	r.steps = old - n
 	if old>>8 != r.steps>>8 {
 		r.poll()
 	}
 }
 func (r *run) alloc(n int) {
 	if n < 0 || int64(n) > r.memory {
-		limit("allocation budget exceeded")
+		panic(r.budgetError(LimitMemory, r.memory, int64(n)))
 	}
 	r.memory -= int64(n)
 }
-func (r *run) entries(n int) {
-	if n > r.vm.limits.MaxArray {
-		limit("array size exceeded")
+
+// Check multiplication before converting a count to bytes, especially
+// on 32-bit hosts. A charge that cannot fit an int cannot be allocated.
+func (r *run) allocItems(n, unit, base int) {
+	if n < 0 || n > (int(^uint(0)>>1)-base)/unit {
+		panic(r.budgetError(LimitMemory, r.memory, 1<<63-1))
 	}
-	r.alloc(128*n + 64)
+	r.alloc(n*unit + base)
+}
+func (r *run) entries(n int) {
+	if n < 0 || n > r.vm.limits.MaxArray {
+		r.arrayLimit("array size exceeded", 0, int64(n))
+	}
+	r.allocItems(n, 128, 64)
 }
 func (r *run) grow(a *array, k key) {
 	if _, exists := a.find(k); !exists {
@@ -763,18 +862,21 @@ func (r *run) grow(a *array, k key) {
 
 func (r *run) newEntry(a *array) {
 	if len(a.items) >= r.vm.limits.MaxArray {
-		limit("array size exceeded")
+		r.arrayLimit("array size exceeded", int64(len(a.items)), 1)
 	}
 	r.alloc(128)
 }
 func (r *run) validate(v Value) {
 	if err := r.vm.accept(v); err != nil {
+		if e, ok := err.(*Error); ok && e.fatal() {
+			panic(e)
+		}
 		fail("TypeError", "%v", err)
 	}
 }
 func (r *run) output(s string) {
 	if int64(len(s)) > r.remaining {
-		limit("output limit exceeded")
+		panic(r.budgetError(LimitOutput, r.remaining, int64(len(s))))
 	}
 	r.remaining -= int64(len(s))
 	n, err := writeOutput(r.vm.out, s)
@@ -951,7 +1053,7 @@ func (vm *VM) LastStats() (Stats, error) {
 func WithTimeout(d time.Duration) Option { return WithLimits(Limits{Timeout: d}) }
 func (r *run) checkDepth() {
 	if r.depth >= r.vm.limits.MaxDepth {
-		limit("maximum call depth exceeded")
+		r.depthLimit("maximum call depth exceeded")
 	}
 }
 func (r *run) enter() {

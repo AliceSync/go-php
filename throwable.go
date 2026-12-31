@@ -22,6 +22,10 @@ func (e *Error) snapshot() *Error {
 	out := &root
 	for i := 0; ; i++ {
 		out.Trace = slices.Clone(out.Trace)
+		if detail, ok := out.Cause.(*LimitError); ok && detail != nil {
+			clone := *detail
+			out.Cause = &clone
+		}
 		if out.thrown.IsNull() {
 			// A second copy (LastError, observer) must also detach every
 			// previously materialized node, not just the outer stack.

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+
+	"github.com/AliceSync/go-php/internal/hostfault"
 )
 
 var (
@@ -11,7 +14,13 @@ var (
 	ErrBuiltinConflict = errors.New("function conflicts with a PHP builtin")
 	ErrBusy            = errors.New("PHP VM is in use")
 	ErrLimit           = errors.New("PHP resource limit exceeded")
-	ErrAborted         = errors.New("PHP execution aborted by host")
+	ErrAborted         = hostfault.ErrAborted
+	// ErrHostPanic distinguishes a recovered host panic from an explicit Abort.
+	// A non-error panic value is never formatted or exported.
+	ErrHostPanic = hostfault.ErrPanic
+	// ErrInvalidHostError rejects cyclic or oversized Unwrap trees.
+	// Like ErrHostPanic it also matches ErrAborted.
+	ErrInvalidHostError = hostfault.ErrInvalid
 )
 
 // Abort turns a host error into a hard stop. PHP catch and finally
@@ -145,25 +154,79 @@ func (e *Error) fatal() bool {
 	return e.forced
 }
 
-// Never interpolate host errors into messages visible to PHP. The host
-// can inspect the complete cause through errors.Is and errors.As.
+// Visit each cause once, including every branch of errors.Join. Never
+// interpolate host errors into messages visible to PHP. Looking up a
+// public callback or a missing path must not mask a later hard stop.
+type hostDetails struct {
+	snapshot *Error
+	public   *callbackException
+	missing  bool
+}
+
+type hostLookup uint8
+
+const (
+	hostOnly hostLookup = iota
+	hostCallback
+	hostOpen
+)
+
 func hostFailure(kind, message string, cause error) *Error {
-	e := &Error{Kind: kind, Message: message, Cause: cause}
-	var nested *Error
-	switch {
-	case errors.Is(cause, ErrAborted):
-		e.forced = true
-	case errors.Is(cause, ErrLimit):
-		e.Kind, e.Message = "LimitError", "host resource limit exceeded"
-	case errors.Is(cause, context.Canceled), errors.Is(cause, context.DeadlineExceeded):
-		e.Kind, e.Message = "Cancelled", "host operation cancelled"
-	case errors.As(cause, &nested) && nested != nil && nested.fatal():
-		e.Kind, e.forced = nested.Kind, true
-	}
+	e, _ := inspectFailure(kind, message, cause, hostOnly)
 	return e
 }
 
+func inspectFailure(kind, message string, cause error, lookup hostLookup) (*Error, hostDetails) {
+	e := &Error{Kind: kind, Message: message, Cause: cause}
+	var details hostDetails
+	var stop *Error
+	var aborted, limited, canceled bool
+	bad := hostfault.Inspect(cause, func(item error) {
+		custom, _ := item.(interface{ Is(error) bool })
+		is := func(target error) bool { return item == target || custom != nil && custom.Is(target) }
+		aborted = aborted || is(ErrAborted)
+		limited = limited || is(ErrLimit)
+		canceled = canceled || is(context.Canceled) || is(context.DeadlineExceeded)
+		if lookup == hostOpen {
+			details.missing = details.missing || is(fs.ErrNotExist)
+		}
+
+		as, _ := item.(interface{ As(any) bool })
+		nested, ok := item.(*Error)
+		if !ok && as != nil && !as.As(&nested) {
+			nested = nil
+		}
+		if nested != nil {
+			if details.snapshot == nil {
+				details.snapshot = nested
+			}
+			if stop == nil && nested.fatal() {
+				stop = nested
+			}
+		}
+		if lookup == hostCallback && details.public == nil {
+			if public, ok := item.(*callbackException); ok {
+				details.public = public
+			} else if as != nil && !as.As(&details.public) {
+				details.public = nil
+			}
+		}
+	})
+	switch {
+	case bad != nil:
+		e.Cause, e.forced = bad, true
+	case aborted:
+		e.forced = true
+	case limited:
+		e.Kind, e.Message = "LimitError", "host resource limit exceeded"
+	case canceled:
+		e.Kind, e.Message = "Cancelled", "host operation cancelled"
+	case stop != nil:
+		e.Kind, e.forced = stop.Kind, true
+	}
+	return e, details
+}
+
 func hostPanic(kind, message string, cause any) *Error {
-	err, _ := cause.(error)
-	return &Error{Kind: kind, Message: message, Cause: Abort(err), forced: true}
+	return &Error{Kind: kind, Message: message, Cause: hostfault.Recovered(cause), forced: true}
 }

@@ -582,7 +582,7 @@ func (f *frame) bindArgs(a arguments) {
 		if idx >= n {
 			if variadic != nil {
 				if len(variadic.items) >= f.r.vm.limits.MaxArray {
-					limit("variadic arguments exceed array size")
+					f.r.arrayLimit("variadic arguments exceed array size", int64(len(variadic.items)), 1)
 				}
 				if a.named(i) {
 					k := stringKey(name)

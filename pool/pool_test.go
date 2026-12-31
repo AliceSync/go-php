@@ -314,14 +314,9 @@ func TestFaultsReturnCapacity(t *testing.T) {
 	if _, err := p.Run(ctx, php.Int(0), func(php.Value) error { return broken }); !errors.Is(err, broken) {
 		t.Fatal(err)
 	}
-	func() {
-		defer func() {
-			if recover() != "read panic" {
-				t.Error("lost panic")
-			}
-		}()
-		_, _ = p.Run(ctx, php.Null(), func(php.Value) error { panic("read panic") })
-	}()
+	if _, err := p.Run(ctx, php.Null(), func(php.Value) error { panic("read panic") }); !errors.Is(err, php.ErrHostPanic) || !errors.Is(err, php.ErrAborted) {
+		t.Fatal("read panic did not abort", err)
+	}
 	if err := run(0); err != nil {
 		t.Fatal(err)
 	}

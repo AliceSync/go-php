@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 )
 
 // NativeFunc is the low-overhead host interface. Args are PHP values. The
@@ -37,7 +38,16 @@ func (c *Call) Set(name string, x any) error {
 	if !c.valid() {
 		return ErrCallExpired
 	}
-	return c.r.vm.set(name, x)
+	name = strings.TrimPrefix(name, "$")
+	if !validName(name) || name == "this" {
+		return fmt.Errorf("invalid PHP variable name %q", name)
+	}
+	v, err := c.FromGo(x)
+	if err != nil {
+		return err
+	}
+	c.r.vm.writeGlobal(name, v)
+	return nil
 }
 func (c *Call) capture(fn func(*run) Value) (v Value, err error) {
 	if !c.valid() {
@@ -75,7 +85,7 @@ func (c *Call) snapshot(e *Error) *Error {
 		// Include the retained error snapshots in its budget.
 		cost := int64(snapshot.snapshotCost())
 		if cost > c.r.memory {
-			e = &Error{Kind: "LimitError", Message: "allocation budget exceeded", Cause: ErrLimit}
+			e = c.r.budgetError(LimitMemory, c.r.memory, cost)
 			snapshot = e.snapshot()
 		} else {
 			c.r.memory -= cost
@@ -185,7 +195,7 @@ func protectedPair(fn func(int64, int64) int64, x, y int64) int64 {
 }
 func (r *run) beginNative() *Call {
 	if r.depth >= r.vm.limits.MaxDepth {
-		limit("native call depth exceeded")
+		r.depthLimit("native call depth exceeded")
 	}
 	r.poll()
 	r.step(1)
@@ -340,24 +350,16 @@ func (r *run) translateHost(err error) (*Error, int) {
 }
 
 func translateCallback(err error, failures map[*Error]*Error) (*Error, int) {
-	// Host-defined Is, As, and Unwrap methods may themselves panic.
-	defer callbackPanic()
-	failure := hostFailure("HostError", "Go callback failed", err)
+	failure, details := inspectFailure("HostError", "Go callback failed", err, hostCallback)
 	if failure.fatal() {
 		return failure, 0
 	}
 	// A PHP wrapper may have a nested public Go error. Prefer the
 	// actual outer exception returned by the current callback.
-	if len(failures) > 0 {
-		var snapshot *Error
-		if errors.As(err, &snapshot) {
-			if original := failures[snapshot]; original != nil {
-				return original, 0
-			}
-		}
+	if original := failures[details.snapshot]; original != nil {
+		return original, 0
 	}
-	var public *callbackException
-	if errors.As(err, &public) && public != nil && len(public.kind) <= 64 && len(public.message) <= 4096 {
+	if public := details.public; public != nil && len(public.kind) <= 64 && len(public.message) <= 4096 {
 		if cl := builtinClasses[lower(public.kind)]; cl != nil && cl.throwable && cl.name == public.kind {
 			failure.Kind, failure.Message, failure.Code = cl.name, public.message, public.code
 			return failure, len(public.message)
@@ -567,6 +569,31 @@ func (vm *VM) Bind(name string, fn any) error {
 			} else {
 				typ = t.In(t.NumIn() - 1).Elem()
 			}
+			// These conversions copy the PHP value into an independent
+			// host buffer. Charge it before allocation.
+			var count, unit int
+			switch {
+			case typ == byteSliceType && x.kind == KindString:
+				count, unit = len(x.str()), 1
+			case typ == valuesType && x.kind == KindArray:
+				count, unit = x.Len(), 32
+			case typ == pairsType && x.kind == KindArray:
+				count, unit = x.Len(), 64
+			}
+			if count != 0 {
+				_, err := c.capture(func(r *run) Value {
+					r.allocItems(count, unit, 0)
+					if unit == 1 {
+						r.step(int64(count) / 64)
+					} else {
+						r.step(int64(count))
+					}
+					return Null()
+				})
+				if err != nil {
+					return Null(), err
+				}
+			}
 			v, e := hostConvert(x, typ)
 			if e != nil {
 				return Null(), fmt.Errorf("%s argument %d: %w", name, i+1, e)
@@ -580,6 +607,12 @@ func (vm *VM) Bind(name string, fn any) error {
 		if n == 0 {
 			return Null(), nil
 		}
-		return FromGo(out[0].Interface())
+		result := out[0].Interface()
+		switch out[0].Kind() {
+		case reflect.Array, reflect.Map, reflect.Slice, reflect.Interface:
+			return c.FromGo(result)
+		}
+		// Scalars cannot allocate a container or copy a byte slice.
+		return FromGo(result)
 	}, fn)
 }

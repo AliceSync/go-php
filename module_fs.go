@@ -106,10 +106,11 @@ func readModule(ctx context.Context, fsys fs.FS, name string, budget int64, cons
 		f, err = fsys.Open(name)
 	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) && !hostFailure("HostError", "", err).fatal() {
+		failure, details := inspectFailure("HostError", "virtual module open failed", err, hostOpen)
+		if details.missing && !failure.fatal() {
 			return "", false, nil
 		}
-		return "", false, err
+		return "", false, failure.Cause
 	}
 	defer func() {
 		if e := f.Close(); e != nil {

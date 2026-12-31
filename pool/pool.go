@@ -12,6 +12,7 @@ import (
 	"time"
 
 	php "github.com/AliceSync/go-php"
+	"github.com/AliceSync/go-php/internal/hostfault"
 	"github.com/AliceSync/go-php/internal/requestctx"
 )
 
@@ -136,8 +137,8 @@ func New(cfg Config) (*Pool, error) {
 		return nil, errors.New("pool size must be 1..65536 and MaxWaiting must be nonnegative")
 	}
 	l := cfg.Limits
-	if l.Timeout < 0 || l.MaxSteps < 0 || l.MaxMemory < 0 || l.MaxDepth < 0 || l.MaxOutput < 0 || l.MaxArray < 0 {
-		return nil, errors.New("pool limits must be nonnegative")
+	if err := l.Validate(); err != nil {
+		return nil, err
 	}
 	diagnose := cfg.Diagnostics != nil
 	opts := []php.Option{php.WithLimits(l)}
@@ -183,9 +184,12 @@ func New(cfg Config) (*Pool, error) {
 }
 
 func (p *Pool) newVM() (*php.VM, error) {
-	vm := php.New(p.options...)
+	vm, err := php.NewChecked(p.options...)
+	if err != nil {
+		return nil, err
+	}
 	if p.cfg.Bind != nil {
-		if err := p.cfg.Bind(vm); err != nil {
+		if err := callBind(p.cfg.Bind, vm); err != nil {
 			return nil, err
 		}
 		// First use and reuse must see the same globals and declarations.
@@ -206,29 +210,43 @@ func (p *Pool) Stats() Stats {
 	}
 }
 
-// Contain failures only around host-supplied context methods. In
-// particular, a panic in the result reader must still reach its caller.
-func contextFailure(err *error) {
+// Keep recovery next to the external operation. The pool's own cleanup
+// must always see a failed attempt and retire the affected VM.
+func hostFailure(err *error) {
 	if x := recover(); x != nil {
-		cause, _ := x.(error)
-		*err = php.Abort(cause)
+		*err = hostfault.Recovered(x)
 	}
 }
 
+func callBind(bind func(*php.VM) error, vm *php.VM) (err error) {
+	defer hostFailure(&err)
+	return hostfault.Checked(bind(vm))
+}
+
+func readResult(read func(php.Value) error, v php.Value) (err error) {
+	defer hostFailure(&err)
+	return hostfault.Checked(read(v))
+}
+
 func contextError(ctx context.Context) (err error) {
-	defer contextFailure(&err)
-	return ctx.Err()
+	defer hostFailure(&err)
+	if err = ctx.Err(); err == nil {
+		if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+			return context.DeadlineExceeded
+		}
+	}
+	return hostfault.Checked(err)
 }
 
 func guardRequest(ctx context.Context) (bound context.Context, cleanup context.CancelFunc, err error) {
-	defer contextFailure(&err)
+	defer hostFailure(&err)
 	bound, cleanup = requestctx.Guard(ctx)
 	return
 }
 
 func (p *Pool) acquire(ctx context.Context) (selected *slot, err error) {
-	defer contextFailure(&err)
-	if err := ctx.Err(); err != nil {
+	defer hostFailure(&err)
+	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
 	select {
@@ -255,15 +273,26 @@ func (p *Pool) acquire(ctx context.Context) (selected *slot, err error) {
 	}
 	defer p.waiting.Add(-1) // also release on a panic in ctx.Done or ctx.Err
 	done := ctx.Done()
-	if done == nil {
-		return <-p.idle, nil
+	// Deadline is authoritative even when Done is nil or a context
+	// timer is delayed. Allocate a timer only for queued callers.
+	var expired <-chan time.Time
+	if end, ok := ctx.Deadline(); ok {
+		left := time.Until(end)
+		if left <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		timer := time.NewTimer(left)
+		defer timer.Stop()
+		expired = timer.C
 	}
 	select {
+	case <-expired:
+		return nil, context.DeadlineExceeded
 	case s := <-p.idle:
 		return s, nil
 	case <-done:
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, hostfault.Checked(err)
 		}
 		// A nonconforming Context must never produce a nil slot and nil error.
 		return nil, context.Canceled
@@ -278,7 +307,8 @@ func (p *Pool) acquire(ctx context.Context) (selected *slot, err error) {
 // and read must cooperate with cancellation.
 //
 // On an execution, decoding or reset failure the VM is discarded. The next
-// borrower rebuilds the slot. A panic in read propagates after releasing it.
+// borrower rebuilds the slot. Panics in Bind and read return an error
+// matching both php.ErrHostPanic and php.ErrAborted.
 func (p *Pool) Run(ctx context.Context, input php.Value, read func(php.Value) error) (Report, error) {
 	return p.run(ctx, input, read, nil)
 }
@@ -312,8 +342,7 @@ func (p *Pool) run(ctx context.Context, input php.Value, read func(php.Value) er
 	defer func() {
 		if cleanup != nil {
 			if failure := requestctx.Stop(cleanup); failure != nil {
-				cause, _ := failure.(error)
-				err = php.Abort(errors.Join(err, cause))
+				err = errors.Join(hostfault.Recovered(failure), err)
 			}
 		}
 		if s == nil {
@@ -390,7 +419,7 @@ func (p *Pool) run(ctx context.Context, input php.Value, read func(php.Value) er
 		return report, lastErr
 	}
 	if read != nil {
-		if err = read(result); err != nil {
+		if err = readResult(read, result); err != nil {
 			return report, err
 		}
 	}

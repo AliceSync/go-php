@@ -55,7 +55,7 @@ func (p *Program) Disassemble(w io.Writer) error {
 	if p.IsZero() || w == nil {
 		return fmt.Errorf("nil program or writer")
 	}
-	d := listing{w: w}
+	d := listing{w: listingWriter{w}}
 	d.write("file %q\n", p.main.file)
 	if p.classesPlan != nil {
 		d.write("  [class.prelinked]\n")
@@ -68,6 +68,23 @@ func (p *Program) Disassemble(w io.Writer) error {
 		d.class(c)
 	}
 	return d.err
+}
+
+// Writers belong to the host. A short write cannot produce a usable
+// listing even if the writer omitted the required error.
+type listingWriter struct{ io.Writer }
+
+func (w listingWriter) Write(p []byte) (n int, err error) {
+	defer func() {
+		if x := recover(); x != nil {
+			n, err = 0, hostPanic("OutputError", "listing writer panic", x)
+		}
+	}()
+	n, err = w.Writer.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
 }
 
 type listing struct {

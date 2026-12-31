@@ -20,7 +20,7 @@ func (r *run) traversable(v Value) *object {
 			fail("Exception", "getIterator() must return Traversable")
 		}
 		if i >= r.vm.limits.MaxDepth-r.depth {
-			limit("iterator chain too deep")
+			panic(denied("iterator chain too deep", LimitDepth, int64(r.vm.limits.MaxDepth), int64(i+r.depth), 1, false))
 		}
 		r.step(1)
 		v = r.callMethod(v, "getiterator", arguments{}, nil)

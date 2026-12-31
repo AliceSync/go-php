@@ -310,8 +310,13 @@ func numeric(s string, prefix bool) (Value, bool) {
 
 // FromGo converts scalar values, []byte, slices and ordered pairs. Maps use
 // deterministic key order. It rejects integer overflow and unsupported values.
-func FromGo(x any) (Value, error) { return fromGo(x, 0) }
-func fromGo(x any, depth int) (Value, error) {
+// New arrays and byte copies use the default MaxArray and MaxMemory.
+// VM.FromGo allows different limits and checks existing Value handles.
+func FromGo(x any) (Value, error) {
+	b := converter(DefaultLimits())
+	return b.value(x, 0)
+}
+func (b *conversion) value(x any, depth int) (Value, error) {
 	if depth > 64 {
 		return Null(), fmt.Errorf("Go value nesting exceeds 64")
 	}
@@ -326,6 +331,9 @@ func fromGo(x any, depth int) (Value, error) {
 		// Keep the original boxed string. Reboxing v allocates a second header.
 		return Value{kind: KindString, n: shortText(v), data: x}, nil
 	case []byte:
+		if err := b.bytes(len(v)); err != nil {
+			return Null(), err
+		}
 		return String(string(v)), nil
 	case int:
 		return Int(int64(v)), nil
@@ -338,7 +346,7 @@ func fromGo(x any, depth int) (Value, error) {
 	case int64:
 		return Int(v), nil
 	case uint:
-		return fromGo(uint64(v), depth)
+		return b.value(uint64(v), depth)
 	case uint8:
 		return Int(int64(v)), nil
 	case uint16:
@@ -355,27 +363,30 @@ func fromGo(x any, depth int) (Value, error) {
 	case float64:
 		return Float(v), nil
 	case []Pair:
-		return Array(v...)
+		if err := b.reserve(len(v)); err != nil {
+			return Null(), err
+		}
+		return b.pairs(v)
 	case []int:
-		return fromIntegers(v, depth)
+		return fromIntegers(b, v, depth)
 	case []int64:
-		return fromIntegers(v, depth)
+		return fromIntegers(b, v, depth)
 	case []string:
-		return fromSlice(v, depth)
+		return fromSlice(b, v, depth)
 	case []map[string]any:
-		return fromRecords(v, depth)
+		return fromRecords(b, v, depth)
 	case []any:
-		return fromSlice(v, depth)
+		return fromSlice(b, v, depth)
 	case []Value:
-		return fromSlice(v, depth)
+		return fromSlice(b, v, depth)
 	case map[string]any:
-		return fromStringMap(v, depth)
+		return fromStringMap(b, v, depth)
 	case map[string]string:
-		return fromStringMap(v, depth)
+		return fromStringMap(b, v, depth)
 	case map[string]int64:
-		return fromStringMap(v, depth)
+		return fromStringMap(b, v, depth)
 	case map[string]Value:
-		return fromStringMap(v, depth)
+		return fromStringMap(b, v, depth)
 	}
-	return fromContainer(x, depth)
+	return b.container(x, depth)
 }

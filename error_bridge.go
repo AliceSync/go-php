@@ -148,7 +148,7 @@ func (r *run) notifyError(e *Error, handled bool) (failure *Error) {
 		if x := recover(); x != nil {
 			r.observerFailed = true
 			cause, _ := x.(error)
-			failure = hostFailure("HostError", "Go error observer panic", Abort(errors.Join(cause, e.snapshot())))
+			failure = hostPanic("HostError", "Go error observer panic", errors.Join(cause, e.snapshot()))
 		}
 	}()
 	r.vm.observe(r.context(), ErrorEvent{Error: snapshot, Caught: handled})

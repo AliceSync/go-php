@@ -356,15 +356,10 @@ func TestDeploymentsRollbackDraining(t *testing.T) {
 	if err := d.Publish(ctx, 4, cfg, probeInt(1)); err != nil {
 		t.Fatal(err)
 	}
-	// read panics release both the physical slot and the version pin.
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Error("read panic suppressed")
-			}
-		}()
-		_, _, _ = d.Run(ctx, php.Null(), func(php.Value) error { panic("read panic") })
-	}()
+	// A failed read must release both the physical slot and the version pin.
+	if _, _, err := d.Run(ctx, php.Null(), func(php.Value) error { panic("read panic") }); !errors.Is(err, php.ErrHostPanic) || !errors.Is(err, php.ErrAborted) {
+		t.Fatal("read panic did not abort", err)
+	}
 	for _, v := range []uint64{5, 6} {
 		if err := d.Publish(ctx, v, cfg, probeInt(1)); err != nil {
 			t.Fatal(err)

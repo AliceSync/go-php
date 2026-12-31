@@ -395,7 +395,7 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 		f.line = ins.line
 		r.steps--
 		if r.steps < 0 {
-			limit("instruction budget exceeded")
+			panic(r.budgetError(LimitSteps, 0, 1))
 		}
 		if r.steps&255 == 0 {
 			r.poll()
@@ -731,7 +731,7 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			arr.id = r.vm.id
 			if b < 0 {
 				if len(arr.items) >= r.vm.limits.MaxArray {
-					limit("array size exceeded")
+					r.arrayLimit("array size exceeded", int64(len(arr.items)), 1)
 				}
 				arr.append(ref)
 			} else {
@@ -740,7 +740,7 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 					arr.items[i].Value = ref
 				} else {
 					if len(arr.items) >= r.vm.limits.MaxArray {
-						limit("array size exceeded")
+						r.arrayLimit("array size exceeded", int64(len(arr.items)), 1)
 					}
 					arr.insertKey(k, s[b], ref)
 				}

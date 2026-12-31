@@ -286,7 +286,7 @@ func (p *jsonReader) container(depth int, object bool) (Value, jsonCode) {
 					*cell = child
 				} else {
 					if len(o.order) >= p.r.vm.limits.MaxArray {
-						limit("JSON object size exceeded")
+						p.r.arrayLimit("JSON object size exceeded", int64(len(o.order)), 1)
 					}
 					if len(o.order) >= reserved {
 						p.r.alloc(128)

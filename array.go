@@ -667,9 +667,13 @@ func List(values ...Value) Value {
 // Array builds a PHP array. Later values with equal keys replace earlier
 // values in place. Use List to generate sequential integer keys.
 func Array(entries ...Pair) (Value, error) {
+	return (&conversion{}).pairs(entries)
+}
+func (b *conversion) pairs(entries []Pair) (Value, error) {
 	v := makeArray(len(entries))
 	shape := dataShape(1)
-	for _, p := range entries {
+	for i, p := range entries {
+		b.poll(i)
 		shape = shape.add(p.Value)
 		k, ok := keyOf(p.Key)
 		if !ok {
@@ -720,15 +724,19 @@ func (v Value) Pairs() []Pair {
 
 // Common host containers avoid reflection, but keep the same depth,
 // PHP key normalization, deterministic map ordering and sharing rules.
-func fromIntegers[T int | int64](values []T, depth int) (Value, error) {
+func fromIntegers[T int | int64](b *conversion, values []T, depth int) (Value, error) {
 	if depth >= 64 && len(values) > 0 {
 		return Null(), fmt.Errorf("Go value nesting exceeds 64")
+	}
+	if e := b.reserve(len(values)); e != nil {
+		return Null(), e
 	}
 	v := makeList(len(values))
 	// makeList returns a zeroed backing array. Fill only the scalar fields:
 	// both interface words are already nil. Reused arrays need setInts.
 	items := v.arr().items
 	for i, x := range values {
+		b.poll(i)
 		p := &items[i]
 		p.Key.kind, p.Key.n = KindInt, int64(i)
 		p.Value.kind, p.Value.n = KindInt, int64(x)
@@ -736,11 +744,15 @@ func fromIntegers[T int | int64](values []T, depth int) (Value, error) {
 	return v.publish(1), nil
 }
 
-func fromSlice[T any](values []T, depth int) (Value, error) {
+func fromSlice[T any](b *conversion, values []T, depth int) (Value, error) {
+	if e := b.reserve(len(values)); e != nil {
+		return Null(), e
+	}
 	a := makeList(len(values))
 	shape := dataShape(1)
 	for i := range values {
-		v, e := fromGo(values[i], depth+1)
+		b.poll(i)
+		v, e := b.value(values[i], depth+1)
 		if e != nil {
 			return Null(), e
 		}
@@ -757,20 +769,25 @@ func (a *array) insertString(k string, v Value) {
 	a.insert(key, key.value(), v)
 }
 
-func fromStringMap[T any](values map[string]T, depth int) (Value, error) {
+func fromStringMap[T any](b *conversion, values map[string]T, depth int) (Value, error) {
+	if e := b.reserve(len(values)); e != nil {
+		return Null(), e
+	}
 	var small [smallMapLimit]string
 	keys := small[:0]
 	if len(values) > cap(keys) {
 		keys = make([]string, 0, len(values))
 	}
 	for k := range values {
+		b.poll(len(keys))
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
 	a := makeArray(len(keys))
 	shape := dataShape(1)
-	for _, k := range keys {
-		v, e := fromGo(values[k], depth+1)
+	for i, k := range keys {
+		b.poll(i)
+		v, e := b.value(values[k], depth+1)
 		if e != nil {
 			return Null(), e
 		}
@@ -780,19 +797,23 @@ func fromStringMap[T any](values map[string]T, depth int) (Value, error) {
 	return a.publish(shape), nil
 }
 
-func fromContainer(x any, depth int) (Value, error) {
+func (b *conversion) container(x any, depth int) (Value, error) {
 	r := reflect.ValueOf(x)
 	switch r.Kind() {
 	case reflect.Map:
 		if r.Type().Key().Kind() != reflect.String {
 			return Null(), fmt.Errorf("Go map needs string keys")
 		}
+		if e := b.reserve(r.Len()); e != nil {
+			return Null(), e
+		}
 		keys := r.MapKeys()
 		sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
 		a := makeArray(len(keys))
 		shape := dataShape(1)
-		for _, k := range keys {
-			v, e := fromGo(r.MapIndex(k).Interface(), depth+1)
+		for i, k := range keys {
+			b.poll(i)
+			v, e := b.value(r.MapIndex(k).Interface(), depth+1)
 			if e != nil {
 				return Null(), e
 			}
@@ -801,10 +822,14 @@ func fromContainer(x any, depth int) (Value, error) {
 		}
 		return a.publish(shape), nil
 	case reflect.Array, reflect.Slice:
+		if e := b.reserve(r.Len()); e != nil {
+			return Null(), e
+		}
 		a := makeList(r.Len())
 		shape := dataShape(1)
 		for i := 0; i < r.Len(); i++ {
-			v, e := fromGo(r.Index(i).Interface(), depth+1)
+			b.poll(i)
+			v, e := b.value(r.Index(i).Interface(), depth+1)
 			if e != nil {
 				return Null(), e
 			}
@@ -819,15 +844,19 @@ func fromContainer(x any, depth int) (Value, error) {
 // A slice of small records often repeats the same field names. Check
 // all keys before converting any child: a changed schema must still
 // report errors in sorted order. Reuse only the immutable string keys.
-func fromRecords(rows []map[string]any, depth int) (Value, error) {
+func fromRecords(b *conversion, rows []map[string]any, depth int) (Value, error) {
 	if depth >= 64 && len(rows) != 0 {
 		return Null(), fmt.Errorf("Go value nesting exceeds 64")
+	}
+	if e := b.reserve(len(rows)); e != nil {
+		return Null(), e
 	}
 	result := makeList(len(rows))
 	var previous *array
 	shape := dataShape(1)
 	for i, row := range rows {
-		v, err := fromRecord(row, previous, depth+1)
+		b.poll(i)
+		v, err := fromRecord(b, row, previous, depth+1)
 		if err != nil {
 			return Null(), err
 		}
@@ -838,17 +867,20 @@ func fromRecords(rows []map[string]any, depth int) (Value, error) {
 	return result.publish(shape), nil
 }
 
-func fromRecord(row map[string]any, prev *array, depth int) (Value, error) {
+func fromRecord(b *conversion, row map[string]any, prev *array, depth int) (Value, error) {
 	if prev == nil || prev.hasInt || len(row) != len(prev.items) || len(row) > smallMapLimit {
-		return fromStringMap(row, depth)
+		return fromStringMap(b, row, depth)
 	}
 	var fields [smallMapLimit]any
 	for i := range prev.items {
 		v, ok := row[prev.items[i].Key.str()]
 		if !ok {
-			return fromStringMap(row, depth)
+			return fromStringMap(b, row, depth)
 		}
 		fields[i] = v
+	}
+	if e := b.reserve(len(row)); e != nil {
+		return Null(), e
 	}
 	result := makeArray(len(row))
 	a := result.arr()
@@ -856,7 +888,7 @@ func fromRecord(row map[string]any, prev *array, depth int) (Value, error) {
 	a.items = a.items[:len(row)]
 	shape := dataShape(1)
 	for i, x := range fields[:len(row)] {
-		v, err := fromGo(x, depth+1)
+		v, err := b.value(x, depth+1)
 		if err != nil {
 			return Null(), err
 		}

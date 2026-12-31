@@ -137,7 +137,7 @@ func (r *run) explode(s, sep string, n int64) Value {
 		parts = max(int64(0), parts+n)
 	}
 	if parts > int64(r.vm.limits.MaxArray) {
-		limit("array size exceeded")
+		r.arrayLimit("array size exceeded", 0, parts)
 	}
 	r.entries(int(parts))
 	r.step(parts)

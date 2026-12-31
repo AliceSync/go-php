@@ -97,8 +97,8 @@ func OpenProgram(key, box, aad []byte) (*Program, error) {
 
 // OpenProgramContext checks cancellation before decryption and during load.
 func OpenProgramContext(ctx context.Context, key, box, aad []byte) (*Program, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+	if err := contextStatus(ctx); err != nil {
+		return nil, err
 	}
 	data, e := openData(kindProgram, key, box, aad)
 	if e != nil {
@@ -115,8 +115,8 @@ func OpenModules(key, box, aad []byte) (*Modules, error) {
 
 // OpenModulesContext checks cancellation before decryption and during load.
 func OpenModulesContext(ctx context.Context, key, box, aad []byte) (*Modules, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+	if err := contextStatus(ctx); err != nil {
+		return nil, err
 	}
 	data, e := openData(kindModules, key, box, aad)
 	if e != nil {

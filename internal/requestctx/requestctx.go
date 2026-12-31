@@ -24,6 +24,7 @@ func isolateStop(ctx context.Context) (context.Context, context.CancelFunc) {
 // If a deadline query fails after registering an AfterFunc, unregister
 // it synchronously. A secondary stop panic cannot mask the original one.
 func derive(ctx context.Context, deadline time.Time, timed bool) (child context.Context, cancel, release context.CancelFunc) {
+	ctx, src := protect(ctx)
 	ctx, release = isolateStop(ctx)
 	if release != nil {
 		defer func() {
@@ -37,7 +38,25 @@ func derive(ctx context.Context, deadline time.Time, timed bool) (child context.
 	} else {
 		child, cancel = context.WithCancel(ctx)
 	}
+	if src != nil {
+		child = &derived{child, src}
+		if src.fault.Load() != nil {
+			cancel()
+		}
+	}
 	return
+}
+
+// New wraps a request marker. Its value context masks optional host
+// hooks, so cleanup cannot call a user stop hook from a timer.
+func New(ctx context.Context, owner any, timeout time.Duration) (context.Context, context.CancelFunc) {
+	parent := context.WithValue(ctx, Key{}, owner)
+	var end time.Time
+	if timeout > 0 {
+		end = time.Now().Add(timeout)
+	}
+	child, cancel, _ := derive(parent, end, timeout > 0)
+	return child, cancel
 }
 
 func WithDeadline(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {

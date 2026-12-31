@@ -43,7 +43,7 @@ func (r *run) mapInts(name string, input []int64) []int64 {
 		fail("Error", "undefined function %s()", n)
 	}
 	if len(input) > vm.limits.MaxArray || len(input) > int(^uint(0)>>1)/8 {
-		limit("batch size exceeded")
+		r.arrayLimit("batch size exceeded", 0, int64(len(input)))
 	}
 	r.alloc(8 * len(input))
 	out := make([]int64, len(input))

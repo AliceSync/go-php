@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AliceSync/go-php/internal/hostfault"
 	"github.com/AliceSync/go-php/internal/requestctx"
 )
 
@@ -52,7 +53,7 @@ func NewRequest(parent context.Context, limits RequestLimits) (out *Request, err
 		}
 	}()
 	if limits.MaxSteps < 0 || limits.MaxMemory < 0 || limits.MaxOutput < 0 || limits.Timeout < 0 || limits.MaxExecutions < 0 {
-		return nil, errors.New("negative PHP request limit")
+		return nil, ErrInvalidLimits
 	}
 	if parent == nil {
 		parent = context.Background()
@@ -64,11 +65,10 @@ func NewRequest(parent context.Context, limits RequestLimits) (out *Request, err
 	// Keep the marker between the timer and any host-defined AfterFunc.
 	// The standard value context exposes only Context's four methods.
 	// Cancellation still follows Done; no custom stop runs on our timer.
-	parent = context.WithValue(parent, requestKey{}, req)
-	if limits.Timeout > 0 {
-		req.ctx, req.cancel = context.WithTimeout(parent, limits.Timeout)
-	} else {
-		req.ctx, req.cancel = context.WithCancel(parent)
+	req.ctx, req.cancel = requestctx.New(parent, req, limits.Timeout)
+	if err, ok := req.ctx.Err().(*hostfault.Panic); ok {
+		req.cancel()
+		return nil, err
 	}
 	return req, nil
 }
@@ -103,10 +103,10 @@ func (req *Request) begin(vm *VM) error {
 	}
 	l, t := req.limits, req.totals
 	if l.MaxExecutions > 0 && t.Executions >= l.MaxExecutions {
-		return &Error{Kind: "LimitError", Message: "request execution count exceeded", Cause: ErrLimit}
+		return denied("request execution count exceeded", LimitExecutions, l.MaxExecutions, t.Executions, 1, true)
 	}
 	if l.MaxSteps > 0 && t.Steps >= l.MaxSteps {
-		return &Error{Kind: "LimitError", Message: "request instruction budget exhausted", Cause: ErrLimit}
+		return denied("request instruction budget exhausted", LimitSteps, l.MaxSteps, t.Steps, 1, true)
 	}
 	req.saved, req.active = vm.limits, true
 	// The VM is exclusively owned. All fast paths see the same reduced
@@ -127,12 +127,21 @@ func (req *Request) finish(vm *VM) {
 	req.mu.Lock()
 	defer req.mu.Unlock()
 	t, s := &req.totals, vm.last
-	t.Executions++
-	t.Steps += s.Steps
-	t.MemoryCharged += s.MemoryCharged
-	t.OutputBytes += s.OutputBytes
+	t.Executions = addTotal(t.Executions, 1)
+	t.Steps = addTotal(t.Steps, s.Steps)
+	t.MemoryCharged = addTotal(t.MemoryCharged, s.MemoryCharged)
+	t.OutputBytes = addTotal(t.OutputBytes, s.OutputBytes)
 	t.PeakDepth = max(t.PeakDepth, s.PeakDepth)
 	vm.limits, req.active = req.saved, false
+}
+
+// Uncapped request counters never wrap to negative numbers.
+func addTotal(used, n int64) int64 {
+	const maxTotal = 1<<63 - 1
+	if n > maxTotal-used {
+		return maxTotal
+	}
+	return used + n
 }
 
 type executionKey struct{}
@@ -240,6 +249,7 @@ func (vm *VM) admit(ctx context.Context) (bound context.Context, release context
 		e, _ = ctx.Value(executionKey{}).(*Execution)
 	}
 	req, _ = parent.Value(requestKey{}).(*Request)
+	runLimits, _ := parent.Value(runLimitsKey{}).(*Limits)
 	bound = ctx
 	if req != nil && parent != req.ctx {
 		bound, release = requestctx.Guard(ctx)
@@ -254,6 +264,16 @@ func (vm *VM) admit(ctx context.Context) (bound context.Context, release context
 			}
 			return nil, release, nil, nil, err
 		}
+	}
+	if runLimits != nil {
+		// Intersect with the VM first. A depleted aggregate memory or
+		// output allowance is zero remaining, not an unset limit.
+		vm.beforeRun = vm.limits
+		vm.state.restricted = true
+		tighter := vm.limits.intersect(*runLimits)
+		tighter.MaxMemory = min(tighter.MaxMemory, vm.limits.MaxMemory)
+		tighter.MaxOutput = min(tighter.MaxOutput, vm.limits.MaxOutput)
+		vm.limits = tighter
 	}
 	if e == nil {
 		vm.gate.Store(&acceptingErrors)
