@@ -40,6 +40,20 @@ func (r *run) hostArgs(args []Value) arguments {
 func (f *frame) expandArgs(site *callSite, a *arguments) {
 	r := f.r
 	a.values = make([]Value, 0, len(site.args))
+	var final Value
+	if n := len(site.args); n > 1 {
+		if last := site.args[n-1]; last.spread && f.slots[last.src].kind != KindArray {
+			// A final iterator may modify an earlier reference. Consume it
+			// before reading those cells, reusing the argument scratch space.
+			r.step(int64(n - 1))
+			roots := a.values[:n-1]
+			for i, prev := range site.args[:n-1] {
+				roots[i] = f.slots[prev.src]
+			}
+			final = r.finishUnpack(f.slots[last.src], roots)
+			clear(roots)
+		}
+	}
 	expanded := false
 	for i, arg := range site.args {
 		v := f.slots[arg.src]
@@ -50,16 +64,32 @@ func (f *frame) expandArgs(site *callSite, a *arguments) {
 			}
 			continue
 		}
-		if v.kind != KindArray {
+		if final.kind == KindArray && i == len(site.args)-1 {
+			v = final
+		} else if v.kind != KindArray {
 			v = r.prepareUnpack(v)
 		}
 		if !expanded {
 			a.meta = append([]callArg{}, site.args[:i]...)
 			expanded = true
 		}
-		r.alloc((v.Len() + 1) * 112)
-		for _, p := range v.arr().items {
-			m := callArg{}
+		r.allocItems(v.Len(), 112, 112)
+		r.step(int64(v.Len()))
+		var base *place
+		if v.arr().origin != iteratorArgs {
+			// PHP writes back only when unpacking a variable. A property
+			// or subscript expression supplies a temporary array.
+			slot := -1
+			if arg.ref != nil && len(arg.ref.path) == 0 && f.slots[arg.ref.base].read() == v {
+				slot = arg.ref.base
+			}
+			base = &place{unpack: &unpackedArray{slot: slot, snapshot: v}}
+		}
+		for j, p := range v.arr().items {
+			if j&255 == 255 {
+				r.poll()
+			}
+			m := callArg{src: j, ref: base, iterator: base == nil}
 			if p.Key.kind == KindString {
 				m.name = p.Key.str()
 				m.emptyName = m.name == ""
@@ -73,13 +103,25 @@ func (a arguments) ref(i int) *place {
 	if a.caller == nil || i >= len(a.meta) || a.meta[i].ref == nil {
 		fail("Error", "argument %d must be passed by reference", i+1)
 	}
-	return a.meta[i].ref
+	m := a.meta[i]
+	if m.ref.unpack != nil {
+		a.caller.r.alloc(48)
+		return &place{base: m.src, unpack: m.ref.unpack}
+	}
+	return m.ref
 }
 
-// Internal callbacks warn and use a temporary when the argument isn't
-// a PHP reference. Direct calls still require a writable location.
+// A Traversable sends values even to a reference parameter. As for an
+// internal callback, warn and let the callee change a temporary copy.
+func (a arguments) temporaryReference(i int) bool {
+	if i >= len(a.meta) {
+		return a.callback
+	}
+	return a.meta[i].iterator || a.callback && a.meta[i].ref == nil
+}
+
 func (r *run) outputRef(a arguments, i int) *place {
-	if a.callback && (i >= len(a.meta) || a.meta[i].ref == nil) {
+	if a.temporaryReference(i) {
 		r.diagnose(DiagnosticByReference)
 		return nil
 	}
@@ -509,13 +551,29 @@ func (r *run) indirect(v Value, a arguments, f *frame) (Value, *Error) {
 }
 
 func (f *frame) bindReference(slot, i int, a arguments) {
-	if a.callback && (i >= len(a.meta) || a.meta[i].ref == nil) {
+	if a.temporaryReference(i) {
 		f.r.diagnose(DiagnosticByReference)
 		f.slots[slot] = a.values[i].share()
 		return
 	}
 	l := a.ref(i)
 	f.slots[slot] = a.caller.ref(l)
+}
+
+// Unknown names and variadics are handled after fixed positions.
+func (fn *function) parameterIndex(name string) int {
+	if fn.paramIndex != nil {
+		if i, ok := fn.paramIndex[name]; ok {
+			return i
+		}
+	} else {
+		for i, p := range fn.params {
+			if !p.variadic && p.name == name {
+				return i
+			}
+		}
+	}
+	return len(fn.params)
 }
 
 func (f *frame) bindArgs(a arguments) {
@@ -563,19 +621,7 @@ func (f *frame) bindArgs(a arguments) {
 		name := a.name(i)
 		if a.named(i) {
 			named = true
-			idx = n
-			if f.fn.paramIndex != nil {
-				if j, ok := f.fn.paramIndex[name]; ok {
-					idx = j
-				}
-			} else {
-				for j := 0; j < n; j++ {
-					if params[j].name == name {
-						idx = j
-						break
-					}
-				}
-			}
+			idx = f.fn.parameterIndex(name)
 		} else if named {
 			fail("Error", "positional argument after named argument")
 		}

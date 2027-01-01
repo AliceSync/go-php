@@ -40,7 +40,7 @@ fmt.Println(v.Bool(), stats.Warnings, stats.Dropped) // false 1 0
 | `DiagnosticWarning` | `DiagnosticNonNumeric` | `array_sum` 读取带非数字尾部的数值字符串 |
 | `DiagnosticWarning` | `DiagnosticTrimRange` | 清理字符清单中的无效范围 |
 | `DiagnosticWarning` | `DiagnosticInvalidArrayValue` | `array_flip` 或 `array_sum` 跳过不支持的元素 |
-| `DiagnosticWarning` | `DiagnosticByReference` | 内部回调向引用形参传入普通值，只允许改写临时副本 |
+| `DiagnosticWarning` | `DiagnosticByReference` | 内部回调传入普通值，或[展开 `Traversable`](ARRAYS.md#append) 传给引用形参，只允许改写临时副本 |
 | `DiagnosticWarning` | `DiagnosticNumericCast` | `sprintf` 的数值字段接收对象，或整数字段接收超出范围的浮点数、无穷或 NaN |
 | `DiagnosticNotice` | `DiagnosticIndirectModification` | 间接修改按值返回的 `ArrayAccess` 偏移，无对象句柄可写回 |
 | `DiagnosticNotice` | `DiagnosticLossyConversion` | 弱类型整数形参转换时丢失小数部分 |

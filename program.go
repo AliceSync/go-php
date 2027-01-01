@@ -130,6 +130,8 @@ type function struct {
 	params          []parameter
 	paramIndex      map[string]int
 	code            []instruction
+	unpacks         map[uint32]unpackPlan // resolved argument positions for non-final spreads
+	temporaries     []temporaryRoot       // derived after validation, never serialized
 }
 type parameter struct {
 	name, typ               string
@@ -160,14 +162,16 @@ type access struct {
 	key      int
 }
 type place struct {
-	base int
-	path []access
+	base   int
+	path   []access
+	unpack *unpackedArray // runtime only, never part of a program
 }
 type callArg struct {
 	src       int
 	ref       *place
 	spread    bool
 	emptyName bool // runtime-only, from an unpacked empty string key
+	iterator  bool // runtime-only, yielded arguments have no writable offset
 	name      string
 }
 type callSite struct {

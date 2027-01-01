@@ -8,8 +8,13 @@ func (r *run) narrowedArrays() bool {
 // iterators. Check the retained PHP state before executing any instructions.
 // Handles kept solely by Go are checked separately when they reenter the VM.
 func (r *run) checkRunArrays() {
-	vm := r.vm
 	s := arrayScan{r: r}
+	s.roots()
+	s.drain()
+}
+
+func (s *arrayScan) roots() {
+	vm := s.r.vm
 	if vm.globals.binding.kind != KindNull {
 		s.value(vm.globals.binding)
 	}
@@ -23,12 +28,11 @@ func (r *run) checkRunArrays() {
 		s.value(v)
 	}
 	for _, cell := range vm.statics {
-		s.value(*cell)
+		s.static(cell)
 	}
 	for _, state := range vm.fieldValues {
 		s.value(state.value)
 	}
-	s.drain()
 }
 
 // Queue only interpreter-owned pointer types. Charge each unique node
@@ -36,20 +40,59 @@ func (r *run) checkRunArrays() {
 // The graph may have cycles or long chains unrelated to PHP call depth.
 type arrayScan struct {
 	r       *run
+	first   any // a single additional owner needs neither a map nor a slice
+	queued  bool
 	seen    map[any]bool
 	pending []any
+	source  *array // already visited inline during a structural copy
+	target  *Value // non-nil for reference checks
+	matches int
+	aliases map[*Value]bool // additional targets, true once two bindings share a cell
+}
+
+// Alias scans visit maps in Go's iteration order. Charge one uniform
+// unit for each slot and two for each queued node, so an interruption
+// always leaves the same counters, regardless of traversal order.
+func (s *arrayScan) visit() {
+	s.r.step(1)
+	if s.target != nil {
+		s.r.alloc(48)
+	}
 }
 
 func (s *arrayScan) value(v Value) {
-	s.r.step(1)
+	s.visit()
+	if s.target != nil && v.kind == kindRef {
+		s.binding(v.refTarget())
+	}
 	switch v = v.read(); v.kind {
 	case KindArray, KindObject, KindClosure, kindIterator:
 		s.push(v.data)
 	}
 }
 
+func (s *arrayScan) binding(p *Value) {
+	if p == s.target {
+		s.matches++
+	} else if s.aliases != nil {
+		_, seen := s.aliases[p]
+		s.aliases[p] = seen
+	}
+}
+
+func (s *arrayScan) static(p *Value) {
+	// Static variables are stored as bare cells between invocations.
+	if s.target != nil {
+		s.binding(p)
+	}
+	s.value(*p)
+}
+
 func (s *arrayScan) push(node any) {
 	if a, ok := node.(*array); ok {
+		if a == s.source {
+			return
+		}
 		limit := s.r.vm.limits.MaxArray
 		if len(a.items) > limit {
 			s.r.arrayLimit("array size exceeded", 0, int64(len(a.items)))
@@ -58,11 +101,20 @@ func (s *arrayScan) push(node any) {
 			return
 		}
 	}
-	if !s.seen[node] {
-		s.r.alloc(96)
-		table(&s.seen)[node] = true
-		s.pending = append(s.pending, node)
+	if s.first == node || s.seen[node] {
+		return
 	}
+	if s.target == nil {
+		s.r.alloc(96)
+	} else {
+		s.visit()
+	}
+	if s.first == nil {
+		s.first, s.queued = node, true
+		return
+	}
+	table(&s.seen)[node] = true
+	s.pending = append(s.pending, node)
 }
 
 func (s *arrayScan) scope(sc scope) {
@@ -72,17 +124,28 @@ func (s *arrayScan) scope(sc scope) {
 	}
 }
 
+func (s *arrayScan) members(a *array) {
+	for _, item := range a.items {
+		s.value(item.Value)
+	}
+}
+
 func (s *arrayScan) drain() {
-	for len(s.pending) > 0 {
-		s.r.step(1)
-		i := len(s.pending) - 1
-		node := s.pending[i]
-		s.pending = s.pending[:i]
+	for s.queued || len(s.pending) > 0 {
+		s.visit()
+		node := s.first
+		if s.queued {
+			s.queued = false
+		} else {
+			i := len(s.pending) - 1
+			node = s.pending[i]
+			s.pending = s.pending[:i]
+		}
 		switch n := node.(type) {
+		case *referenceIteration:
+			s.static(n.cell)
 		case *array:
-			for _, item := range n.items {
-				s.value(item.Value)
-			}
+			s.members(n)
 		case *object:
 			for _, slot := range n.order {
 				s.value(*slot.cell)
@@ -100,7 +163,7 @@ func (s *arrayScan) drain() {
 				s.value(v)
 			}
 			for _, cell := range n.statics {
-				s.value(*cell)
+				s.static(cell)
 			}
 		case *generator:
 			s.generator(n)
@@ -117,11 +180,15 @@ func (s *arrayScan) generator(g *generator) {
 	s.value(g.result)
 	s.value(g.key)
 	s.value(g.value)
-	for _, v := range g.slots {
-		s.value(v)
-	}
-	for _, v := range g.extra {
-		s.value(v)
+	if s.target == nil {
+		for _, v := range g.slots {
+			s.value(v)
+		}
+		for _, v := range g.extra {
+			s.value(v)
+		}
+	} else if g.status != genRunning {
+		s.locals(&g.frame)
 	}
 	for _, h := range g.handlers {
 		s.value(h.result)

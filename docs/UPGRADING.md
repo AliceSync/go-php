@@ -23,6 +23,7 @@ v, err := vm.Eval(ctx, `namespace App; return trim(\trim(" X "));`)
 | --- | --- |
 | 内置固定形参支持命名传参 | `count(value: [1])` 返回 1。Go 绑定继续使用位置参数。命名实参的拼写见手册 |
 | `count`、`array_keys`、`intval` 的可选参数 | `count($a, COUNT_RECURSIVE)` 递归统计数组，`array_keys($a, null, true)` 只取值严格等于 `null` 的键，`intval('ff', 16)` 返回 255 |
+| 数组引用 | `unset($x)` 解除最后一个外部引用后再复制，修改副本不会连带修改原元素。已经分离的两个成员可能仍共享引用，见[示例](ARRAYS.md#iterate)。`f(...$a)` 的引用形参可写回数组变量 |
 | 可迭代对象 | 实现 `Iterator` 或 `IteratorAggregate` 的对象使用迭代协议。展开、委托和收集都可能运行用户代码，并推进生成器 |
 | 排序 | 单数组排序校验标志类型，无法识别的整数标志回退到普通比较。多列排序仍会拒绝非法标志。区域比较固定为 C 规则 |
 | 可选诊断 | 默认关闭。若启用全部类别并将 Warning 或 Notice 升级为异常，请复核[诊断类别](DIAGNOSTICS.md)和回调引用处理 |
@@ -32,6 +33,7 @@ v, err := vm.Eval(ctx, `namespace App; return trim(\trim(" X "));`)
 
 - 用 [`php.NewChecked`](OPERATIONS.md#limits) 在启动时发现配置错误。负数限制返回 `php.ErrInvalidLimits`，`nil` 选项返回 `php.ErrInvalidOption`。继续使用 `php.New` 时要检查执行返回的配置错误。
 - [`php.FromGo`](USAGE.md#values) 对新建数组和字节复制应用默认上限。使用自定义上限时改用 `vm.FromGo`。绑定参数复制、返回值转换和 `c.FromGo` 消耗本次执行预算，按实际输入复核配额。
+- 使用 `WithFS` 时，文件大小预检与流式读取都能报告 `php.LimitSteps` 或 `php.LimitMemory`。仅触及固定源码上限时仍用 `php.ErrLimit` 判断。检查请求剩余步数时注意[预检拒绝的计费](OPERATIONS.md#fs-limits)。
 - 按调用收紧 `MaxArray` 时，[会话内保留的数组](REQUEST.md#收紧单次上限)也会受限。读取宿主错误请使用 [`errors.Is` 和 `errors.As`](ERRORS.md#宿主错误链)。
 - [池](WEB.md#pool)的 `Bind`、`read` 和 `Probe.Check` 发生 panic 时改为返回错误。原先在调用方 `recover` 的逻辑改用 `errors.Is(err, php.ErrHostPanic)`。需要定位资源超限时用 [`*php.LimitError`](OPERATIONS.md#errors)。
 

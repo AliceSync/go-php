@@ -95,18 +95,19 @@ go test -run '^$' -cpu=1 -bench '^BenchmarkHostPanicQueries$' -benchmem -benchti
 
 ### 当前源码验证记录
 
-Linux amd64，Go 1.27.5，默认 `GOMAXPROCS=6`。本轮使用本地工具链及缓存。[当前源码清单](bench/source.sha256)包含 466 项，`sha256sum -c` 与 `python3 -I scripts/report.py` 均通过。
+Linux amd64，Go 1.26.8 和 1.27.5，默认 `GOMAXPROCS=6`。使用本地工具链、PHP 8.5.4 CLI、同版 mbstring 和已校验的 PHPT 缓存。[源码清单](bench/source.sha256)共 471 项。下表按每个 Go 版本分别统计。
 
 | 检查 | 结果 |
 | --- | --- |
-| `go test -count=1 ./...` | 19 个包、583 个顶层测试、6,045 个子测试通过，无跳过 |
+| `go test -count=1 -shuffle=on ./...` | 19 个包通过，无跳过。600 个顶层项目含 579 个测试、15 个模糊测试的种子集和 6 个示例，另有 6,257 个子测试 |
 | `bash scripts/test.sh check` | `go vet`、带标签的随机顺序测试及四种执行路径的结果核对通过 |
-| `bash scripts/test.sh race` | 21 个包通过，启用 cgo。另在 1、4、8 个逻辑处理器配置下各重复 20 次关键回归 |
+| `bash scripts/test.sh reference` | 956 组固定预期和原生 PHP 一致，另有 168 组数组引用对照通过。内置函数、语法和示例对照也通过 |
+| `bash scripts/test.sh race` | 启用 cgo，21 个包通过 |
 | `bash scripts/test.sh offline` | 校验并运行 24 个缓存 PHPT，未下载文件 |
-| 实验 SIMD 与回退 | `GOEXPERIMENT=simd` 的 `check` 及同配置下的 `-tags purego` 测试通过 |
-| 使用示例 | [错误处理](../examples/errors/)、[102 个内置函数](../examples/builtins/)、项目、会话和运行控制示例通过，生成的手册与仓库文件一致 |
+| 实验 SIMD 与回退 | `GOEXPERIMENT=simd` 下的 `check`、`reference`、`-tags purego` 和 `GODEBUG=cpu.avx2=off` 均通过 |
+| 数组顺序 | `go run scripts/checks/arrays.go` 四条路径各检查 16 个场景、1,500 个状态和 354,451 个条目 |
 
-本轮还验证了[单次运行的数组上限](../run_arrays_test.go)。生成器停在 `finally` 时，因数组超限而被拒绝的推进、注入或关闭操作不会丢失原异常或返回值。另测 `require` 与 `include` 共享的局部变量、自定义迭代器、闭包捕获和宿主常量。未重新采集 PHP CLI 对照或更新历史性能表。
+Go 1.27.5 下另在 1、4、8 个逻辑处理器配置下各重复 20 次重点竞态测试。核对[错误处理](../examples/errors/)、[102 个内置函数](../examples/builtins/)、项目、会话和运行控制示例，生成的手册与仓库文件一致。`sha256sum -c docs/bench/source.sha256` 和 `python3 -I scripts/report.py` 通过。历史性能表保留原采样版本。
 
 ### `bd60adf` 验证记录
 
@@ -154,18 +155,21 @@ go test -tags soak -count=1 -v -run '^TestEnum(ScheduleModel|StreamAllCheckpoint
 
 <a id="array-checks"></a>
 
-## 数组顺序验证
+## 数组顺序、引用与动态文件限额
 
-以下命令都可离线运行。前两组包含在 `go test ./...` 中。第三条是可选检查，需单独运行。
+以下命令均可离线运行。前三条包含在 `go test ./...` 中，最后一条单独运行。
 
 ```sh
 go test -count=1 -run '^Test(ArrayLayouts|ArrayValidationCache|IterationOrderChanges|ShortArrayGrowth|HostContainerAgreement|LiveForeach|ReferenceBoundaries|PrivatePackedReset)$' .
 go test -count=1 -run '^Test(Baseline|Opcode|Sealed)?PHP85$/^(array-order|key-coercion|negative-keys|array-union|array-copy|array-equality|asort-ties-SORT_NUMERIC)$' .
+go test -count=1 -run '^Test(ArrayReference|VirtualFS)' .
 go run scripts/checks/arrays.go
 ```
 
 | 检查 | 核对方式 |
 | --- | --- |
+| [数组复制与解绑](../array_reference_test.go) | 168 组固定脚本各在全局和函数作用域运行，覆盖源码与加载字节码、开启与关闭优化。`bash scripts/test.sh reference` 用[相同脚本](../array_native_reference_test.go)对照本机 PHP。另测限额中断、重置、模块、引用实参的求值顺序和 Go 回写 |
+| [动态文件限额](../module_fs_test.go) | 对照 `Stat` 提前拒绝和流式读取，检查 VM、单次调用、累计请求的错误类型、已用量、申请量、缓存、取消、关闭和池复用。[计费规则](OPERATIONS.md#fs-limits) |
 | [键、下标与引用游标](../array_compact_test.go) | 检查字符串键标准化、有序映射、整数溢出、写时复制、引用和遍历中切换索引。另有[生成器挂起时的跨会话拒绝测试](../reuse_test.go) |
 | [整数列表复用](../sort_reuse_test.go) | 缩短、再次追加和切换类型，检查旧条目不可见、混合列表不保留指针，已导出的快照和元素引用仍然有效 |
 | [存储和查找](../array_layout_test.go) | `TestArrayLayouts` 对照独立的键序切片和键值表执行 6,000 次操作。逐步检查条目顺序、值、列表判定和键查找，覆盖复制与索引切换 |

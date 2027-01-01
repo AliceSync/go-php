@@ -112,7 +112,7 @@ func (q *countLoop) mapSlice(f *frame, i, dst *Value, n int64) {
 				// references. Preserve the copy-on-write charge and all
 				// child snapshots, even when the storage is recycled.
 				a = f.copyPacked(dst, a)
-				if f.main {
+				if f.main && a.origin != mixedArray {
 					a.origin = packedScratch
 				}
 			} else {
@@ -140,7 +140,7 @@ func (f *frame) copyPacked(dst *Value, a *array) *array {
 	buf := r.vm.packed(len(a.items)).arr()
 	buf.items = buf.items[:len(a.items)]
 	copy(buf.items, a.items)
-	buf.hasInt, buf.next = a.hasInt, a.next
+	buf.keepKeyHistory(a)
 	if a.origin != hostArray {
 		for i := range buf.items {
 			buf.items[i].Value.share()

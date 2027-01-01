@@ -96,7 +96,9 @@ func (f *frame) fillLiteral(x *instruction, pc, end int) int {
 			key := k.aux.(Value)
 			f.slots[k.a] = key
 			if key.kind == KindInt {
-				arr.trackInt(key.n)
+				arr.trackInt(i, key.n)
+			} else {
+				arr.origin = mixedArray
 			}
 			if key.kind != KindInt || key.n != int64(i) {
 				arr.small = true

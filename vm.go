@@ -671,6 +671,8 @@ type run struct {
 	nativeArgs               callbackRefs
 	peak, loaded             int
 	hooks                    map[magicKey]bool
+	transient                transientRoots
+	selfCycles               map[Value]bool // direct PHP cycles deferred to the end of this invocation
 	loading                  map[string]bool
 	linking                  map[*Program]bool
 	vm                       *VM

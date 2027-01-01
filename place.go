@@ -134,8 +134,9 @@ func (r *run) writable(p *Value) *array {
 	a := p.arr()
 	if a.shared.Load() {
 		r.entries(len(a.items))
-		a = a.clone()
-		p.data = a
+		b := a.clone(r)
+		a.continueTraversal(r, b)
+		a, p.data = b, b
 	}
 	return a
 }
@@ -280,6 +281,10 @@ func matchesArray(typ string) bool {
 	return false
 }
 func (f *frame) write(l *place, v Value) {
+	if l.unpack != nil {
+		*f.unpackedSlot(l).target() = v
+		return
+	}
 	if len(l.path) == 0 {
 		*f.slots[l.base].target() = v
 		return
@@ -338,8 +343,14 @@ func (f *frame) write(l *place, v Value) {
 		v = f.r.coerceField(v, a.typed, f.fn.strict)
 	}
 	*a.p.target() = v
+	if v.kind == KindObject && v == f.slots[l.base].read() {
+		f.r.deferCycle(v)
+	}
 }
 func (f *frame) ref(l *place) Value {
+	if l.unpack != nil {
+		return reference(f.unpackedSlot(l))
+	}
 	if len(l.path) == 0 {
 		if f.slots[l.base].target().kind == kindUndefined {
 			*f.slots[l.base].target() = Null()
@@ -439,8 +450,9 @@ func (f *frame) updateOffset(l *place, op string, delta int64) bool {
 		}
 		if a.shared.Load() {
 			f.r.entries(len(a.items))
-			a = a.clone()
-			slot.data = a
+			b := a.clone(f.r)
+			a.continueTraversal(f.r, b)
+			a, slot.data = b, b
 		}
 		a.id = f.r.vm.id
 		a.items[idx].Value = next

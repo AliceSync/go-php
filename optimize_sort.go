@@ -157,6 +157,7 @@ func (q *comparator) sorted(r *run, src *array, reset, main bool, compare func(P
 	if !reset {
 		dst.next, dst.hasInt = src.next, src.hasInt
 		dst.reindex()
+		dst.origin = mixedArray
 	}
 	return dst
 }

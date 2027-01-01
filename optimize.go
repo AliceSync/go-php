@@ -45,11 +45,18 @@ func (f *function) optimize(g *compileGuard) {
 	f.recursive = f.pureRecursion()
 	concatEnd, matchEnd := 0, 0
 	adjacentBuiltins := false
+	var small [64]uint32
+	defs := small[:]
+	if f.size > len(small) {
+		defs = make([]uint32, f.size)
+	}
+	var boundary uint32
 	for pc := range f.code {
 		if pc&255 == 0 {
 			g.poll()
 		}
 		x := &f.code[pc]
+		boundary = f.trackTemporaries(g, defs, boundary, uint32(pc+1), x)
 		if x.op == opClosure {
 			x.aux.(*closureSite).fn.closureLocation().parent = f.closureLocation()
 		}

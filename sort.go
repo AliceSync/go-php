@@ -63,7 +63,9 @@ func sortArray(r *run, name string, a arguments) Value {
 	}
 	r.entries(v.Len())
 	if reset && !user && mode == 0 && v.Len() >= 32 && plainIntegers(v.arr()) {
-		a.writeResult(target, r.sortIntegers(v.arr(), reverse, false))
+		out := r.sortIntegers(v.arr(), reverse, false)
+		v.arr().continueTraversal(r, out.arr())
+		a.writeResult(target, out)
 		return Bool(true)
 	}
 	var pair []Value
@@ -113,11 +115,13 @@ func sortArray(r *run, name string, a arguments) Value {
 	// still take a snapshot before invoking an arbitrary callback.
 	if plan != nil && !keys {
 		if arr := plan.sorted(r, v.arr(), reset, a.caller != nil && a.caller.main && r.depth == 1, less); arr != nil {
+			v.arr().continueTraversal(r, arr)
 			a.writeResult(target, Value{kind: KindArray, data: arr})
 			return Bool(true)
 		}
 	}
-	arr := v.arr().copyItems()
+	copies := arrayCopy{r: r, src: v.arr()}
+	arr := v.arr().copyItems(&copies)
 	if mode == 0 && !user && needsOrdinalSort(arr.items, keys) {
 		r.alloc(8 * len(arr.items))
 		order := make([]int, len(arr.items))
@@ -130,7 +134,7 @@ func sortArray(r *run, name string, a arguments) Value {
 		})
 		for i, j := range order {
 			arr.items[i] = v.arr().items[j]
-			arr.items[i].Value = arr.items[i].Value.copyMember()
+			arr.items[i].Value = copies.member(arr.items[i].Value)
 		}
 	} else {
 		stableSort(arr.items, less)
@@ -140,12 +144,17 @@ func sortArray(r *run, name string, a arguments) Value {
 			arr.items[i].Key = Int(int64(i))
 		}
 		arr.extra = nil
+		arr.origin = ordinaryArray
 		arr.small = false
 		arr.next = int64(len(arr.items))
 		arr.hasInt = len(arr.items) > 0
 	} else {
 		arr.reindex()
+		if !keys || len(arr.items) > 1 {
+			arr.origin = mixedArray
+		}
 	}
+	v.arr().continueTraversal(r, arr)
 	a.writeResult(target, Value{kind: KindArray, data: arr})
 	return Bool(true)
 }
@@ -434,6 +443,7 @@ func multiSort(r *run, name string, args arguments) Value {
 	for _, c := range cols {
 		out := makeArray(size)
 		a := out.arr()
+		copies := arrayCopy{r: r, src: c.input}
 		counter := int64(0)
 		for _, i := range order {
 			p := c.input.items[i]
@@ -441,13 +451,14 @@ func multiSort(r *run, name string, args arguments) Value {
 				p.Key = Int(counter)
 				counter++
 			}
-			p.Value = p.Value.copyMember()
+			p.Value = copies.member(p.Value)
 			a.appendPair(p.Key, p.Value)
 		}
 		a.id = c.input.id
 		a.reindex()
 		a.next = int64(size)
 		a.hasInt = true
+		c.input.continueTraversal(r, a)
 		args.writeResult(c.target, out)
 	}
 	return Bool(true)
@@ -498,6 +509,7 @@ func (f *frame) sortVariable(site *callSite, v Value) Value {
 		reuse := src.id == nil && !src.shared.Load()
 		r.entries(v.Len())
 		out := r.sortIntegers(src, site.name == "rsort", reuse)
+		src.continueTraversal(r, out.arr())
 		if !reuse && f.main && r.depth == 1 && !r.vm.noFast {
 			out.arr().origin = packedScratch
 		}
@@ -526,6 +538,9 @@ func (r *run) sortIntegers(src *array, reverse, reuse bool) Value {
 	r.alloc(n * 8)
 	// Reserve a comparison estimate before entering the standard library.
 	r.step(int64(n) * int64(bits.Len(uint(n))))
+	if reuse {
+		src.origin = ordinaryArray
+	}
 	values := r.vm.sortScratch(n)
 	ordered := false
 	var lo int64

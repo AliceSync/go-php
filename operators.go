@@ -269,12 +269,13 @@ func (r *run) binary(op string, a, b Value) Value {
 	case "+":
 		if a.kind == KindArray && b.kind == KindArray {
 			r.entries(a.Len() + b.Len())
-			result := a.arr().clone()
+			result := a.arr().clone(r)
+			copies := arrayCopy{r: r, src: b.arr()}
 			result.id = r.vm.id
 			for _, p := range b.arr().items {
 				k := mustKey(p.Key)
 				if _, ok := result.find(k); !ok {
-					result.putKey(k, p.Key, p.Value.copyMember())
+					result.putKey(k, p.Key, copies.member(p.Value))
 				}
 			}
 			return Value{kind: KindArray, data: result}

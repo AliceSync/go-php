@@ -47,7 +47,7 @@ func TestArrayLayouts(t *testing.T) {
 			x.put(k, val)
 		}
 		if i%13 == 0 {
-			x = x.clone()
+			x = x.clone(nil)
 		}
 		if len(order) != len(x.items) {
 			t.Fatal("count", i)

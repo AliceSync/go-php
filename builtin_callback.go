@@ -16,6 +16,7 @@ func collectionBuiltin(r *run, name string, a arguments) Value {
 		r.enter()
 		defer func() { r.depth-- }()
 	}
+	defer r.releaseInputs(r.holdInputs(a.values))
 	if name == "array_map" {
 		if len(a.values) < 2 {
 			fail("ArgumentCountError", "array_map expects a callback and at least one array")
@@ -28,6 +29,7 @@ func collectionBuiltin(r *run, name string, a arguments) Value {
 		arity(name, a, 2, 3)
 	}
 	src := arrayArg(a, 0)
+	copies := arrayCopy{r: r, inputs: a.values}
 	var cb Value
 	if len(a.values) > 1 {
 		cb = a.values[1]
@@ -57,6 +59,11 @@ func collectionBuiltin(r *run, name string, a arguments) Value {
 		}
 		return acc.share()
 	}
+	// A reference-bearing result must keep its original keys. They can
+	// decide whether a following array_values() separates it immediately.
+	if src.id != nil {
+		a.privateResult = false
+	}
 	mode := r.intArg(a, 2, 0)
 	r.entries(len(src.items))
 	out := r.builtinArray(len(src.items), a.privateResult)
@@ -66,6 +73,16 @@ func collectionBuiltin(r *run, name string, a arguments) Value {
 		argv = make([]Value, 1+asInt(mode == 1))
 	}
 	bulk := mode == 0 && target.affine()
+	// This proof must not depend on whether fast execution is enabled.
+	// With scalar inputs these closures have no writes or nested calls.
+	stable := false
+	if mode == 0 && cb.kind == KindClosure {
+		cl := cb.data.(*closure)
+		if fn := cl.fn; fn != nil && cl.target.IsNull() {
+			stable = fn.localNumbers || fn.formula != nil || fn.leaf != nil && !fn.leaf.self ||
+				fn.collectionTest != nil && !fn.collectionTest.column
+		}
+	}
 	for i := 0; i < len(src.items); {
 		if bulk {
 			if count := target.filterIntegers(r, dst, src.items[i:], a.privateResult); count != 0 {
@@ -87,10 +104,15 @@ func collectionBuiltin(r *run, name string, a arguments) Value {
 			default:
 				argv[0] = p.Value.share()
 			}
+			r.transient.output = dst.items
 			take = target.call(r, argv).Bool()
+			// A callback can remove or create references before this row.
+			if !stable || v.kind != KindInt {
+				copies.invalidate()
+			}
 		}
 		if take {
-			copied := r.memberCopy(dst, p.Value)
+			copied := copies.putMember(dst, p.Value)
 			if a.privateResult {
 				dst.append(copied)
 			} else {
@@ -251,6 +273,7 @@ func (r *run) mapArrays(a arguments) Value {
 				}
 				r.step(1)
 				argv[0] = src.items[i].Value.share()
+				r.transient.output = dst.items[:i]
 				dst.items[i] = Pair{Int(int64(i)), target.call(r, argv).share()}
 				i++
 			}
@@ -259,6 +282,7 @@ func (r *run) mapArrays(a arguments) Value {
 		for _, p := range src.items {
 			r.step(1)
 			argv[0] = p.Value.share()
+			r.transient.output = dst.items
 			result := target.call(r, argv).share()
 			dst.insert(mustKey(p.Key), p.Key, result)
 		}
@@ -276,10 +300,17 @@ func (r *run) mapArrays(a arguments) Value {
 			r.entries(len(argv))
 			row := makeList(len(argv))
 			for j, v := range argv {
-				row.arr().items[j] = Pair{Int(int64(j)), r.memberCopy(row.arr(), v)}
+				// A null callback with multiple inputs zips the original
+				// cells, including references with no surviving variable.
+				if v.kind == kindRef {
+					row.arr().id = r.vm.id
+					v = v.promote()
+				}
+				row.arr().items[j] = Pair{Int(int64(j)), v.share()}
 			}
 			dst.append(row)
 		} else {
+			r.transient.output = dst.items
 			dst.append(target.call(r, argv).share())
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	php "github.com/AliceSync/go-php"
+	"github.com/AliceSync/go-php/pool"
 )
 
 func TestIncludeOpcodeAndScope(t *testing.T) {
@@ -201,14 +203,343 @@ func TestVirtualFSReadFailures(t *testing.T) {
 	}
 }
 
-func TestVirtualFSBudgets(t *testing.T) {
-	files := fstest.MapFS{"x": {Data: []byte("return 123456;")}}
-	for _, limits := range []php.Limits{{MaxSteps: 5}, {MaxMemory: 300}} {
-		vm := php.New(php.WithFS(files), php.WithLimits(limits))
-		if _, err := vm.RunFile(ctx, "x"); !errors.Is(err, php.ErrLimit) {
-			t.Fatal(limits, err)
+// A virtual file may not know its length until Read. Exercise both the
+// Stat preflight and the lookahead path with the same body.
+type reportedSize struct {
+	fs.FileInfo
+	size int64
+}
+
+func (s reportedSize) Size() int64 { return s.size }
+
+type sizedModule struct {
+	*sourceFile
+	size int64
+}
+
+func (f sizedModule) Stat() (fs.FileInfo, error) {
+	info, err := f.File.Stat()
+	return reportedSize{info, f.size}, err
+}
+
+func TestVirtualFSConfiguredLimits(t *testing.T) {
+	const src = "return 123456;"
+	files := fstest.MapFS{"x": {Data: []byte(src)}}
+	for _, tc := range []struct {
+		name                        string
+		limits                      php.Limits
+		kind                        php.LimitKind
+		cap, used, requested, steps int64
+	}{
+		{"steps", php.Limits{MaxSteps: 5}, php.LimitSteps, 5, 1, int64(len(src)), 5},
+		{"memory", php.Limits{MaxMemory: 300}, php.LimitMemory, 300, 257, int64(len(src)) * 8, 1},
+		{"tie", php.Limits{MaxSteps: 5, MaxMemory: 289}, php.LimitSteps, 5, 1, int64(len(src)), 5},
+		{"memory-first", php.Limits{MaxSteps: 6, MaxMemory: 296}, php.LimitMemory, 296, 257, int64(len(src)) * 8, 1},
+	} {
+		for _, mode := range []string{"vm", "call", "request"} {
+			for _, known := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/known=%t", tc.name, mode, known), func(t *testing.T) {
+					reads, closed := 0, 0
+					fsys := moduleOpen(func(name string) (fs.File, error) {
+						f, e := files.Open(name)
+						if e != nil {
+							return nil, e
+						}
+						size := int64(0)
+						if known {
+							size = int64(len(src))
+						}
+						return sizedModule{&sourceFile{f, func(b []byte) (int, error) { reads++; return f.Read(b) }, func() error { closed++; return f.Close() }}, size}, nil
+					})
+					opts := []php.Option{php.WithFS(fsys)}
+					c, limit, used := ctx, tc.cap, tc.used
+					var req *php.Request
+					switch mode {
+					case "vm":
+						opts = append(opts, php.WithLimits(tc.limits))
+					case "call":
+						c = limitedContext(t, ctx, tc.limits)
+					case "request":
+						// An earlier missing file spends one step and 257 bytes. The
+						// remaining budget then ties the per-call cap on a different VM.
+						l := php.RequestLimits{}
+						if tc.kind == php.LimitSteps {
+							limit++
+							used++
+							l.MaxSteps = limit
+						} else {
+							limit += 257
+							used += 257
+							l.MaxMemory = limit
+						}
+						req = newRequest(t, l)
+						if _, e := php.New(php.WithFS(fsys)).RunFile(req.Context(), "y"); !errors.Is(e, php.ErrorKind("Error")) {
+							t.Fatal(e)
+						}
+						c = limitedContext(t, req.Context(), tc.limits)
+					}
+					vm := php.New(opts...)
+					v, e := vm.RunFile(c, "x")
+					d := assertLimit(t, e, tc.kind, limit, req != nil)
+					requested, steps := tc.requested, tc.steps
+					if !known {
+						if tc.kind == php.LimitSteps {
+							requested = tc.cap
+						} else {
+							bytes := (tc.cap-257)/8 + 1
+							requested, steps = bytes*8, 1+bytes
+						}
+					}
+					s, err := vm.LastStats()
+					must(t, err)
+					if v != php.Null() || d.Used != used || d.Requested != requested || s.Steps != steps || s.MemoryCharged != 257 || s.ModulesLoaded != 0 || closed != 1 || (reads == 0) != known {
+						t.Fatal(v, d, s, reads, closed)
+					}
+					if req != nil {
+						totals := req.Stats()
+						if totals.Executions != 2 || totals.Steps != 1+s.Steps || totals.MemoryCharged != 514 {
+							t.Fatal(totals)
+						}
+					}
+					if mode != "vm" {
+						// A rejected module must not leave a partial cache entry.
+						v, e = vm.RunFile(nil, "x")
+						want(t, v, e, php.Int(123456))
+						if closed != 2 {
+							t.Fatal(closed)
+						}
+					}
+				})
+			}
 		}
 	}
+}
+
+func TestVirtualFSCancelStages(t *testing.T) {
+	files := fstest.MapFS{"x": {Data: []byte("return 7;")}}
+	for _, when := range []string{"open", "read", "close"} {
+		t.Run(when, func(t *testing.T) {
+			c, cancel := context.WithCancel(ctx)
+			defer cancel()
+			reads, closed := 0, 0
+			fsys := moduleOpen(func(name string) (fs.File, error) {
+				f, e := files.Open(name)
+				if e != nil {
+					return nil, e
+				}
+				if when == "open" {
+					cancel()
+				}
+				return &sourceFile{File: f, read: func(p []byte) (int, error) {
+					reads++
+					if when == "read" {
+						cancel()
+						return f.Read(p[:1])
+					}
+					return f.Read(p)
+				}, close: func() error {
+					closed++
+					if when == "close" {
+						cancel()
+					}
+					return f.Close()
+				}}, nil
+			})
+			vm := php.New(php.WithFS(fsys))
+			v, e := vm.RunFile(c, "x")
+			if !errors.Is(e, context.Canceled) || v != php.Null() || closed != 1 || when == "open" && reads != 0 || when == "read" && reads != 1 {
+				t.Fatalf("value=%v err=%v reads=%d closes=%d", v, e, reads, closed)
+			}
+			s, e := vm.LastStats()
+			must(t, e)
+			if s.ModulesLoaded != 0 {
+				t.Fatal(s)
+			}
+			// A retry with a fresh context must reopen the source.
+			v, e = vm.RunFile(ctx, "x")
+			want(t, v, e, php.Int(7))
+			if closed != 2 {
+				t.Fatal(closed)
+			}
+		})
+	}
+}
+
+func TestVirtualFSNonFileAndUnmount(t *testing.T) {
+	files := fstest.MapFS{"dir/x": {Data: []byte("return 1;")}}
+	vm := php.New(php.WithFS(files))
+	if _, e := vm.RunFile(ctx, "dir"); !errors.Is(e, fs.ErrInvalid) {
+		t.Fatal(e)
+	}
+	vm = php.New(php.WithFS(files), php.WithFS(nil))
+	if _, e := vm.RunFile(ctx, "dir/x"); !errors.Is(e, php.ErrorKind("Error")) {
+		t.Fatal(e)
+	}
+}
+
+func TestVirtualFSPreflightAndClose(t *testing.T) {
+	files := fstest.MapFS{"x": {Data: []byte("return 1;")}}
+	for _, size := range []int64{14, math.MaxInt64} {
+		fsys := moduleOpen(func(name string) (fs.File, error) {
+			f, e := files.Open(name)
+			return sizedModule{&sourceFile{f, func([]byte) (int, error) { t.Fatal("unexpected read"); return 0, nil }, func() error { _ = f.Close(); return io.ErrClosedPipe }}, size}, e
+		})
+		_, err := php.New(php.WithFS(fsys), php.WithLimits(php.Limits{MaxMemory: 300})).RunFile(ctx, "x")
+		d := assertLimit(t, err, php.LimitMemory, 300, false)
+		if !errors.Is(err, io.ErrClosedPipe) || size == 14 && d.Requested != 112 || size == math.MaxInt64 && d.Requested != math.MaxInt64 {
+			t.Fatal(d, err)
+		}
+	}
+}
+
+func TestVirtualFSLimitAndStreamingFailure(t *testing.T) {
+	files := fstest.MapFS{"x": {Data: []byte("return 123456;")}}
+	for _, test := range []struct {
+		l              php.Limits
+		kind           php.LimitKind
+		cap, requested int64
+	}{
+		{php.Limits{MaxSteps: 5}, php.LimitSteps, 5, 5},
+		{php.Limits{MaxMemory: 300}, php.LimitMemory, 300, 48},
+	} {
+		closed := 0
+		fsys := moduleOpen(func(name string) (fs.File, error) {
+			f, e := files.Open(name)
+			if e != nil {
+				return nil, e
+			}
+			return sizedModule{&sourceFile{
+				File:  f,
+				read:  func(b []byte) (int, error) { return len(b), io.ErrUnexpectedEOF },
+				close: func() error { closed++; _ = f.Close(); return io.ErrClosedPipe },
+			}, 0}, nil
+		})
+		vm := php.New(php.WithFS(fsys), php.WithLimits(test.l))
+		_, e := vm.RunFile(ctx, "x")
+		d := assertLimit(t, e, test.kind, test.cap, false)
+		if !errors.Is(e, io.ErrUnexpectedEOF) || !errors.Is(e, io.ErrClosedPipe) || closed != 1 || d.Requested != test.requested {
+			t.Fatal(e, d, closed)
+		}
+		last, err := vm.LastError()
+		must(t, err)
+		if !errors.Is(last, io.ErrUnexpectedEOF) || !errors.Is(last, io.ErrClosedPipe) || !errors.Is(last, test.kind) {
+			t.Fatal(last)
+		}
+	}
+}
+
+func TestVirtualFSStaticTie(t *testing.T) {
+	const size = 1<<20 + 1
+	files := fstest.MapFS{"x": {Data: []byte("return 1;")}}
+	for _, tc := range []struct {
+		steps, mem int64
+		kind       php.LimitKind
+		cap, want  int64
+	}{
+		{size, 257 + 8*(size-1), php.LimitSteps, size, size},
+		{size + 1, 257 + 8*(size-1), php.LimitMemory, 257 + 8*(size-1), 8 * size},
+	} {
+		vm := php.New(php.WithLimits(php.Limits{MaxSteps: tc.steps, MaxMemory: tc.mem}), php.WithFS(moduleOpen(func(name string) (fs.File, error) {
+			f, e := files.Open(name)
+			return sizedModule{&sourceFile{f, func([]byte) (int, error) { t.Fatal("preflight read the body"); return 0, nil }, f.Close}, size}, e
+		})))
+		_, e := vm.RunFile(ctx, "x")
+		if got := assertLimit(t, e, tc.kind, tc.cap, false); got.Requested != tc.want {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestVirtualFSNestedLimits(t *testing.T) {
+	body := strings.Repeat(" ", 4096) + "return 123;"
+	files := fstest.MapFS{"child.php": {Data: []byte(body)}}
+	for _, op := range []string{"include", "require", "include_once", "require_once"} {
+		p, err := php.Compile("try{return " + op + " 'child.php';}catch(Throwable $e){return 42;}")
+		must(t, err)
+		for _, test := range []struct {
+			l              php.Limits
+			kind           php.LimitKind
+			cap, requested int64
+		}{
+			{php.Limits{MaxSteps: 128}, php.LimitSteps, 128, int64(len(body))},
+			{php.Limits{MaxMemory: 8192}, php.LimitMemory, 8192, 8 * int64(len(body))},
+		} {
+			t.Run(op+"/"+string(test.kind), func(t *testing.T) {
+				vm := php.New(php.WithFS(files))
+				v, e := vm.Run(limitedContext(t, ctx, test.l), p)
+				d := assertLimit(t, e, test.kind, test.cap, false)
+				if v != php.Null() || d.Requested != test.requested {
+					t.Fatal(v, d)
+				}
+				last, e := vm.LastError()
+				must(t, e)
+				assertLimit(t, last, test.kind, test.cap, false)
+				v, e = vm.Run(ctx, p)
+				want(t, v, e, php.Int(123))
+			})
+		}
+	}
+}
+
+func TestVirtualFSBudgetPool(t *testing.T) {
+	files := fstest.MapFS{"x": {Data: []byte("return 123456;")}}
+	p, err := pool.New(pool.Config{Size: 1, Entry: "x", FS: files})
+	must(t, err)
+	for _, test := range []struct {
+		l    php.Limits
+		kind php.LimitKind
+		cap  int64
+	}{
+		{php.Limits{MaxSteps: 5}, php.LimitSteps, 5},
+		{php.Limits{MaxMemory: 300}, php.LimitMemory, 300},
+	} {
+		rep, e := p.Run(limitedContext(t, ctx, test.l), php.Null(), func(php.Value) error {
+			t.Fatal("reader called on rejected file")
+			return nil
+		})
+		assertLimit(t, e, test.kind, test.cap, false)
+		assertLimit(t, rep.LastError, test.kind, test.cap, false)
+		if rep.Stats.ModulesLoaded != 0 || rep.Slot != 1 {
+			t.Fatal(rep)
+		}
+		var got php.Value
+		again, e := p.Run(ctx, php.Null(), func(v php.Value) error { got = v; return nil })
+		want(t, got, e, php.Int(123456))
+		if again.LastError != nil || again.Slot != rep.Slot {
+			t.Fatal(again)
+		}
+	}
+	if s := p.Stats(); s.Idle != 1 || s.Completed != 2 || s.Failed != 2 {
+		t.Fatal(s)
+	}
+}
+
+func TestVirtualFSPreflightBoundaries(t *testing.T) {
+	const body = "return 123456;"
+	for _, l := range []php.Limits{{MaxSteps: 1 + int64(len(body))}, {MaxMemory: 257 + 8*int64(len(body))}} {
+		reads := 0
+		files := fstest.MapFS{"x": {Data: []byte(body)}}
+		fsys := moduleOpen(func(name string) (fs.File, error) {
+			f, e := files.Open(name)
+			return &sourceFile{f, func(b []byte) (int, error) { reads++; return f.Read(b) }, f.Close}, e
+		})
+		vm := php.New(php.WithFS(fsys))
+		// The read fits exactly. Execution can still exceed its own
+		// allowance, but compilation should have populated the cache.
+		_, e := vm.RunFile(limitedContext(t, ctx, l), "x")
+		if !errors.Is(e, php.ErrLimit) || reads == 0 {
+			t.Fatal(l, e, reads)
+		}
+		previous := reads
+		v, e := vm.RunFile(ctx, "x")
+		want(t, v, e, php.Int(123456))
+		if reads != previous {
+			t.Fatal("re-read a successfully compiled module")
+		}
+	}
+}
+
+func TestVirtualFSBudgets(t *testing.T) {
 	for _, test := range []struct{ count, size int }{{1024, 1}, {8, 1 << 20}, {0, 1<<20 + 1}} {
 		b := []byte(strings.Repeat(" ", test.size))
 		entries := fstest.MapFS{}
@@ -220,7 +551,8 @@ func TestVirtualFSBudgets(t *testing.T) {
 			v, err := vm.RunFile(ctx, fmt.Sprint(i))
 			want(t, v, err, php.Int(1))
 		}
-		if _, err := vm.RunFile(ctx, fmt.Sprint(test.count)); !errors.Is(err, php.ErrLimit) {
+		var detail *php.LimitError
+		if _, err := vm.RunFile(ctx, fmt.Sprint(test.count)); !errors.Is(err, php.ErrLimit) || errors.As(err, &detail) {
 			t.Fatal(test, err)
 		}
 		if test.count > 0 {

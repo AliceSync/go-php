@@ -184,11 +184,13 @@ func (r *run) namedBuiltin(name string, a arguments) Value {
 		}
 		j := int(p) - 1
 		args.values[i] = a.values[j]
-		if j < len(a.meta) && a.meta[j].ref != nil {
+		if j < len(a.meta) && (a.meta[j].ref != nil || a.meta[j].iterator) {
 			if args.meta == nil {
 				args.meta = make([]callArg, order.n)
 			}
 			args.meta[i].ref = a.meta[j].ref
+			args.meta[i].src = a.meta[j].src
+			args.meta[i].iterator = a.meta[j].iterator
 		}
 	}
 	return builtins[name](r, name, args)

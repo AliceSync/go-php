@@ -16,6 +16,7 @@ type frame struct {
 	slots            []Value
 	main, strictArgs bool
 	charged          uint16 // idle frame's logical capacity for the current session, up to 4096
+	activePC         uint32 // current baseline instruction + 1, also saved on suspension
 	line             int
 	result           Value
 }
@@ -197,8 +198,18 @@ func (f *frame) iter(s *iterSite, v Value) Value {
 		} else {
 			a = r.writable(addr.p)
 		}
-		a.id = r.vm.id
-		a.byRef = true
+		if !f.main && f.fn.packedLocal == s.source.base+1 && len(s.source.path) == 0 {
+			// Verified private loops cannot publish or replace their source.
+			a.id, a.byRef = r.vm.id, true
+			return Value{kind: kindIterator, data: a}
+		}
+		r.alloc(48)
+		p := addr.p
+		if len(s.source.path) == 0 {
+			p = &f.slots[s.source.base]
+		}
+		iter := &referenceIteration{cell: reference(p).refTarget(), traversal: a.startTraversal(r)}
+		return Value{kind: kindIterator, data: iter}
 	} else if v.kind == KindArray {
 		a = v.share().arr()
 	} else if v.kind == KindObject {
@@ -267,7 +278,15 @@ func (f *frame) next(s *iterSite, it *Value) bool {
 		f.slots[s.val] = val
 		return true
 	}
-	arr := it.data.(*array)
+	var arr *array
+	if ref, ok := it.data.(*referenceIteration); ok {
+		arr = ref.current(f.r, &it.n)
+		if arr == nil {
+			return false
+		}
+	} else {
+		arr = it.data.(*array)
+	}
 	i := int(it.n)
 	if s.byRef {
 		i = arr.refOffset(&it.n)
@@ -392,6 +411,7 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 	for pc >= start && pc < end {
 		ins := &code[pc]
 		pc++
+		f.activePC = uint32(pc)
 		f.line = ins.line
 		r.steps--
 		if r.steps < 0 {
@@ -640,7 +660,7 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 		case opSpread:
 			r.spreadArray(s[a].arr(), s[b])
 		case opPrepareUnpack:
-			s[a] = r.prepareUnpack(s[a])
+			s[a] = f.prepareArguments(s[a], f.fn.unpacks[f.activePC])
 		case opIndex:
 			if s[b].kind == KindObject && ins.aux == true && pc < end && code[pc].op == opIsset && code[pc].b == a {
 				s[a] = r.overloadedRead(s[b], s[c], true, true)
@@ -724,6 +744,9 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 					fail("Error", "cannot bind reference to typed property or string")
 				}
 				*addr.p = ref
+				if v := ref.read(); (v.kind == KindArray || v.kind == KindObject) && v == s[dst.base].read() {
+					r.deferCycle(v)
+				}
 			}
 		case opAddRef:
 			ref := f.ref(ins.aux.(*place))

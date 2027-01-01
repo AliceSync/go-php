@@ -21,7 +21,35 @@ func (r *run) prepareUnpack(v Value) Value {
 	r.entries(0)
 	packed := makeArray(0)
 	r.unpackTraversable(packed.arr(), r.traversable(v), true)
+	packed.arr().origin = iteratorArgs
 	return packed
+}
+
+// Unpacking supplies values immediately. Only a reference parameter or
+// explicit writeback requires a writable offset. Keep the original keys
+// and re-resolve the owner on demand, never a pointer into its slice.
+type unpackedArray struct {
+	slot     int // -1 for an expression result
+	snapshot Value
+}
+
+func (f *frame) unpackedSlot(l *place) *Value {
+	u := l.unpack
+	k := mustKey(u.snapshot.arr().items[l.base].Key)
+	p := &u.snapshot
+	if u.slot >= 0 {
+		p = f.slots[u.slot].target()
+		if p.kind != KindArray {
+			fail("Error", "unpacked argument no longer has a writable array")
+		}
+	}
+	arr := f.r.writable(p)
+	i, ok := arr.find(k)
+	if !ok {
+		fail("Error", "unpacked argument no longer exists")
+	}
+	arr.id = f.r.vm.id
+	return &arr.items[i].Value
 }
 
 func (r *run) spreadArray(dst *array, v Value) {
@@ -36,11 +64,12 @@ func (r *run) spreadArray(dst *array, v Value) {
 		fail("Error", "array unpack requires an array or Traversable")
 	}
 	r.step(int64(v.Len()))
+	copies := arrayCopy{r: r, src: v.arr()}
 	for i, p := range v.arr().items {
 		if i&255 == 255 {
 			r.poll()
 		}
-		value := p.Value.copyMember()
+		value := copies.member(p.Value)
 		if value.kind == kindRef {
 			dst.id = r.vm.id
 		}

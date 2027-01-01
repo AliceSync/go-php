@@ -459,7 +459,7 @@ func (w *jsonWriter) objectFields(o *object, depth int, path *jsonPath) (empty, 
 				props = append(props, property{name: slot.name, declared: true})
 			}
 		} else {
-			props = append(props, property{name: slot.name, value: slot.cell.copyMember()})
+			props = append(props, property{name: slot.name, value: slot.cell.share()})
 		}
 	}
 	// Nonpublic fields still consume the inspection budget.

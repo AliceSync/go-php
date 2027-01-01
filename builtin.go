@@ -162,14 +162,14 @@ func basic(r *run, name string, a arguments) Value {
 	}
 	r.entries(v.Len())
 	r.step(int64(v.Len()))
-	// PHP keeps packed array_values() on the same copy-on-write storage
-	// during a live reference traversal. A later separation observes
-	// which element is still borrowed then. Unpacking always copies now.
-	if a := v.arr(); name == "array_values" && a.byRef && a.packed() && a.next == int64(len(a.items)) {
+	// For a packed array with references PHP defers separation until
+	// the first write. Array unpacking, in contrast, copies immediately.
+	if a := v.arr(); name == "array_values" && a.mayHaveRefs() && a.packedStorage() && a.next == int64(len(a.items)) {
 		return v.share()
 	}
 	result := makeList(v.Len())
 	dst := result.arr()
+	copies := arrayCopy{r: r, src: v.arr()}
 	for i := range v.arr().items {
 		if i&1023 == 1023 {
 			r.poll()
@@ -177,10 +177,7 @@ func basic(r *run, name string, a arguments) Value {
 		p := &v.arr().items[i]
 		elem := p.Key
 		if name != "array_keys" {
-			elem = p.Value.copyMember()
-			if elem.kind == kindRef {
-				dst.id = r.vm.id
-			}
+			elem = copies.putMember(dst, p.Value)
 		}
 		dst.items[i] = Pair{Int(int64(i)), elem}
 	}

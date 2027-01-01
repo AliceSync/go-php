@@ -96,6 +96,7 @@ func TestReassignPackedResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, p := range []*Program{prog, loaded} {
+			const live = `function rows(&$x){foreach($x as &$v)yield $v;}$g=rows($a);$g->current();`
 			for _, test := range []struct{ save, read string }{
 				{"", ""},
 				{`$snapshot=$a;`, `return $snapshot[1];`},
@@ -103,7 +104,7 @@ func TestReassignPackedResults(t *testing.T) {
 				{`$copy=fn()=>$a[1];`, `return $copy();`},
 				{`$box=[$a];`, `return $box[0][1];`},
 				{`function rows($x){foreach($x as $v)yield $v;}$g=rows($a);$g->current();`, `$g->next();return $g->current();`},
-				{`function rows(&$x){foreach($x as &$v)yield $v;}$g=rows($a);$g->current();`, `$g->next();return $g->current();`},
+				{live, `$g->next();return $g->current();`},
 			} {
 				vm := New()
 				run := func(seed int64) *array {
@@ -144,6 +145,11 @@ func TestReassignPackedResults(t *testing.T) {
 					}
 					val, err := vm.Eval(ctx, test.read)
 					want := int64(201)
+					// A reference generator follows the source cell. Replacing
+					// the table restarts it at the first element of the new one.
+					if test.save == live {
+						want = 500
+					}
 					if op == update {
 						want++
 					}

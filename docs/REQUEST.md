@@ -48,7 +48,7 @@ func apply(ctx context.Context, vm *php.VM, p *php.Program) (php.Value, error) {
 - `Timeout` 从创建请求起算，覆盖调用之间的等待和池排队。调用上下文和 VM 限时可以进一步缩短期限。只要仍携带请求值，`context.WithoutCancel` 也不会解除请求本身的限制。宿主回调应响应传入上下文。独立调用 `Compile`、执行前转换输入和池的 `read` 不消耗解释器步数。回调内部的数据转换和 [`c.Charge`](OPERATIONS.md#host) 计入执行预算。
 - `req.Stats()` 可并发读取已结束执行的总次数、步数、累计分配字节、输出字节和最大调用深度。异常退出也计入。`vm.LastStats()` 和 `pool.Report.Stats` 只记录单次执行。重置 VM 不清除请求累计值。
 - `Run`、`RunFile`、[`RunSession`、`RunFileSession`](SESSION.md)、`Eval`、`Call`、`Next`、`ThrowInto` 和 `CloseGenerator` 等每次顶层执行各计一次。`MapInts` 整批计一次。若需要关闭生成器，给清理调用预留时间、资源和执行次数。请求取消或强制停止不能保证脚本清理代码得到执行。
-- 同一请求只允许一个 VM 正在执行，并发占用返回 `php.ErrRequestBusy`。已用尽执行次数或步数时，在进入 VM 前返回匹配 `php.LimitExecutions` 或 `php.LimitSteps` 的[限额错误](OPERATIONS.md#errors)。请求已关闭时检查 `context.Canceled` 或 `context.DeadlineExceeded`。拒绝进入时不会增加次数、触发异常观察器或覆盖 VM 的上次记录。内存和输出上限在实际分配和输出时检查。
+- 同一请求只允许一个 VM 正在执行，并发占用返回 `php.ErrRequestBusy`。已用尽执行次数或步数时，在进入 VM 前返回匹配 `php.LimitExecutions` 或 `php.LimitSteps` 的[限额错误](OPERATIONS.md#errors)。请求已关闭时检查 `context.Canceled` 或 `context.DeadlineExceeded`。拒绝进入时不会增加次数、触发异常观察器或覆盖 VM 的上次记录。内存和输出上限按逻辑计费检查。使用 `WithFS` 时，[文件大小预检](OPERATIONS.md#fs-limits)也可能拒绝本次分配。
 - 请求通过显式传入的上下文关联。另传 `context.Background()` 将开始独立计量。Go 宿主负责把请求上下文传给整条调用链。需要并发扇出时，分别设置预算并限制并发数。
 
 ## 向指定执行投递错误

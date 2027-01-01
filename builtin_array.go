@@ -20,10 +20,13 @@ func arrayArg(a arguments, i int) *array {
 
 // Copy a container member without losing a PHP reference or sharing
 // mutable children across subsequent by-value writes.
-func (r *run) memberCopy(dst *array, v Value) Value {
-	v = v.copyMember()
+func (c *arrayCopy) putMember(dst *array, v Value) Value {
+	if v.kind != kindRef {
+		return v.share()
+	}
+	v = c.reference(v)
 	if v.kind == kindRef {
-		dst.id = r.vm.id
+		dst.id = c.r.vm.id
 	}
 	return v
 }
@@ -46,6 +49,7 @@ func arrayBuiltin(r *run, name string, a arguments) Value {
 		arity(name, a, 1, 1)
 	}
 	src := arrayArg(a, 0)
+	copies := arrayCopy{r: r, inputs: a.values}
 	rows := src.items
 	n := len(rows)
 	switch name {
@@ -66,15 +70,15 @@ func arrayBuiltin(r *run, name string, a arguments) Value {
 		lo, hi := substringRange(n, offset, length)
 		keep := len(a.values) > 3 && r.boolArg(a, 3)
 		if src.packed() && (!keep || lo == 0) && !r.vm.noFast {
-			return r.listRange(rows[lo:hi], false, a.privateResult)
+			return copies.listRange(rows[lo:hi], false, a.privateResult)
 		}
-		return r.arrayRange(rows[lo:hi], keep, false)
+		return copies.arrayRange(rows[lo:hi], keep, false)
 	case "array_reverse":
 		keep := len(a.values) > 1 && r.boolArg(a, 1)
 		if !keep && src.packed() && !r.vm.noFast {
-			return r.listRange(rows, true, a.privateResult)
+			return copies.listRange(rows, true, a.privateResult)
 		}
-		return r.arrayRange(rows, keep, true)
+		return copies.arrayRange(rows, keep, true)
 	case "array_column":
 		return r.column(rows, a)
 	case "array_chunk":
@@ -92,9 +96,9 @@ func arrayBuiltin(r *run, name string, a arguments) Value {
 			part := rows[i*size : min(n, (i+1)*size)]
 			var chunk Value
 			if keep {
-				chunk = r.arrayRange(part, true, false)
+				chunk = copies.arrayRange(part, true, false)
 			} else {
-				chunk = r.listRange(part, false, false)
+				chunk = copies.listRange(part, false, false)
 			}
 			out.arr().items[i] = Pair{Int(int64(i)), chunk}
 		}
@@ -102,7 +106,16 @@ func arrayBuiltin(r *run, name string, a arguments) Value {
 	case "array_sum":
 		return r.arraySum(rows)
 	case "array_unique":
-		return r.unique(rows, r.intArg(a, 1, 2))
+		flag := r.intArg(a, 1, 2)
+		if n < 2 {
+			return a.values[0].share()
+		}
+		out := copies.unique(rows, flag)
+		if flag != 2 {
+			// These modes remove duplicates from a key-preserving copy.
+			out.arr().keepKeyHistory(src)
+		}
+		return out
 	}
 	var values []Pair
 	if name == "array_combine" {
@@ -120,9 +133,12 @@ func arrayBuiltin(r *run, name string, a arguments) Value {
 		v := p.Key
 		if name == "array_combine" {
 			if k.kind != KindInt && k.kind != KindString {
+				if k.kind == KindObject {
+					copies.invalidate()
+				}
 				k = String(r.text(k))
 			}
-			v = r.memberCopy(dst, values[i].Value)
+			v = copies.putMember(dst, values[i].Value)
 		} else if k.kind != KindInt && k.kind != KindString {
 			r.diagnose(DiagnosticInvalidArrayValue)
 			continue
@@ -135,7 +151,8 @@ func arrayBuiltin(r *run, name string, a arguments) Value {
 
 // A packed result has known final offsets. No intermediate hash lookups,
 // capacity checks or key normalization are necessary.
-func (r *run) listRange(rows []Pair, reverse, private bool) Value {
+func (copies *arrayCopy) listRange(rows []Pair, reverse, private bool) Value {
+	r := copies.r
 	n := len(rows)
 	r.entries(n)
 	r.step(int64(n))
@@ -151,13 +168,14 @@ func (r *run) listRange(rows []Pair, reverse, private bool) Value {
 		if reverse {
 			j = n - 1 - i
 		}
-		dst.items[i] = Pair{Int(int64(i)), r.memberCopy(dst, rows[j].Value)}
+		dst.items[i] = Pair{Int(int64(i)), copies.putMember(dst, rows[j].Value)}
 	}
 	return out
 }
 
 // Integer keys are renumbered independently of intervening string keys.
-func (r *run) arrayRange(rows []Pair, keep, reverse bool) Value {
+func (copies *arrayCopy) arrayRange(rows []Pair, keep, reverse bool) Value {
+	r := copies.r
 	n := len(rows)
 	r.entries(n)
 	r.step(int64(n))
@@ -172,7 +190,7 @@ func (r *run) arrayRange(rows []Pair, keep, reverse bool) Value {
 			j = n - i - 1
 		}
 		p := &rows[j]
-		v := r.memberCopy(dst, p.Value)
+		v := copies.putMember(dst, p.Value)
 		if !keep && p.Key.kind == KindInt {
 			dst.append(v)
 		} else {
@@ -181,7 +199,24 @@ func (r *run) arrayRange(rows []Pair, keep, reverse bool) Value {
 	}
 	return out
 }
+
+func (r *run) mergeKeepsKeys(a *array) bool {
+	if a.packedStorage() || !a.hasInt {
+		return true
+	}
+	// A mixed table with only string keys can retain a historical
+	// integer append cursor even after all its integer keys were removed.
+	for _, p := range a.items {
+		r.step(1)
+		if p.Key.kind == KindInt {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *run) mergeArrays(a arguments) Value {
+	copies := arrayCopy{r: r, inputs: a.values}
 	size := 0
 	for i := range a.values {
 		src := arrayArg(a, i)
@@ -201,13 +236,33 @@ func (r *run) mergeArrays(a arguments) Value {
 		}
 	}
 	r.entries(size)
+	// Only the two-argument form with an empty operand can reuse
+	// the other table. Keep its append cursor and defer separation.
+	if len(a.values) == 2 && (a.values[0].Len() == 0 || a.values[1].Len() == 0) {
+		v := a.values[0]
+		if v.Len() == 0 {
+			v = a.values[1]
+		}
+		if r.mergeKeepsKeys(v.arr()) {
+			r.step(int64(size) + 2)
+			if !v.arr().packed() {
+				for i, p := range v.arr().items {
+					if i&1023 == 1023 {
+						r.poll()
+					}
+					r.stringWork(p.Key)
+				}
+			}
+			return v.share()
+		}
+	}
 	out := makeArray(size)
 	dst := out.arr()
 	for _, input := range a.values {
 		r.step(1)
 		for _, p := range input.arr().items {
 			r.step(1)
-			v := r.memberCopy(dst, p.Value)
+			v := copies.putMember(dst, p.Value)
 			if p.Key.kind == KindInt {
 				if !fixed {
 					r.newEntry(dst)
@@ -461,14 +516,18 @@ func (r *run) arraySum(rows []Pair) Value {
 }
 
 func (r *run) arraySet(a arguments, intersect bool) Value {
+	copies := arrayCopy{r: r, inputs: a.values}
 	if len(a.values) == 0 {
 		fail("ArgumentCountError", "expected at least one array")
 	}
 	for i := range a.values {
 		arrayArg(a, i)
 	}
-	if len(a.values) == 1 {
-		return a.values[0].share()
+	if len(a.values) == 1 && intersect {
+		v := a.values[0]
+		r.entries(v.Len())
+		r.step(int64(v.Len()))
+		return Value{kind: KindArray, data: v.arr().clone(r)}
 	}
 	// Record the last consecutive array containing a string. Duplicates in
 	// one array never count for a subsequent array.
@@ -487,22 +546,33 @@ func (r *run) arraySet(a arguments, intersect bool) Value {
 			}
 		}
 	}
+	if !intersect && len(seen) == 0 {
+		return a.values[0].share()
+	}
 	rows := a.values[0].arr().items
 	r.entries(len(rows))
 	out := makeArray(len(rows))
 	for _, p := range rows {
 		r.step(1)
-		s := r.text(p.Value.read())
+		v := p.Value.read()
+		if v.kind == KindObject {
+			copies.invalidate()
+		}
+		s := r.text(v)
 		r.byteWork(len(s))
 		found := seen[s]
 		if intersect && found == len(a.values)-1 || !intersect && found == 0 {
-			out.arr().insert(mustKey(p.Key), p.Key, r.memberCopy(out.arr(), p.Value))
+			out.arr().insert(mustKey(p.Key), p.Key, copies.putMember(out.arr(), p.Value))
 		}
+	}
+	if intersect {
+		out.arr().keepKeyHistory(a.values[0].arr())
 	}
 	return out
 }
 
-func (r *run) unique(rows []Pair, flag int64) Value {
+func (copies *arrayCopy) unique(rows []Pair, flag int64) Value {
+	r := copies.r
 	n := len(rows)
 	r.entries(n)
 	out := makeArray(n)
@@ -513,7 +583,11 @@ func (r *run) unique(rows []Pair, flag int64) Value {
 		seen := make(map[string]struct{}, n)
 		for _, p := range rows {
 			r.step(1)
-			s := r.text(p.Value.read())
+			v := p.Value.read()
+			if v.kind == KindObject {
+				copies.invalidate()
+			}
+			s := r.text(v)
 			r.byteWork(len(s))
 			if mode == 5 {
 				s, _, _ = strings.Cut(s, "\x00")
@@ -524,7 +598,7 @@ func (r *run) unique(rows []Pair, flag int64) Value {
 				continue
 			}
 			seen[s] = struct{}{}
-			dst.insert(mustKey(p.Key), p.Key, r.memberCopy(dst, p.Value))
+			dst.insert(mustKey(p.Key), p.Key, copies.putMember(dst, p.Value))
 		}
 		return out
 	}
@@ -544,7 +618,7 @@ func (r *run) unique(rows []Pair, flag int64) Value {
 			if !math.IsNaN(x) {
 				seen[x] = struct{}{}
 			}
-			dst.insert(mustKey(p.Key), p.Key, r.memberCopy(dst, p.Value))
+			dst.insert(mustKey(p.Key), p.Key, copies.putMember(dst, p.Value))
 		}
 		return out
 	}
@@ -578,7 +652,7 @@ func (r *run) unique(rows []Pair, flag int64) Value {
 	for i, p := range rows {
 		r.step(1)
 		if !duplicate[i] {
-			dst.insert(mustKey(p.Key), p.Key, r.memberCopy(dst, p.Value))
+			dst.insert(mustKey(p.Key), p.Key, copies.putMember(dst, p.Value))
 		}
 	}
 	return out

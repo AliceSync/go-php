@@ -3,6 +3,7 @@ package php
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"reflect"
 	"slices"
 	"sort"
@@ -75,12 +76,18 @@ func (v Value) read() Value {
 }
 func (v *Value) target() *Value {
 	if v.kind == kindRef {
-		if v.n != 0 {
-			return &v.data.(*bindingCell).value
-		}
-		return v.data.(*Value)
+		return v.refTarget()
 	}
 	return v
+}
+
+// When the kind is known, the target never aliases a temporary copy
+// of the Value itself. Keep those copies off the heap during scans.
+func (v Value) refTarget() *Value {
+	if v.n != 0 {
+		return &v.data.(*bindingCell).value
+	}
+	return v.data.(*Value)
 }
 func reference(v *Value) Value {
 	if v.kind != kindRef {
@@ -125,16 +132,6 @@ func (v Value) promote() Value {
 	}
 	return v
 }
-func (v Value) copyMember() Value {
-	if v.kind == kindRef && v.n != 0 {
-		c := v.data.(*bindingCell)
-		if c.bindings == 0 && !c.escaped {
-			return c.value.share()
-		}
-		return v.promote()
-	}
-	return v.share()
-}
 
 // Packed arrays use their slice offsets directly. Tiny non-packed arrays
 // (often records) can be searched in place. Promote larger ones to a hash
@@ -150,9 +147,11 @@ type intIndex [128]uint8
 // deletion history out of their headers. They have different lifetimes:
 // rebuilding the key index must preserve a live reference cursor.
 type arrayExtras struct {
-	index map[key]int
-	dense *intIndex
-	order *iterationOrder
+	index       map[key]int
+	dense       *intIndex
+	order       *iterationOrder
+	packedWidth uint64 // retained PHP capacity after a smaller explicit tail
+	traversal   *byte  // shared by write-time separations of a reference iteration
 }
 type array struct {
 	id     *owner
@@ -167,14 +166,17 @@ type array struct {
 	origin arrayOrigin
 }
 
-// A clone always starts unmarked. Origin is only an eligibility hint.
-// In particular, a read still permanently disables scratch reuse.
+// Host and scratch eligibility never survive a clone. The distinction
+// between PHP's packed and mixed storage can survive a return to list
+// keys, and changes when array_values and array_merge copy references.
 type arrayOrigin uint8
 
 const (
 	ordinaryArray arrayOrigin = iota
 	hostArray                 // Go constructors already shared every child
 	packedScratch             // private sort result or indexed copy at the top level
+	mixedArray                // key-preserving sort or removed mixed keys
+	iteratorArgs              // unpacked Traversable yields have no writable offsets
 )
 
 // A reference traversal has a live cursor, even across nested loops or
@@ -197,6 +199,51 @@ func (a *array) history() *iterationOrder {
 	}
 	return a.extra.order
 }
+
+// A reference iterator follows its source cell, even if the variable is
+// later unset or rebound. A plain assignment starts a different array at
+// offset zero. Copy on write preserves the traversal and insertion numbers.
+// Use an independent identity so no array retains its predecessor or frame.
+type referenceIteration struct {
+	cell      *Value
+	traversal *byte
+}
+
+func (a *array) startTraversal(r *run) *byte {
+	if a.extra == nil || a.extra.traversal == nil {
+		r.alloc(64)
+		a.extras().traversal = new(byte)
+	}
+	a.id, a.byRef = r.vm.id, true
+	return a.extra.traversal
+}
+
+func (it *referenceIteration) current(r *run, cursor *int64) *array {
+	if it.cell.kind != KindArray {
+		return nil
+	}
+	a := it.cell.arr()
+	if a.extra == nil || a.extra.traversal != it.traversal {
+		a = r.writable(it.cell)
+		it.traversal = a.startTraversal(r)
+		*cursor = 0
+	}
+	return a
+}
+
+func (a *array) continueTraversal(r *run, b *array) {
+	if a.extra == nil || a.extra.traversal == nil {
+		return
+	}
+	r.alloc(48)
+	b.id, b.byRef = r.vm.id, true
+	b.extras().traversal = a.extra.traversal
+	if o := a.history(); o != nil {
+		r.allocItems(len(o.ids), 8, 32)
+		b.extra.order = &iterationOrder{ids: slices.Clone(o.ids), next: o.next}
+	}
+}
+
 func (a *array) startOrder(r *run) {
 	n := len(a.items)
 	r.alloc(32 + 8*n)
@@ -234,6 +281,10 @@ func (a *array) refOffset(cursor *int64) int {
 func (a *array) mayHaveRefs() bool { return a.id != nil && a.shape.Load() == 0 }
 
 func (a *array) packed() bool { return !a.small && !a.indexed() }
+
+// packed reports the current key sequence, as required by array_is_list.
+// A PHP hash table can still have exactly that sequence.
+func (a *array) packedStorage() bool { return a.packed() && a.origin != mixedArray }
 
 func (a *array) indexed() bool {
 	return a.extra != nil && (a.extra.index != nil || a.extra.dense != nil)
@@ -389,6 +440,7 @@ func (a *array) truncatePacked(integers bool) {
 	}
 	a.items = a.items[:0]
 	a.origin = ordinaryArray
+	a.extra = nil
 	a.next = 0
 	a.hasInt = false
 }
@@ -477,7 +529,7 @@ func (a *array) reindex() {
 		return
 	}
 	if a.extra != nil {
-		if a.extra.order == nil {
+		if a.extra.order == nil && a.extra.packedWidth == 0 && a.extra.traversal == nil {
 			a.extra = nil
 		} else {
 			a.extra.index, a.extra.dense = nil, nil
@@ -487,21 +539,41 @@ func (a *array) reindex() {
 
 // A sort immediately invalidates the offset index. Copy the entries and
 // preserve child snapshots, but build the index only after the final order.
-func (a *array) copyItems() *array {
+func (a *array) copyItems(c *arrayCopy) *array {
 	b := makeArray(len(a.items)).arr()
 	b.items = b.items[:len(a.items)]
-	b.id, b.small, b.next, b.hasInt = a.id, a.small, a.next, a.hasInt
+	b.id, b.small = a.id, a.small
+	b.keepKeyHistory(a)
 	copy(b.items, a.items)
 	if a.origin != hostArray {
 		for i := range b.items {
-			b.items[i].Value = b.items[i].Value.copyMember()
+			v := b.items[i].Value
+			if v.kind != kindRef {
+				v.share()
+				continue
+			}
+			// A self-reference must keep pointing to the old table.
+			if p := v.refTarget(); p.kind == KindArray && p.arr() == a {
+				b.items[i].Value = v.promote()
+			} else {
+				b.items[i].Value = c.reference(v)
+			}
 		}
 	}
 	return b
 }
 
-func (a *array) clone() *array {
-	b := a.copyItems()
+func (a *array) keepKeyHistory(src *array) {
+	a.next, a.hasInt = src.next, src.hasInt
+	if src.origin == mixedArray {
+		a.origin = mixedArray
+	} else if src.extra != nil && src.extra.packedWidth != 0 {
+		a.extras().packedWidth = src.extra.packedWidth
+	}
+}
+
+func (a *array) clone(r *run) *array {
+	b := a.copyItems(&arrayCopy{r: r, src: a})
 	if a.indexed() {
 		b.reindex()
 	}
@@ -534,7 +606,10 @@ func (a *array) insertKey(k key, source, v Value) {
 
 // Account for a newly inserted integer key, including when the first is
 // negative or MaxInt64 itself has been used.
-func (a *array) trackInt(i int64) {
+func (a *array) trackInt(pos int, i int64) {
+	if a.origin != mixedArray && (i != int64(pos) || i < a.next || !a.packed()) {
+		a.trackSparseKey(pos, i)
+	}
 	if i >= a.next || !a.hasInt {
 		a.hasInt = true
 		a.next = i
@@ -544,12 +619,43 @@ func (a *array) trackInt(i int64) {
 	}
 }
 
+// A packed PHP table starts at eight slots. A sparse insert can grow
+// it by one power of two when over half full. Inserting into the middle
+// of existing offsets, or leaving a wider gap, needs mixed storage.
+func (a *array) trackSparseKey(pos int, i int64) {
+	if i < 0 || pos > 0 && (a.items[pos-1].Key.kind != KindInt || i < a.items[pos-1].Key.n) {
+		a.origin = mixedArray
+		return
+	}
+	width := uint64(8)
+	if a.next > 8 {
+		width = uint64(1) << bits.Len64(uint64(a.next-1))
+	}
+	if a.extra != nil {
+		width = max(width, a.extra.packedWidth)
+	}
+	if uint64(i) >= width && (uint64(i)-width >= width || uint64(pos) <= width/2) {
+		a.origin = mixedArray
+		return
+	}
+	// Unset alone keeps the append cursor. Explicitly restoring an
+	// earlier tail in packed storage sets it to the new offset plus one.
+	if i < a.next {
+		if width > 8 && uint64(i) < width/2 {
+			a.extras().packedWidth = width
+		}
+		a.next = i
+	}
+}
+
 // insert appends a missing key. normalized must equal k.value(). Passing
 // an existing string Value avoids a second interface box on indexed writes.
 func (a *array) insert(k key, normalized, v Value) {
 	n := len(a.items)
 	if !k.text {
-		a.trackInt(k.i)
+		a.trackInt(n, k.i)
+	} else {
+		a.origin = mixedArray
 	}
 	a.addOrdinal()
 	a.appendPair(normalized, v)
@@ -587,6 +693,11 @@ func (a *array) append(v Value) {
 }
 func (a *array) remove(k key) {
 	if i, ok := a.find(k); ok {
+		// Removing a string key can restore list order without
+		// restoring packed PHP storage.
+		if k.text {
+			a.origin = mixedArray
+		}
 		if o := a.history(); o != nil {
 			o.ids = slices.Delete(o.ids, i, i+1)
 		}

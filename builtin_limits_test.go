@@ -92,6 +92,8 @@ func TestBuiltinDiagnostics(t *testing.T) {
 		{`trim('abc','z..a');`, php.DiagnosticWarning, php.DiagnosticTrimRange},
 		{`array_flip([false]);`, php.DiagnosticWarning, php.DiagnosticInvalidArrayValue},
 		{`array_map(function(&$n){return $n;},[1]);`, php.DiagnosticWarning, php.DiagnosticByReference},
+		{`$g=static function(){yield 1;};$f=static function(&$x){$x++;};$f(...$g());`, php.DiagnosticWarning, php.DiagnosticByReference},
+		{`$g=static function(){yield 'array'=>[2,1];};sort(...$g());`, php.DiagnosticWarning, php.DiagnosticByReference},
 		{`intdiv(2.9,1);`, php.DiagnosticNotice, php.DiagnosticLossyConversion},
 		{`strlen(null);`, php.DiagnosticNotice, php.DiagnosticDeprecatedNull},
 		{`sprintf('%.80f',1.2);`, php.DiagnosticNotice, php.DiagnosticFormatPrecision},

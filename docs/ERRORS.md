@@ -143,7 +143,7 @@ case err != nil:
 }
 ```
 
-详见[限额类别与计量口径](OPERATIONS.md#errors)。
+`WithFS` 因执行额度拒绝动态文件时，即使 `Stat` 已报告大小、尚未读取正文，也能匹配 `php.LimitSteps` 或 `php.LimitMemory` 并取得 `*php.LimitError`。固定的单文件、会话源码量和文件数上限继续用 `php.ErrLimit` 判断。详见[动态文件计费](OPERATIONS.md#fs-limits)。
 
 ## 宿主错误链
 

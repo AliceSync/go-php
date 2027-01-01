@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"strings"
 )
 
@@ -51,12 +52,16 @@ func (s *moduleFS) compile(r *run, name string) *Program {
 	r.step(1)
 	r.alloc(256 + len(name))
 	budget := min(int64(maxSource), int64(maxSessionSource-s.bytes), r.memory/8, r.steps)
-	var consumed int
-	src, found, err := readModule(r.context(), s.fsys, name, budget, &consumed)
+	var usage moduleRead
+	src, found, err := readModule(r.context(), s.fsys, name, budget, &usage)
 	r.poll()
-	// A failed read or close is catchable, so charge its bytes as well.
-	r.step(int64(consumed))
-	r.alloc(8 * consumed)
+	if denied := r.chargeModule(budget, usage); denied != nil {
+		if err == ErrLimit {
+			panic(denied)
+		}
+		// Keep simultaneous read and close failures visible to the host.
+		err = errors.Join(denied.Cause, err)
+	}
 	if err != nil {
 		if err == ErrLimit {
 			limit("virtual module source budget exceeded")
@@ -87,13 +92,40 @@ func (s *moduleFS) compile(r *run, name string) *Program {
 	return p
 }
 
+type moduleRead struct {
+	bytes    int   // actual bytes read, including a possible lookahead byte
+	rejected int64 // size reported by Stat when the body was not read
+}
+
+// Stat can refuse a file without reading it. Report the first budget
+// that blocked the read, but only bill bytes actually read, even on error.
+// An exhausted step budget always consumes its remainder. On equal
+// byte budgets check steps first, as in the normal charge order.
+func (r *run) chargeModule(budget int64, u moduleRead) *Error {
+	size := max(u.rejected, int64(u.bytes))
+	if size > budget && budget == r.steps {
+		r.steps = 0
+		return r.budgetError(LimitSteps, budget, size)
+	}
+	r.step(int64(u.bytes))
+	if size > budget && budget == r.memory/8 {
+		want := int64(math.MaxInt64)
+		if size <= math.MaxInt64/8 {
+			want = size * 8
+		}
+		return r.budgetError(LimitMemory, r.memory, want)
+	}
+	r.alloc(8 * u.bytes)
+	return nil
+}
+
 type contextOpener interface {
 	OpenContext(context.Context, string) (fs.File, error)
 }
 
 // Only absence at open time allows a relative lookup or an include miss.
 // A partial read, failed close, or policy denial must never execute source.
-func readModule(ctx context.Context, fsys fs.FS, name string, budget int64, consumed *int) (src string, found bool, err error) {
+func readModule(ctx context.Context, fsys fs.FS, name string, budget int64, usage *moduleRead) (src string, found bool, err error) {
 	defer func() {
 		if cause := recover(); cause != nil {
 			src, found, err = "", false, hostPanic("HostError", "virtual filesystem panic", cause)
@@ -131,13 +163,16 @@ func readModule(ctx context.Context, fsys fs.FS, name string, budget int64, cons
 	if !info.Mode().IsRegular() {
 		return "", false, fs.ErrInvalid
 	}
-	if info.Size() > budget {
+	if size := info.Size(); size > budget {
+		if usage != nil {
+			usage.rejected = size
+		}
 		return "", false, ErrLimit
 	}
 	// The reported size may be stale. Always enforce a streaming limit.
 	b, err := io.ReadAll(io.LimitReader(moduleReader{ctx, f}, budget+1))
-	if consumed != nil {
-		*consumed = len(b)
+	if usage != nil {
+		usage.bytes = len(b)
 	}
 	if err != nil {
 		return "", false, err
