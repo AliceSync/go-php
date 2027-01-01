@@ -150,6 +150,10 @@ func (r *run) enumCall(c *class, name string, a arguments, f *frame) Value {
 	s := r.ensureEnum(c)
 	if name == "cases" {
 		arity(name, a, 0, 0)
+		// Initialization may have run under a wider limit.
+		if n := len(s.cases); n > r.vm.limits.MaxArray {
+			r.arrayLimit("array size exceeded", 0, int64(n))
+		}
 		if s.ordered.IsNull() {
 			list := makeArray(len(s.cases))
 			for i := range s.cases {

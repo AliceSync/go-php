@@ -64,7 +64,7 @@ func roundTrip(ctx context.Context, vm *php.VM, cause error) (*php.Error, error)
 
 `func(ctx context.Context, event php.ErrorEvent)` 可从 `ctx` 提取请求标识。`event.Caught` 为真表示处理器已匹配，`event.Error` 保存当时的快照。重抛可能产生多条事件。被 `finally` 的返回值覆盖且没进入 `catch` 的异常没有事件。`vm.Eval` 的入口语法错误会报告最终失败，独立 `php.Compile` 的错误由调用方直接处理。普通警告由[诊断配置](DIAGNOSTICS.md)单独处理。升级为异常后适用同一捕获规则。错误观察器不接收池排队错误和执行前的预算拒绝。
 
-观察器应立即返回，不重入 VM 或池，不保存上下文。多个池槽位可同时调用它。捕获事件的快照会消耗分配预算，观察器 panic 会以 `php.ErrAborted` 停止执行并保留原错误。不开启观察器时，只为最后一次捕获或最终失败保留诊断快照。
+观察器应立即返回，不重入 VM 或池，不保存上下文。多个池槽位可同时调用它。捕获事件的快照会消耗分配预算，观察器 panic 会停止执行并保留原错误，返回的错误同时匹配 `php.ErrHostPanic` 和 `php.ErrAborted`。不开启观察器时，只为最后一次捕获或最终失败保留诊断快照。
 
 ## 捕获范围和强制停止
 
@@ -78,8 +78,12 @@ func roundTrip(ctx context.Context, vm *php.VM, cause error) (*php.Error, error)
 | 通过上述接口传入 `php.Throw(kind, message, code, cause)` | 抛出指定内建异常，消息和整数代码对脚本可见 | `errors.Is(err, php.ErrorKind(kind))`，原始 `cause` 保留 |
 | `include` 或 `require` 运行时编译失败 | 语法错误抛出 `ParseError`，继承 `CompileError` 和 `Error` | `errors.Is(err, php.ErrorKind("ParseError"))` |
 | `include`、`include_once` 找不到文件 | 返回 `false`。同一情形下 `require` 和 `require_once` 抛出 `Error` | 缺失与权限、读写错误分开处理 |
-| `php.Abort(cause)` 或宿主回调、文件系统、输出对象发生 panic | 强制停止，跳过 PHP 的 `catch` 和 `finally` | `errors.Is(err, php.ErrAborted)`。`Abort(nil)` 也会停止 |
+| `php.Abort(cause)` | 强制停止，跳过 PHP 的 `catch` 和 `finally` | `errors.Is(err, php.ErrAborted)`。`Abort(nil)` 也会停止 |
+| 宿主回调、文件系统、输出对象发生 panic | 强制停止 | 同时匹配 `php.ErrHostPanic` 和 `php.ErrAborted` |
+| 宿主错误链存在循环或超过检查上限 | 强制停止 | 同时匹配 `php.ErrInvalidHostError` 和 `php.ErrAborted` |
 | 取消、超时、资源超限、解释器内部故障 | 强制停止 | `context.Canceled`、`context.DeadlineExceeded`、`php.ErrLimit` 或 `InternalError` |
+
+[池](WEB.md#pool)的 `Bind`、`read` 和 [`Probe.Check`](DEPLOY.md) 在 PHP 执行之外运行。发生 panic 时检查相应 Go 接口返回的 `error`，同样匹配 `php.ErrHostPanic` 和 `php.ErrAborted`。
 
 普通异常在函数和生成器中均可捕获。`finally` 抛出的新异常会替换待传播的异常，原异常保留在 `getPrevious()` 链中。Go 调用 `Compile`、`CompileFile` 或 `Eval` 时，入口源码的语法错误发生在执行之前，脚本无法捕获。
 
@@ -119,9 +123,17 @@ Go 端可使用 [`errors.Is` 和 `errors.As`](https://pkg.go.dev/errors) 区分�
 
 ```go
 var pe *php.Error
+var limit *php.LimitError
 switch {
-case errors.Is(err, php.ErrAborted), errors.Is(err, php.ErrLimit):
-    // 宿主停止本次请求
+case errors.Is(err, php.ErrHostPanic):
+    // 宿主 panic
+case errors.Is(err, php.ErrAborted):
+    // 其他强制停止
+case errors.As(err, &limit):
+    fmt.Printf("kind=%s limit=%d used=%d requested=%d request=%t\n",
+        string(limit.Kind), limit.Limit, limit.Used, limit.Requested, limit.Request)
+case errors.Is(err, php.ErrLimit):
+    // 没有结构化明细的固定上限
 case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
     // 取消或超时
 case errors.As(err, &pe):
@@ -131,6 +143,14 @@ case err != nil:
 }
 ```
 
+详见[限额类别与计量口径](OPERATIONS.md#errors)。
+
+## 宿主错误链
+
+解释器、池回调、`CompileFS`、`CompileProject` 和 `Disassemble` 对宿主错误链的遍历上限是 256 层、1,024 个节点。循环或超限时返回匹配 `php.ErrInvalidHostError` 和 `php.ErrAborted` 的错误。VM 在分类时遇到宿主 `Unwrap`、`Is` 或 `As` 抛出 panic，会按宿主 panic 停止。panic 携带的错误在 Go 查询时才展开，无法安全展开的原因以 `php.ErrInvalidHostError` 代替。
+
+用 `errors.Is` 和 `errors.As` 查询原因。含自定义匹配或包装方法的错误可能使用代理，不能依赖 `Cause == 原错误` 或逐层 `errors.Unwrap`。返回 Go 后查询时，某个自定义匹配方法发生 panic 只视为该节点未匹配，仍检查其余节点。宿主方法需要及时返回，且应能安全地被并发查询。[VM 测试](../host_boundary_test.go) · [池测试](../pool/boundary_test.go)
+
 ## 诊断边界
 
 - `errors.As(err, &pe)` 需要先声明 `var pe *php.Error`。`pe.Catchable()` 描述该错误在执行期间能否被 PHP 捕获。仅看 `Kind` 无法区分普通 `HostError` 与回调 panic。
@@ -138,5 +158,5 @@ case err != nil:
 - [PHP Throwable 接口](https://www.php.net/manual/en/class.throwable.php)在本项目中支持 `getMessage()`、`getCode()`、`getFile()`、`getLine()`、`getPrevious()`、`getTrace()`、`getTraceAsString()` 和 `__toString()`。显式创建的异常记录构造位置，重抛保留该位置。Go 的 `File`、`Line` 与之对应，`Column` 通常仅在语法错误时有值。
 - 调用栈最多记录 32 个 PHP 调用点，省略实参、接收对象和 Go 栈。Go 的 `Trace` 元素包含 `File`、`Line`、`Function`、`Class` 和 `Type`。传给 Go 的错误快照最多保留 64 层 `Previous`，不携带 VM 对象句柄。
 - 默认字符串形式按顺序列出前序异常、公开消息、脚本位置和 PHP 调用栈，不拼接 Go 的 `Cause`。实现 `__toString()` 的子类可调用 `parent::__toString()`。转换和拼接也消耗内存与步数。传给外部用户前仍要过滤脚本路径和业务数据。
-- 快照会复制调用栈及前序异常。原始 Go `Cause` 仍按引用保留，要求宿主避免并发修改。默认 JSON 编码跳过 `Cause`、`ErrorEvent.Error` 和 `pool.Report.LastError`。消息、路径和栈仍可能含敏感数据，只记录经过筛选的字段。
+- 快照会复制调用栈及前序异常。错误链中的原始 Go 错误仍按引用保留，要求宿主避免并发修改。默认 JSON 编码跳过 `Cause`、`ErrorEvent.Error` 和 `pool.Report.LastError`。消息、路径和栈仍可能含敏感数据，只记录经过筛选的字段。
 - 强制停止不会回滚已写入的数据或外部操作。宿主资源用 Go 的 `defer` 释放，回调和文件系统配合上下文取消。

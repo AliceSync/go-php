@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+
+	"github.com/AliceSync/go-php/internal/hostfault"
 )
 
 // Project is an immutable class index and a set of optional link plans.
@@ -87,7 +89,7 @@ func CompileProject(ctx context.Context, fsys fs.FS) (*Project, error) {
 	left := int64(maxProjectSource)
 	err := walkProject(fsys, func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			return hostfault.Checked(err)
 		}
 		if err = contextStatus(ctx); err != nil {
 			return err
@@ -109,7 +111,7 @@ func CompileProject(ctx context.Context, fsys fs.FS) (*Project, error) {
 		}
 		src, found, err := readModule(ctx, fsys, name, min(left, int64(maxSource)), nil)
 		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
+			return fmt.Errorf("%s: %w", name, hostfault.Checked(err))
 		}
 		if !found {
 			return fmt.Errorf("%s: %w", name, fs.ErrNotExist)

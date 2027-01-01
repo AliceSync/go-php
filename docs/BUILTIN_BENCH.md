@@ -1,15 +1,15 @@
 # 内置函数与虚拟机池性能
 
-[源码与样本摘要](bench/source.sha256) · [原始数据](bench/builtins/) · [复测命令](BENCHMARKING.md) · [执行计划与回退](OPTIMIZER.md#builtin-plans) · [兼容范围](COMPATIBILITY.md)
+[计时源码与样本摘要](https://github.com/AliceSync/go-php/blob/bd60adfcc2f5e8970ade3f6d0c481085f2a4ac55/docs/bench/source.sha256) · [原始数据](bench/builtins/) · [复测命令](BENCHMARKING.md) · [执行计划与回退](OPTIMIZER.md#builtin-plans) · [兼容范围](COMPATIBILITY.md)
 
-报告收录 2,201 个计时样本、153 条 PHP 配置记录和 204 个 GC 采样点。在仓库根目录执行 `python3 -I scripts/report.py` 可校验数据并重新汇总。
+本报告的“当前”指提交 [`bd60adf`](https://github.com/AliceSync/go-php/commit/bd60adfcc2f5e8970ade3f6d0c481085f2a4ac55)。报告收录 2,201 个计时样本、153 条 PHP 配置记录和 204 个 GC 采样点。在仓库根目录执行 `python3 -I scripts/report.py` 可校验数据并重新汇总。
 
 ## 测试条件
 
 - Linux amd64，Intel Core Ultra 5 225H，允许使用逻辑 CPU 0 至 13，调频策略 `powersave`，未锁频。单工作者固定在 CPU 2。不同类型的核心、后台负载和温度都会影响结果。
-- Go 1.27.5，`GOAMD64=v1`、`CGO_ENABLED=0`，未启用实验 SIMD，计时用 `GOGC=100`。`planned` 和 `generic` 分别指当前源码开启、关闭可选优化，使用同一个 Go 可执行文件。基础指令和内置函数实现相同。
+- Go 1.27.5，`GOAMD64=v1`、`CGO_ENABLED=0`，未启用实验 SIMD，计时用 `GOGC=100`。`planned` 和 `generic` 分别指该版源码开启、关闭可选优化，使用同一个 Go 可执行文件。基础指令和内置函数实现相同。
 - PHP 8.5.4 CLI，禁用外部 ini。列名 CLI、OPcache、JIT 分别表示关闭 OPcache、开启 OPcache 并关闭 JIT、开启 OPcache 和 64 MiB tracing JIT。驱动检查版本、缓存和 JIT 的实际状态。工具来源见[摘要清单](bench/tools.txt)。
-- 旧版对照使用 [v0.1.0](https://github.com/AliceSync/go-php/commit/96bd628de90d20a777646c3963c7a8f20bdb2df0) 的本地源码。新函数只在当前源码与原生 PHP 上运行。两版共有的负载单独配对，轮换运行顺序。
+- 旧版对照使用 [v0.1.0](https://github.com/AliceSync/go-php/commit/96bd628de90d20a777646c3963c7a8f20bdb2df0) 的本地源码。新函数只在该版源码与原生 PHP 上运行。两版共有的负载单独配对，轮换运行顺序。
 - 11 个内置场景、六个业务函数和四项专项复测参与了调优。报告使用优化完成后重新采集的数据，衡量这些固定输入的表现。实际业务需用独立输入复测。
 
 <a id="builtins"></a>
@@ -135,7 +135,7 @@ P 同时为 `GOMAXPROCS`、工作者数和槽位数。P 大于 1 时允许系统
 
 ## 64 项配对回归
 
-比较当前源码与 v0.1.0 共同支持的 50 个脚本、4 项 Go 接入操作和 10 项请求及并发配置。单 P 固定 CPU 2，4 P 限于 CPU 0 至 3。每个负载做 6 轮，每轮两版相邻运行，各目标 185 ms。每轮用旧版耗时除以当前耗时，大于 1 表示当前较快。下表按配对中位数列出最低 4 项和最高 3 项。最后一段数字表示 P。
+比较该版源码与 v0.1.0 共同支持的 50 个脚本、4 项 Go 接入操作和 10 项请求及并发配置。单 P 固定 CPU 2，4 P 限于 CPU 0 至 3。每个负载做 6 轮，每轮两版相邻运行，各目标 185 ms。每轮用旧版耗时除以当前耗时，大于 1 表示当前较快。下表按配对中位数列出最低 4 项和最高 3 项。最后一段数字表示 P。
 
 | 基准 / P | 旧 / 当前 | 最小 | 最大 | 当前较快轮次 |
 | --- | ---: | ---: | ---: | ---: |

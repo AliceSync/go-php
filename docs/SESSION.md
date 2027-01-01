@@ -64,6 +64,8 @@ func total(ctx context.Context, p *pool.Pool, input php.Value) (int64, error) {
 | 调用函数、闭包、方法或批量处理整数 | `Call`、`Invoke`、`CallMethod`、`MapInts` |
 | 创建对象、读写属性、读写全局变量 | `NewObject`、`GetProperty`、`SetProperty`、`Get`、`Set` |
 | 加载模块、控制生成器 | `RequireOnce`、`Next`、`ThrowInto`、`CloseGenerator` |
+| 按本次预算转换 Go 值 | [`FromGo`](USAGE.md#values) |
+| 查看本次上限与当前用量，为宿主操作计费 | [`Limits`、`Stats`、`Charge`](OPERATIONS.md#host) |
 | 创建或读取异常，退出时抛错 | `NewThrowable`、`ThrowableError`、`Raise` |
 
 这些方法也适用于 `Register` 回调。`SetArg` 需要可写 PHP 实参，会话回调没有这种实参。提前结束遍历需显式关闭生成器，强制停止可能跳过 PHP 的 `finally`。宿主资源由 Go 负责释放。
@@ -72,6 +74,6 @@ func total(ctx context.Context, p *pool.Pool, input php.Value) (int64, error) {
 
 会话回调沿用 [Go 错误接口](ERRORS.md)。返回嵌套调用给出的原始错误可保留 PHP 栈。普通 Go 错误包装为 `HostError`，用 `errors.Is` 追踪原因。用 `php.Throw` 显式指定可公开的异常信息。会话回调 panic、取消和预算耗尽均使本次执行失败。入口已返回，入口中的 `try` 无法捕获后续回调错误。
 
-[发布探针](DEPLOY.md)的 `pool.Probe.Check` 和 `Session` 必须二选一。`Check` 和 `Pool.Run` 的 `read` 在执行结束后读取结果，panic 传回 Go 调用方。`Session` 在执行内运行，panic 转为可用 `errors.Is(err, php.ErrAborted)` 识别的失败。增加 `Session` 字段后，旧式按位置构造的 `Probe` 需要改为带字段名的写法。
+[发布探针](DEPLOY.md)的 `pool.Probe.Check` 和 `Session` 必须二选一。`Check` 和 `Pool.Run` 的 `read` 在执行结束后读取结果，`Session` 在执行内运行。三者发生 panic 时都返回同时匹配 `php.ErrHostPanic` 和 `php.ErrAborted` 的错误。增加 `Session` 字段后，旧式按位置构造的 `Probe` 需要改为带字段名的写法。
 
 [分次调用与会话对照](EMBEDDING_BENCH.md#sessions) · [会话测试](../session_test.go) · [池重置与版本固定测试](../pool/session_test.go) · [完整示例测试](../examples/session/main_test.go)

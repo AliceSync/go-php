@@ -49,3 +49,68 @@ func TestInspect(t *testing.T) {
 		t.Fatal(seen)
 	}
 }
+
+type matchingError struct {
+	calls int
+	cause error
+}
+
+func (*matchingError) Error() string { panic("private text") }
+func (m *matchingError) Unwrap() error {
+	m.calls++
+	if m.calls > 1 {
+		panic("repeated Unwrap")
+	}
+	return m.cause
+}
+func (*matchingError) Is(error) bool { panic("Is") }
+func (*matchingError) As(p any) bool {
+	if out, ok := p.(**broken); ok {
+		*out = &broken{}
+	}
+	panic("As")
+}
+
+type alias struct{ marker error }
+
+func (*alias) Error() string          { return "alias" }
+func (a *alias) Is(target error) bool { return target == a.marker }
+func (a *alias) As(p any) bool {
+	if out, ok := p.(**cycle); ok {
+		*out = &cycle{}
+		return true
+	}
+	return false
+}
+
+func TestCheckedMatches(t *testing.T) {
+	marker := errors.New("alias marker")
+	for _, panicValue := range []bool{false, true} {
+		leaf := errors.New("leaf")
+		m := &matchingError{cause: leaf}
+		a := &alias{marker}
+		root := errors.Join(m, a)
+		var err error
+		if panicValue {
+			err = Recovered(root)
+		} else {
+			err = Checked(root)
+		}
+		for range 2 {
+			var matched *alias
+			var miss *broken
+			var proxy *cycle
+			if errors.Is(err, ErrInvalid) || !errors.Is(err, m) || !errors.Is(err, root) || !errors.Is(err, leaf) || !errors.Is(err, marker) ||
+				!errors.As(err, &matched) || matched != a || errors.As(err, &miss) || miss != nil || !errors.As(err, &proxy) || proxy == nil {
+				t.Fatal("incorrect error lookup")
+			}
+		}
+		outer := Checked(errors.Join(ErrAborted, err))
+		if !errors.Is(outer, leaf) || !errors.Is(outer, marker) {
+			t.Fatal("reusing a checked error changed its causes")
+		}
+		if m.calls != 1 {
+			t.Fatalf("Unwrap called %d times", m.calls)
+		}
+	}
+}

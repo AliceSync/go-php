@@ -28,6 +28,13 @@ v, err := vm.Eval(ctx, `namespace App; return trim(\trim(" X "));`)
 | 可选诊断 | 默认关闭。若启用全部类别并将 Warning 或 Notice 升级为异常，请复核[诊断类别](DIAGNOSTICS.md)和回调引用处理 |
 | 执行预算 | 内置函数、迭代器方法和回调消耗执行预算。用实际输入复核 `MaxSteps`、`MaxDepth`、`MaxMemory` 和 `MaxArray` |
 
+## 核对 Go 接入
+
+- 用 [`php.NewChecked`](OPERATIONS.md#limits) 在启动时发现配置错误。负数限制返回 `php.ErrInvalidLimits`，`nil` 选项返回 `php.ErrInvalidOption`。继续使用 `php.New` 时要检查执行返回的配置错误。
+- [`php.FromGo`](USAGE.md#values) 对新建数组和字节复制应用默认上限。使用自定义上限时改用 `vm.FromGo`。绑定参数复制、返回值转换和 `c.FromGo` 消耗本次执行预算，按实际输入复核配额。
+- 按调用收紧 `MaxArray` 时，[会话内保留的数组](REQUEST.md#收紧单次上限)也会受限。读取宿主错误请使用 [`errors.Is` 和 `errors.As`](ERRORS.md#宿主错误链)。
+- [池](WEB.md#pool)的 `Bind`、`read` 和 `Probe.Check` 发生 panic 时改为返回错误。原先在调用方 `recover` 的逻辑改用 `errors.Is(err, php.ErrHostPanic)`。需要定位资源超限时用 [`*php.LimitError`](OPERATIONS.md#errors)。
+
 ## 最后部署
 
 1. 运行 `bash scripts/test.sh check` 和业务回归。可选用[本机 PHP 对照](TESTING.md#reference)核对目标环境。运行 `go run ./examples/errors -all` 查看错误桥接与强制停止。

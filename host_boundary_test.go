@@ -114,6 +114,8 @@ func (c *lateFault) Err() error {
 			panic(c.cause)
 		case "nil":
 			return nil
+		case "error":
+			return c.cause
 		}
 		return context.Canceled
 	default:
@@ -238,5 +240,143 @@ func TestHostErrorTreeBoundaries(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+type lateMatcher struct{ cause error }
+
+func (m *lateMatcher) Error() string { panic("private matching error") }
+func (m *lateMatcher) Is(target error) bool {
+	if target == io.EOF {
+		panic("late Is")
+	}
+	return false
+}
+func (m *lateMatcher) As(target any) bool {
+	if _, ok := target.(**fs.PathError); ok {
+		panic("late As")
+	}
+	return false
+}
+func (m *lateMatcher) Unwrap() error { return m.cause }
+
+func TestHostErrorQueries(t *testing.T) {
+	for _, raised := range []bool{false, true} {
+		vm := php.New()
+		private := errors.New("private cause")
+		m := &lateMatcher{private}
+		must(t, vm.Bind("qux", func() error {
+			if raised {
+				panic(m)
+			}
+			return m
+		}))
+		_, err := vm.Eval(nil, "qux();")
+		last, e := vm.LastError()
+		must(t, e)
+		for _, got := range []error{err, last} {
+			var pathErr *fs.PathError
+			var match *lateMatcher
+			if errors.Is(got, io.EOF) || errors.As(got, &pathErr) || !errors.Is(got, private) ||
+				!errors.As(got, &match) || match != m || errors.Is(got, php.ErrHostPanic) != raised {
+				t.Fatal("unexpected host error query")
+			}
+		}
+	}
+}
+
+type sourceFailureFS struct {
+	fstest.MapFS
+	stage string
+	err   error
+}
+
+func (s sourceFailureFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if s.stage == "readdir" {
+		return nil, s.err
+	}
+	return s.MapFS.ReadDir(name)
+}
+func (s sourceFailureFS) Open(name string) (fs.File, error) {
+	f, err := s.MapFS.Open(name)
+	if err != nil || name != "x.php" {
+		return f, err
+	}
+	return &sourceFailureFile{f, s}, nil
+}
+
+type sourceFailureFile struct {
+	fs.File
+	s sourceFailureFS
+}
+
+func (f *sourceFailureFile) Stat() (fs.FileInfo, error) {
+	if f.s.stage == "stat" {
+		return nil, f.s.err
+	}
+	return f.File.Stat()
+}
+func (f *sourceFailureFile) Read(p []byte) (int, error) {
+	if f.s.stage == "read" {
+		return 0, f.s.err
+	}
+	return f.File.Read(p)
+}
+func (f *sourceFailureFile) Close() error {
+	err := f.File.Close()
+	if f.s.stage == "close" {
+		return f.s.err
+	}
+	return err
+}
+
+func TestHostErrorLimitsOutsideVM(t *testing.T) {
+	var chain error = io.ErrUnexpectedEOF
+	for range 300 {
+		chain = &lateMatcher{chain}
+	}
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if !errors.Is(err, php.ErrInvalidHostError) || !errors.Is(err, php.ErrAborted) {
+			t.Error("unbounded error chain escaped")
+		}
+	}
+	for _, stage := range []string{"stat", "read", "close", "readdir"} {
+		t.Run(stage, func(t *testing.T) {
+			fsys := sourceFailureFS{fstest.MapFS{"x.php": {Data: []byte("return 1;")}}, stage, chain}
+			_, err := php.CompileProject(nil, fsys)
+			check(t, err)
+			if stage != "readdir" {
+				_, err = php.CompileFS(fsys, "x.php")
+				check(t, err)
+				_, err = php.New(php.WithFS(fsys)).RunFile(nil, "x.php")
+				check(t, err)
+			}
+		})
+	}
+	p, err := php.Compile("return 1;")
+	must(t, err)
+	check(t, p.Disassemble(throwWriter(func([]byte) (int, error) { return 0, chain })))
+}
+
+// Even a nonstandard parent error must remain queryable on admission
+// failure, before any PHP execution is counted.
+func TestHostErrorContextQueries(t *testing.T) {
+	marker := errors.New("request marker")
+	ctx := &lateFault{context.Background(), make(chan struct{}), "error", &lateMatcher{marker}}
+	close(ctx.done)
+	req, err := php.NewRequest(ctx, php.RequestLimits{})
+	must(t, err)
+	defer req.Close()
+	_, runErr := php.New().Eval(req.Context(), "return 1;")
+	_, compileErr := php.CompileContext(ctx, "return 1;")
+	for _, got := range []error{req.Context().Err(), runErr, compileErr} {
+		var pathErr *fs.PathError
+		if errors.Is(got, io.EOF) || errors.As(got, &pathErr) || !errors.Is(got, marker) {
+			t.Fatal("lost custom cancellation cause")
+		}
+	}
+	if req.Stats().Executions != 0 {
+		t.Fatal("admitted canceled execution")
 	}
 }

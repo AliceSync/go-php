@@ -183,3 +183,89 @@ func TestRunLimitPoolInput(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestResetRequiresInitializedVM(t *testing.T) {
+	for _, reset := range []func(*php.VM) error{(*php.VM).Reset, (*php.VM).ResetForReuse} {
+		for _, tc := range []struct {
+			vm   *php.VM
+			want error
+		}{
+			{new(php.VM), php.ErrUninitialized},
+			{nil, php.ErrUninitialized},
+			{php.New(php.WithLimits(php.Limits{MaxDepth: -1})), php.ErrInvalidLimits},
+		} {
+			if err := reset(tc.vm); !errors.Is(err, tc.want) {
+				t.Fatalf("reset: got %v, want %v", err, tc.want)
+			}
+			if _, err := tc.vm.Limits(); !errors.Is(err, tc.want) {
+				t.Fatalf("limits after reset: got %v, want %v", err, tc.want)
+			}
+			if _, err := tc.vm.Eval(nil, "return 42;"); !errors.Is(err, tc.want) {
+				t.Fatalf("execution after reset: got %v, want %v", err, tc.want)
+			}
+		}
+	}
+}
+
+func TestCallLimitsEffectiveTimeout(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req := newRequest(t, php.RequestLimits{Timeout: 10 * time.Second})
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		vm, run time.Duration
+		outer   bool
+	}{
+		{"unbounded", context.Background(), 0, 0, false},
+		{"vm", parent, time.Second, 0, false},
+		{"run", parent, time.Minute, time.Second, false},
+		{"parent only", parent, 0, 0, true},
+		{"parent", parent, time.Minute, 30 * time.Second, true},
+		{"request", req.Context(), time.Minute, 30 * time.Second, true},
+		{"detached", context.WithoutCancel(req.Context()), time.Minute, 30 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := php.New(php.WithTimeout(tc.vm))
+			ctx := limitedContext(t, tc.ctx, php.Limits{Timeout: tc.run})
+			var start time.Time
+			var first time.Duration
+			calls := 0
+			must(t, vm.Bind("probe_timeout", func(c *php.Call) {
+				l, err := c.Limits()
+				must(t, err)
+				end, ok := c.Context().Deadline()
+				if tc.outer {
+					// Bound the admission instant without sleeps or a fixed timing tolerance.
+					if !ok || l.Timeout <= 0 || l.Timeout > end.Sub(start) || l.Timeout < time.Until(end) {
+						t.Errorf("timeout %v outside the admission window for deadline %v", l.Timeout, end)
+					}
+				} else {
+					want := tc.vm
+					if tc.run > 0 {
+						want = tc.run
+					}
+					if l.Timeout != want || ok != (want > 0) {
+						t.Errorf("timeout %v (deadline %v), want %v", l.Timeout, ok, want)
+					}
+				}
+				if calls > 0 && l.Timeout != first {
+					t.Errorf("timeout changed from %v to %v", first, l.Timeout)
+				}
+				first = l.Timeout
+				calls++
+			}))
+			start = time.Now()
+			_, err := vm.Eval(ctx, "probe_timeout();probe_timeout();")
+			must(t, err)
+			if calls != 2 {
+				t.Fatalf("got %d callbacks", calls)
+			}
+			l, err := vm.Limits()
+			must(t, err)
+			if l.Timeout != tc.vm {
+				t.Errorf("VM timeout after call: %v, want %v", l.Timeout, tc.vm)
+			}
+		})
+	}
+}

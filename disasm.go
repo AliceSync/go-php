@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"sort"
+
+	"github.com/AliceSync/go-php/internal/hostfault"
 )
 
 // The order is part of the portable instruction format. Bump the format
@@ -84,7 +86,7 @@ func (w listingWriter) Write(p []byte) (n int, err error) {
 	if n != len(p) && err == nil {
 		err = io.ErrShortWrite
 	}
-	return n, err
+	return n, hostfault.Checked(err)
 }
 
 type listing struct {

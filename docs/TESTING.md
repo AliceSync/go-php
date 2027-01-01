@@ -83,7 +83,21 @@ go test -tags soak -cpu=8 -count=1 -run '^(TestShowcaseSoak|TestPreviewSoak|Test
 
 ### 当前源码验证记录
 
-Linux amd64，主工具链为本机 Go 1.27.5。另用 Ubuntu 的 Go 1.26.8、PHP 8.5.4 CLI 与同版 mbstring，以及竞态检测所需的 GCC 15.2。测试前用系统已有的 Ubuntu 归档密钥校验 InRelease 签名，再核对软件包索引和[各包的 SHA-256](bench/tools.txt)。只解包到临时目录，未安装系统软件包。[源码与采样摘要](bench/source.sha256) · [计时与 GC](BUILTIN_BENCH.md)
+Linux amd64，Go 1.27.5，`GOMAXPROCS=6`。本轮使用本地工具链及缓存。[当前源码清单](bench/source.sha256)包含 464 项，`sha256sum -c` 与 `python3 -I scripts/report.py` 均通过。
+
+| 检查 | 结果 |
+| --- | --- |
+| `go test -count=1 ./...` | 19 个包、570 个顶层测试、5,957 个子测试通过，无跳过 |
+| `bash scripts/test.sh check` | `go vet`、带标签的随机顺序测试及四种执行路径的结果核对通过 |
+| `bash scripts/test.sh race` | 21 个包通过，启用 cgo |
+| `bash scripts/test.sh offline` | 校验并运行 24 个缓存 PHPT，未下载文件 |
+| 使用示例 | [错误处理](../examples/errors/)与 [102 个内置函数](../examples/builtins/)示例通过，生成的手册与仓库文件一致 |
+
+本轮回归覆盖[初始化与有效时限](../limits_test.go)、[收紧数组上限](../run_arrays_test.go)、[VM 与编译接口](../host_boundary_test.go)、[错误匹配](../internal/hostfault/inspect_test.go)和[池回调](../pool/boundary_test.go)。未重新采集 PHP CLI 对照、性能计时或长期 GC 数据。
+
+### `bd60adf` 验证记录
+
+Linux amd64，主工具链为本机 Go 1.27.5。另用 Ubuntu 的 Go 1.26.8、PHP 8.5.4 CLI 与同版 mbstring，以及竞态检测所需的 GCC 15.2。测试前用系统已有的 Ubuntu 归档密钥校验 InRelease 签名，再核对软件包索引和[各包的 SHA-256](bench/tools.txt)。只解包到临时目录，未安装系统软件包。[计时源码与采样摘要](https://github.com/AliceSync/go-php/blob/bd60adfcc2f5e8970ade3f6d0c481085f2a4ac55/docs/bench/source.sha256) · [计时与 GC](BUILTIN_BENCH.md)
 
 | 检查 | 结果 |
 | --- | --- |

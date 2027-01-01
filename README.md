@@ -49,6 +49,7 @@ go run ./examples/project
 
 | 需求 | 接口 |
 | --- | --- |
+| 启动时校验配置，按调用收紧运行限制 | [`php.NewChecked`](docs/OPERATIONS.md#limits)、[`php.WithRunLimits`](docs/REQUEST.md) |
 | 入口返回后继续调用 PHP，复用同一次执行的预算 | [`VM.RunSession`、`VM.RunFileSession`、`Pool.RunSession`](docs/SESSION.md) |
 | 跨多次调用限制步数、分配、输出、时间和执行次数 | [`php.NewRequest`](docs/REQUEST.md) |
 | 检查依赖，预热并原子切换版本 | [`Modules.Analyze`、`Modules.Prepare`、`pool.Deployments`](docs/DEPLOY.md) |
@@ -138,7 +139,7 @@ bash scripts/test.sh offline     # 严格使用本地缓存
 
 ## 性能
 
-Linux amd64，Go 1.27.5 默认构建，对照 PHP 8.5.4 的 CLI、OPcache 和 tracing JIT。函数调用复用已加载的程序，不计进程启动或编译。以下结果取自同一台机器。
+Linux amd64，Go 1.27.5 默认构建，对照 PHP 8.5.4 的 CLI、OPcache 和 tracing JIT。函数调用复用已加载的程序，不计进程启动或编译。以下结果取自同一台机器，测试版本为 [`bd60adf`](https://github.com/AliceSync/go-php/commit/bd60adfcc2f5e8970ade3f6d0c481085f2a4ac55)。
 
 | 负载 | 实测结果 |
 | --- | --- |
@@ -146,7 +147,7 @@ Linux amd64，Go 1.27.5 默认构建，对照 PHP 8.5.4 的 CLI、OPcache 和 tr
 | [返回完整文本和 JSON](docs/BUILTIN_BENCH.md#builtins) | 导出 128 行文本和生成 64 项发票 JSON 的耗时分别为 PHP CLI 的 0.678× 和 2.026× |
 | [六个业务函数](docs/BUILTIN_BENCH.md#calls) | 轮换 18 组输入，Go 调用 PHP 的耗时为原生 CLI 的 3.460× 至 6.285× |
 | [共享 VM 池](docs/BUILTIN_BENCH.md#pool) | 1、4、8、14 个槽位每秒分别完成 254,907、593,824、611,621、337,667 次调用。这里只计总吞吐 |
-| [64 项回归](docs/BUILTIN_BENCH.md#paired) | 与 v0.1.0 逐轮配对，42 项耗时较低，旧版耗时除以当前耗时的中位数为 1.010× |
+| [64 项回归](docs/BUILTIN_BENCH.md#paired) | 与 v0.1.0 逐轮配对，42 项耗时较低，旧版耗时除以测试版耗时的中位数为 1.010× |
 
 [原始数据与慢项](docs/BUILTIN_BENCH.md) · [拼接、数组与新建会话](docs/BUILTIN_BENCH.md#focused) · [隔离与 GC 长测](docs/BUILTIN_BENCH.md#gc) · [复测命令](docs/BENCHMARKING.md) · [执行计划与回退](docs/OPTIMIZER.md) · [嵌入与 SIMD 历史数据](docs/EMBEDDING_BENCH.md)
 

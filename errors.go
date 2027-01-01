@@ -177,11 +177,11 @@ func hostFailure(kind, message string, cause error) *Error {
 }
 
 func inspectFailure(kind, message string, cause error, lookup hostLookup) (*Error, hostDetails) {
-	e := &Error{Kind: kind, Message: message, Cause: cause}
+	e := &Error{Kind: kind, Message: message}
 	var details hostDetails
 	var stop *Error
 	var aborted, limited, canceled bool
-	bad := hostfault.Inspect(cause, func(item error) {
+	safe, bad := hostfault.Protect(cause, func(item error) {
 		custom, _ := item.(interface{ Is(error) bool })
 		is := func(target error) bool { return item == target || custom != nil && custom.Is(target) }
 		aborted = aborted || is(ErrAborted)
@@ -212,6 +212,7 @@ func inspectFailure(kind, message string, cause error, lookup hostLookup) (*Erro
 			}
 		}
 	})
+	e.Cause = safe
 	switch {
 	case bad != nil:
 		e.Cause, e.forced = bad, true

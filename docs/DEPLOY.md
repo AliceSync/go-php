@@ -58,7 +58,7 @@ func publish(ctx context.Context, d *pool.Deployments, project *php.Project, num
 
 [运行示例](../examples/runtime/main.go)将预热和用户调用分开计量。`Publish` 传入请求上下文时，每个槽位都会消耗一次执行预算。多槽位预热不要复用[一次性执行句柄](REQUEST.md)。
 
-预热会真实执行 Go 绑定、PHP 代码与观察器。应使用无副作用的测试输入，设置上下文截止时间和 VM 限制。`Bind`、`Check`、`Session` 与宿主 I/O 须自行配合取消。`Session` 中的 panic 转为 `php.ErrAborted`。`Bind`、`Check` 和 `read` 中的 panic 传回调用方，外部副作用不会自动撤销。不同版本使用独立且稳定的脚本来源和宿主配置，动态文件系统若会变动，回滚也无法还原已改动的外部内容。
+预热会真实执行 Go 绑定、PHP 代码与观察器。应使用无副作用的测试输入，设置上下文截止时间和 VM 限制。`Bind`、`Check`、`Session` 与宿主 I/O 须自行配合取消。`Bind`、`Check`、`Session` 和 `read` 发生 panic 时，返回的错误同时匹配 `php.ErrHostPanic` 和 `php.ErrAborted`。预热失败保留当前版本，外部副作用不会自动撤销。不同版本使用独立且稳定的脚本来源和宿主配置，动态文件系统若会变动，回滚也无法还原已改动的外部内容。
 
 ## 回滚和并发边界
 

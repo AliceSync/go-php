@@ -635,13 +635,17 @@ func (vm *VM) executeOwned(ctx context.Context, fn func(*run) Value, req *Reques
 			r.deadline = end
 		}
 	}
-	if d := vm.limits.Timeout; d > 0 {
-		if end := time.Now().Add(d); r.deadline.IsZero() || end.Before(r.deadline) {
-			r.deadline = end
+	if d := vm.limits.Timeout; d > 0 || !r.deadline.IsZero() {
+		start := time.Now()
+		if d > 0 {
+			if end := start.Add(d); r.deadline.IsZero() || end.Before(r.deadline) {
+				r.deadline = end
+			}
 		}
+		r.timeout = r.deadline.Sub(start)
 	}
 	r.poll()
-	if r.restricted && vm.limits.MaxArray < vm.beforeRun.MaxArray {
+	if r.narrowedArrays() {
 		r.checkRunArrays()
 	}
 	v = fn(r).share()
@@ -662,6 +666,7 @@ type run struct {
 	memo                     *function
 	frameBytes               int64
 	deadline                 time.Time
+	timeout                  time.Duration // effective allowance at admission, shared by nested calls
 	active                   *Call
 	nativeArgs               callbackRefs
 	peak, loaded             int
@@ -773,7 +778,7 @@ func readDeadline(ctx context.Context) (deadline time.Time, err error) {
 
 func readContextError(ctx context.Context) (err error) {
 	defer contextPanic(&err)
-	return ctx.Err()
+	return hostfault.Checked(ctx.Err())
 }
 
 // Checking the absolute deadline also works if a CPU-bound execution has
@@ -873,6 +878,12 @@ func (r *run) validate(v Value) {
 		}
 		fail("TypeError", "%v", err)
 	}
+	// Go may hold the only reference to a handle from a previous call.
+	if v.kind >= KindArray && r.narrowedArrays() {
+		scan := arrayScan{r: r}
+		scan.value(v)
+		scan.drain()
+	}
 }
 func (r *run) output(s string) {
 	if int64(len(s)) > r.remaining {
@@ -913,6 +924,9 @@ func (vm *VM) Reset() error { return vm.reset(false) }
 func (vm *VM) ResetForReuse() error { return vm.reset(true) }
 
 func (vm *VM) reset(reuse bool) error {
+	if err := vm.ready(); err != nil {
+		return err
+	}
 	if !vm.acquire() {
 		return ErrBusy
 	}

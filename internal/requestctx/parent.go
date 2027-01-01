@@ -38,7 +38,13 @@ func (p *parentSource) Err() (err error) {
 	if err = p.Context.Err(); err == nil {
 		return context.Canceled
 	}
-	return err
+	if err == context.Canceled || err == context.DeadlineExceeded {
+		return err
+	}
+	// A nonstandard Err can also escape via Request.Context or admission,
+	// without going through VM cancellation handling. Check it before the
+	// child stores it, outside the request's accounting lock.
+	return hostfault.Checked(err)
 }
 
 func (p *parentSource) Value(k any) (value any) {

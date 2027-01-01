@@ -66,11 +66,16 @@ func (vm *VM) Limits() (Limits, error) {
 
 // Limits returns the effective ceilings for the current execution,
 // including any narrower per-run and cumulative request budgets.
+// Timeout is fixed at admission using the earliest applicable deadline.
+// Zero means no deadline. Use c.Context().Deadline() for the absolute
+// deadline when computing the remaining time.
 func (c *Call) Limits() (Limits, error) {
 	if !c.valid() {
 		return Limits{}, ErrCallExpired
 	}
-	return c.r.vm.limits, nil
+	l := c.r.vm.limits
+	l.Timeout = c.r.timeout
+	return l, nil
 }
 
 // Stats reports consumption so far, including the active callback.
@@ -116,25 +121,5 @@ func (l Limits) intersect(other Limits) Limits {
 		MaxArray:  lowerPositive(l.MaxArray, other.MaxArray),
 		MaxMemory: lowerPositive(l.MaxMemory, other.MaxMemory),
 		MaxOutput: lowerPositive(l.MaxOutput, other.MaxOutput),
-	}
-}
-
-// A pool binds $input before admission. Check array-valued globals and
-// constants if the call has narrowed MaxArray. This does not walk into
-// existing PHP objects, closures or suspended frames.
-func (r *run) checkRunArrays() {
-	check := func(v Value) {
-		if v = v.read(); v.kind == KindArray {
-			r.poll()
-			r.validate(v)
-		}
-	}
-	g := &r.vm.globals
-	check(g.binding)
-	for _, v := range g.more {
-		check(v)
-	}
-	for _, v := range r.vm.consts {
-		check(v)
 	}
 }

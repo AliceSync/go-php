@@ -83,7 +83,7 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
 
 | 接口 | 约定 |
 | --- | --- |
-| `pool.New(cfg)` | 指定 `Program` 或 `Entry`，配置 `Limits`、`Size` 和 `MaxWaiting`。库允许 1 到 65,536 个槽位，等待上限非负，启动时逐个创建 VM。零值预算沿用 [VM 默认值](OPERATIONS.md#limits)，负数拒绝 |
+| `pool.New(cfg)` | 指定 `Program` 或 `Entry`，配置 `Limits`、`Size` 和 `MaxWaiting`。库允许 1 到 65,536 个槽位，等待上限非负，启动时逐个创建 VM。零值预算沿用 [VM 默认值](OPERATIONS.md#limits)，预算字段为负时返回 `php.ErrInvalidLimits` |
 | `cfg.Project`、`cfg.Modules` | 最多选一个。可另配 `cfg.FS`、`cfg.PSR4`。`Entry` 通过 `RunFile` 执行，[完整示例](PROJECT.md) |
 | `cfg.Diagnostics` | 非空时启用[诊断](DIAGNOSTICS.md)，重置前复制本次计数到 `Report.Diagnostics` |
 | `cfg.Profiler`、`cfg.Debugger` | [性能分析和断点](INSPECT.md)。分析器可跨槽位汇总，调试器按 VM 维护单步状态。观察器和调试回调必须支持并发 |
@@ -93,11 +93,13 @@ curl --noproxy '*' -sS http://127.0.0.1:8080/api/quote \
 | `pool.Report` | 返回槽位、等待与执行耗时及 VM 计量。`LastError` 是最后捕获的异常或最终 VM 错误，即便请求成功也可能有值。未获准执行时槽位为 0。用 `errors.Is(err, pool.ErrFull)` 判断过载。只有返回的错误为 `nil` 才使用读出的数据 |
 | `p.Stats()` | `Idle` 是可借槽位数，含等待重建的空槽。`Waiting` 是当前等待数。`Completed`、`Failed` 统计取得槽位后的成功和失败。`Rejected`、`Canceled` 统计满载拒绝和准入前取消。`Rebuilt` 统计成功重建数。并发读取时各字段可能采自略有差异的时刻 |
 
-需要继续操作 PHP 对象或生成器时用 [`p.RunSession(ctx, input, fn)`](SESSION.md)。回调计入执行时间与预算。返回错误或 panic 会丢弃 VM，panic 转为 `php.ErrAborted`。成功后只使用已提取的纯数据。
+需要继续操作 PHP 对象或生成器时用 [`p.RunSession(ctx, input, fn)`](SESSION.md)。会话回调计入执行时间与预算。成功后只使用已提取的纯数据。
 
-可向 `p.Run` 和 `p.RunSession` 传入[请求预算或一次性句柄上下文](REQUEST.md)。需要预热和发布时使用 [`pool.Deployments`](DEPLOY.md)。诊断、分析、调试都会关闭可选优化。共享分析器会把预热样本计入汇总。
+可向 `p.Run` 和 `p.RunSession` 传入[单次限制、请求预算或一次性句柄上下文](REQUEST.md)。需要预热和发布时使用 [`pool.Deployments`](DEPLOY.md)。诊断、分析、调试都会关闭可选优化。共享分析器会把预热样本计入汇总。
 
-池可并发使用，不可复制。没有后台工作协程，无需 `Close`。由宿主停止接收新请求并等待现有请求退出。`read` 抛出 panic 时池释放槽位、丢弃 VM，panic 继续传给调用方。已发生的外部副作用不会回滚。
+池可并发使用，不可复制。没有后台工作协程，无需 `Close`。由宿主停止接收新请求并等待现有请求退出。已发生的外部副作用不会回滚。
+
+`Bind`、`read` 和会话回调发生 panic 时，池返回同时匹配 `php.ErrHostPanic` 和 `php.ErrAborted` 的错误。`read` 在执行结束后运行，其错误须检查 `p.Run` 的返回值。创建时绑定失败会使 `pool.New` 失败。请求开始处理后失败，池丢弃 VM 并归还槽位，下次借用时重建。[故障恢复测试](../pool/boundary_test.go)
 
 默认调用 `VM.ResetForReuse`，仅复用已清空的小型存储，下一次按冷会话计费。设置 `DiscardBuffers: true` 改用 `VM.Reset`。两者都会清除 PHP 状态，使旧句柄失效，但都会保留 Go 绑定。绑定函数捕获的对象和外部资源由 Go 管理。[重置实现](../vm.go) · [隔离与故障恢复测试](../pool/pool_test.go)
 

@@ -4,7 +4,11 @@ package hostfault
 // return a cycle (including a single-child loop) or a very large tree.
 // Bound both the recursion and the work, even for non-comparable errors.
 // Visit and Unwrap are host boundaries. Do not format any values here.
-func Inspect(err error, visit func(error)) (failure error) {
+func Inspect(err error, visit func(error)) error {
+	return inspect(err, visit, false)
+}
+
+func inspect(err error, visit func(error), resolvingPanic bool) (failure error) {
 	if err == nil {
 		return nil
 	}
@@ -13,37 +17,58 @@ func Inspect(err error, visit func(error)) (failure error) {
 			failure = Recovered(x)
 		}
 	}()
-	left := 1024
-	if !walk(err, visit, 256, &left) {
+	w := walker{visit: visit, left: 1024, resolvingPanic: resolvingPanic}
+	if !w.walk(err, 256) {
 		return ErrInvalid
 	}
 	return nil
 }
 
-func walk(err error, visit func(error), depth int, left *int) bool {
-	if depth == 0 || *left == 0 {
+type walker struct {
+	visit          func(error)
+	left           int
+	resolvingPanic bool
+}
+
+func (w *walker) walk(err error, depth int) bool {
+	if depth == 0 || w.left == 0 {
 		return false
 	}
-	*left--
+	w.left--
 	if err == nil {
 		return true
 	}
-	if visit != nil {
-		visit(err)
+	// Reentry through a previous VM error must neither replay host Unwrap
+	// nor build nested matching proxies. Count the original nodes as well.
+	if s, ok := err.(*snapshot); ok {
+		if len(s.nodes) > w.left+1 {
+			return false
+		}
+		w.left -= len(s.nodes) - 1
+		if w.visit != nil {
+			for _, item := range s.nodes {
+				w.visit(item)
+			}
+		}
+		return true
+	}
+	if w.visit != nil {
+		w.visit(err)
+	}
+	// Ordinary traversals reuse the panic's cached snapshot. While building
+	// that snapshot, follow raw links under the same depth and node limits
+	// so a cyclic cause cannot reenter sync.Once.
+	if p, ok := err.(*Panic); ok && w.resolvingPanic {
+		return p.cause == nil || w.walk(p.cause, depth-1)
 	}
 	switch e := err.(type) {
-	case *Panic:
-		// Avoid recursing through the external Unwrap guard.
-		if e.cause != nil {
-			return walk(e.cause, visit, depth-1, left)
-		}
 	case interface{ Unwrap() error }:
 		if cause := e.Unwrap(); cause != nil {
-			return walk(cause, visit, depth-1, left)
+			return w.walk(cause, depth-1)
 		}
 	case interface{ Unwrap() []error }:
 		for _, cause := range e.Unwrap() {
-			if !walk(cause, visit, depth-1, left) {
+			if !w.walk(cause, depth-1) {
 				return false
 			}
 		}
@@ -59,12 +84,15 @@ func (*invalid) Is(target error) bool { return target == ErrAborted }
 // ErrInvalid replaces an error tree that should not escape to errors.Is.
 var ErrInvalid error = new(invalid)
 
-// Checked returns err intact unless traversing it is unsafe.
+// Checked prepares a host error for return to the caller.
 func Checked(err error) error {
-	if err != nil {
-		if failure := Inspect(err, nil); failure != nil {
-			return failure
-		}
+	switch err.(type) {
+	case nil, *Panic, *snapshot, *invalid:
+		return err
 	}
-	return err
+	safe, failure := Protect(err, nil)
+	if failure != nil {
+		return failure
+	}
+	return safe
 }

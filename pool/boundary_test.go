@@ -115,3 +115,45 @@ func TestQueueChecksAbsoluteDeadline(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+type matchFault struct{ err error }
+
+func (*matchFault) Error() string   { return "read failed" }
+func (m *matchFault) Unwrap() error { return m.err }
+func (*matchFault) Is(error) bool   { panic("Is") }
+func (*matchFault) As(any) bool     { panic("As") }
+
+func TestPoolErrorQueries(t *testing.T) {
+	cfg := pool.Config{Size: 1, Program: program(t, "return 1;")}
+	fault := &matchFault{errors.New("marker")}
+	check := func(err error, raised bool) {
+		t.Helper()
+		var limit *php.LimitError
+		var got *matchFault
+		if errors.Is(err, php.ErrLimit) || errors.As(err, &limit) || !errors.Is(err, fault.err) ||
+			!errors.As(err, &got) || got != fault || errors.Is(err, php.ErrHostPanic) != raised || errors.Is(err, php.ErrAborted) != raised {
+			t.Fatal("unexpected pool error")
+		}
+	}
+	p := newPool(t, cfg)
+	for _, raised := range []bool{false, true} {
+		fail := func() error {
+			if raised {
+				panic(fault)
+			}
+			return fault
+		}
+		read := func(php.Value) error { return fail() }
+		_, err := p.Run(nil, php.Null(), read)
+		check(err, raised)
+		var d pool.Deployments
+		check(d.Publish(nil, 1, cfg, pool.Probe{Check: read}), raised)
+		withBind := cfg
+		withBind.Bind = func(*php.VM) error { return fail() }
+		_, err = pool.New(withBind)
+		check(err, raised)
+	}
+	if _, err := p.Run(nil, php.Null(), nil); err != nil {
+		t.Fatal(err)
+	}
+}

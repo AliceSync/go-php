@@ -59,8 +59,8 @@ func prices(ctx context.Context) ([]int64, error) {
 **`Bind`** 适合普通 Go 函数。第一个参数可为 `context.Context` 或 `*php.Call`，之后支持标量、`php.Value`、`[]byte`、`[]php.Value`、`[]php.Pair` 及变参。返回形式为无返回值、单值、`error` 或 `(值, error)`。绑定名不能与已注册函数或内置函数重名。`php.BuiltinNames()` 返回按名称排序的独立切片。`errors.Is(err, php.ErrBuiltinConflict)` 可以识别与内置函数的冲突。见[检查方法](UPGRADING.md)。
 
 - Go 整数参数只接收范围内的 PHP 整数，字符串 `"7"` 会报错。浮点参数接受整数或浮点数。`[]byte` 对应 PHP 字符串。
-- `[]php.Value` 只接收按顺序从 0 连续编号的列表。接收任意 PHP 数组用 `[]php.Pair` 或 `php.Value`。绑定参数不支持 Go map。Go 返回值按 `php.FromGo` 规则转换。
-- 函数需处理外部调用时，将请求上下文传给下游。VM 无法强行终止阻塞的 Go 函数。
+- `[]php.Value` 只接收按顺序从 0 连续编号的列表。接收任意 PHP 数组用 `[]php.Pair` 或 `php.Value`。绑定参数不支持 Go map。Go 返回值按[数据转换规则](#values)处理。复制 `[]byte`、`[]php.Value`、`[]php.Pair` 参数和转换返回值均使用本次执行预算。
+- 函数需处理外部调用时，将请求上下文传给下游。宿主工作用 [`c.Charge`](OPERATIONS.md#host) 主动计费。VM 无法强行终止阻塞的 Go 函数。
 
 **`Register`** 适合检查原始类型、回写参数或从 Go 重新调用 PHP。下例由 PHP 把闭包传给 Go，Go 通过 `c.Invoke` 调用它。
 
@@ -88,7 +88,15 @@ func square(ctx context.Context) (php.Value, error) {
 
 ## 数据转换
 
-`vm.Set` 自动调用 `php.FromGo`。`vm.Call` 和 `vm.Invoke` 的实参需要先构造为 `php.Value`。
+`vm.Set` 和 `vm.Define` 自动转换 Go 输入。`vm.Call` 和 `vm.Invoke` 的实参需要先构造为 `php.Value`。
+
+| 转换接口 | 数组和分配限制 |
+| --- | --- |
+| `php.FromGo(x)` | 新建数组和复制 `[]byte` 使用[默认上限](OPERATIONS.md#limits)。已有 `php.Value` 的归属由接收它的 VM 检查 |
+| `vm.FromGo(x)`、`vm.Set`、`vm.Define` | 使用该 VM 的 `MaxArray` 和 `MaxMemory`，校验已有数组的宽度和句柄归属。每次转换单独计量，不计入后续执行或请求预算 |
+| `c.FromGo(x)`、`c.Set` | 仅在当前 Go 回调内使用，计入本次执行的步数和分配预算 |
+
+转换前先限制输入总量。每个新建数组在分配前按 `64 + 128 × 项数` 字节计费，重复展开的切片或 map 分别计费。`[]byte` 按复制的字节数计费。复用已有 `php.Value` 不重复计算其构造成本。[转换测试](../conversion_test.go)
 
 | 操作 | 规则 |
 | --- | --- |

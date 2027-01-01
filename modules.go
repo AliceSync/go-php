@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/AliceSync/go-php/internal/hostfault"
 )
 
 // Modules is an immutable set of precompiled scripts. It can be shared across
@@ -39,7 +41,7 @@ func CompileFS(fsys fs.FS, names ...string) (*Modules, error) {
 	return compileSet(names, func(n string) (string, error) {
 		src, found, err := readModule(context.Background(), fsys, n, maxSource, nil)
 		if err != nil {
-			return "", fmt.Errorf("%s: %w", n, err)
+			return "", fmt.Errorf("%s: %w", n, hostfault.Checked(err))
 		}
 		if !found {
 			return "", &fs.PathError{Op: "open", Path: n, Err: fs.ErrNotExist}
