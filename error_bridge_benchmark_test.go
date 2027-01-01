@@ -3,6 +3,7 @@ package php_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	php "github.com/AliceSync/go-php"
@@ -61,6 +62,40 @@ func BenchmarkErrorBridge(b *testing.B) {
 			if tc.observe && calls != b.N || tc.unhandled && !errors.Is(err, cause) ||
 				!tc.unhandled && v.Int() != 1 || tc.readLast && !errors.Is(last, cause) {
 				b.Fatal(calls, v, err, last)
+			}
+		})
+	}
+}
+
+// Markers and FirstCause both include a fresh callback panic. CachedCause
+// measures repeated Go queries on a single previously inspected failure.
+func BenchmarkHostPanicQueries(b *testing.B) {
+	marker := errors.New("offline")
+	source := fmt.Errorf("inventory: %w", marker)
+	vm := php.New()
+	if err := vm.Bind("read_inventory", func() { panic(source) }); err != nil {
+		b.Fatal(err)
+	}
+	p, err := php.Compile("read_inventory();")
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, mode := range []string{"Markers", "FirstCause", "CachedCause"} {
+		b.Run(mode, func(b *testing.B) {
+			_, got := vm.Run(nil, p)
+			if !errors.Is(got, marker) {
+				b.Fatal(got)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if mode != "CachedCause" {
+					_, got = vm.Run(nil, p)
+				}
+				if !errors.Is(got, php.ErrHostPanic) || !errors.Is(got, php.ErrAborted) ||
+					mode != "Markers" && !errors.Is(got, marker) {
+					b.Fatal(got)
+				}
 			}
 		})
 	}

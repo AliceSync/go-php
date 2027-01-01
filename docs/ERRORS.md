@@ -149,6 +149,10 @@ case err != nil:
 
 解释器、池回调、`CompileFS`、`CompileProject` 和 `Disassemble` 对宿主错误链的遍历上限是 256 层、1,024 个节点。循环或超限时返回匹配 `php.ErrInvalidHostError` 和 `php.ErrAborted` 的错误。VM 在分类时遇到宿主 `Unwrap`、`Is` 或 `As` 抛出 panic，会按宿主 panic 停止。panic 携带的错误在 Go 查询时才展开，无法安全展开的原因以 `php.ErrInvalidHostError` 代替。
 
+回调执行 `panic(cause)` 后，另一个回调可以用 `return err` 或 `panic(err)` 转交 VM 返回的 `err`。只要错误链有效且未超限，两个错误都能匹配原始原因、`php.ErrHostPanic` 和 `php.ErrAborted`。先查哪一个、重置 VM 或跨 VM 转交都不影响结果。
+
+嵌套的 panic 共享已展开的链，同一路径上的 `Unwrap` 只调用一次。构建新的错误链时，重复分支仍按出现次数计入节点上限。分别抛出同一个原始错误，或直接把它放在不同分支里，仍可能多次调用其方法。[转交与并发测试](../host_replay_test.go)
+
 用 `errors.Is` 和 `errors.As` 查询原因。含自定义匹配或包装方法的错误可能使用代理，不能依赖 `Cause == 原错误` 或逐层 `errors.Unwrap`。返回 Go 后查询时，某个自定义匹配方法发生 panic 只视为该节点未匹配，仍检查其余节点。宿主方法需要及时返回，且应能安全地被并发查询。[VM 测试](../host_boundary_test.go) · [池测试](../pool/boundary_test.go)
 
 ## 诊断边界

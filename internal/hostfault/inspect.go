@@ -1,14 +1,19 @@
 package hostfault
 
+const (
+	maxNodes = 1024
+	maxDepth = 256
+)
+
 // Inspect walks an error tree in the same order as errors.Is. Unwrap may
 // return a cycle (including a single-child loop) or a very large tree.
 // Bound both the recursion and the work, even for non-comparable errors.
 // Visit and Unwrap are host boundaries. Do not format any values here.
 func Inspect(err error, visit func(error)) error {
-	return inspect(err, visit, false)
+	return inspect(err, visit, nil)
 }
 
-func inspect(err error, visit func(error), resolvingPanic bool) (failure error) {
+func inspect(err error, visit func(error), source *panicCause) (failure error) {
 	if err == nil {
 		return nil
 	}
@@ -17,20 +22,19 @@ func inspect(err error, visit func(error), resolvingPanic bool) (failure error) 
 			failure = Recovered(x)
 		}
 	}()
-	w := walker{visit: visit, left: 1024, resolvingPanic: resolvingPanic}
-	if !w.walk(err, 256) {
+	w := walker{visit: visit, left: maxNodes}
+	if !w.walk(err, maxDepth, source) {
 		return ErrInvalid
 	}
 	return nil
 }
 
 type walker struct {
-	visit          func(error)
-	left           int
-	resolvingPanic bool
+	visit func(error)
+	left  int
 }
 
-func (w *walker) walk(err error, depth int) bool {
+func (w *walker) walk(err error, depth int, source *panicCause) bool {
 	if depth == 0 || w.left == 0 {
 		return false
 	}
@@ -55,20 +59,36 @@ func (w *walker) walk(err error, depth int) bool {
 	if w.visit != nil {
 		w.visit(err)
 	}
-	// Ordinary traversals reuse the panic's cached snapshot. While building
-	// that snapshot, follow raw links under the same depth and node limits
-	// so a cyclic cause cannot reenter sync.Once.
-	if p, ok := err.(*Panic); ok && w.resolvingPanic {
-		return p.cause == nil || w.walk(p.cause, depth-1)
+	if source != nil {
+		// Enter a nested panic through its shared cause, never through
+		// Panic.Unwrap. The latter may still be resolving this very tree.
+		if p, ok := err.(*Panic); ok {
+			return p.cause.err == nil || w.walk(p.cause.err, depth-1, &p.cause)
+		}
+		source.once.Do(source.read)
+		if source.invalid || len(source.children) > w.left {
+			return false
+		}
+		// Reserve the siblings up front to bound retained child storage
+		// even when a wide group contains other wide groups.
+		w.left -= len(source.children)
+		for i := range source.children {
+			w.left++
+			child := &source.children[i]
+			if !w.walk(child.err, depth-1, child) {
+				return false
+			}
+		}
+		return true
 	}
 	switch e := err.(type) {
 	case interface{ Unwrap() error }:
 		if cause := e.Unwrap(); cause != nil {
-			return w.walk(cause, depth-1)
+			return w.walk(cause, depth-1, nil)
 		}
 	case interface{ Unwrap() []error }:
 		for _, cause := range e.Unwrap() {
-			if !w.walk(cause, depth-1) {
+			if !w.walk(cause, depth-1, nil) {
 				return false
 			}
 		}

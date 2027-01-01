@@ -1,6 +1,7 @@
 package php_test
 
 import (
+	"errors"
 	"testing"
 
 	php "github.com/AliceSync/go-php"
@@ -74,15 +75,36 @@ func TestRunLimitHostHandles(t *testing.T) {
 
 func TestRunLimitSuspendedArrays(t *testing.T) {
 	narrow := limitedContext(t, nil, php.Limits{MaxArray: 2})
+	exact := limitedContext(t, nil, php.Limits{MaxArray: 3})
+	mods, err := php.CompileModules(map[string]string{
+		"save.php": "$hidden = [1, 2, 3];",
+		"read.php": "return count($hidden);",
+	})
+	must(t, err)
 	for name, body := range map[string]string{
-		"local":    `$a=[1,2,3]; yield 1; yield count($a);`,
-		"delegate": `yield from [1,3,5];`,
-		"child":    `yield from (function(){$a=[1,2,3]; yield 1; yield count($a);})();`,
-		"iterator": `foreach ([1,3,5] as $n) { yield $n; }`,
+		"local":             `$a=[1,2,3]; yield 1; yield count($a);`,
+		"delegate":          `yield from [1,3,5];`,
+		"child":             `yield from (function(){$a=[1,2,3]; yield 1; yield count($a);})();`,
+		"iterator":          `foreach ([1,3,5] as $n) { yield $n; }`,
+		"moduleLocal":       `require "save.php"; yield 1; $n=include "read.php"; yield $n;`,
+		"exceptionPrevious": `$e=new RuntimeException("outer", 0, details()); yield 1; yield count($e->getPrevious()->rows);`,
+		"delegateObject":    `yield from new RowsIterator;`,
+		"captured":          `yield from (function(){ $a=[1,2,3]; return (function() use ($a){yield 1; yield count($a);})(); })();`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			vm := php.New()
-			g, err := vm.Eval(nil, `function rows(){`+body+`} return rows();`)
+			vm := php.New(php.WithModules(mods))
+			g, err := vm.Eval(nil, `
+				class Details extends Exception {public $rows;}
+				function details(){ $e=new Details("context"); $e->rows=[1,2,3]; return $e; }
+				class RowsIterator implements Iterator {
+					public $rows=[1,3,5]; public $i=0;
+					function rewind():void { $this->i=0; }
+					function valid():bool { return $this->i<3; }
+					function current():mixed { return $this->rows[$this->i]; }
+					function key():mixed { return $this->i; }
+					function next():void { $this->i++; }
+				}
+				function rows(){`+body+`} return rows();`)
 			must(t, err)
 			_, v, ok, err := vm.Next(nil, g)
 			want(t, v, err, php.Int(1))
@@ -92,7 +114,7 @@ func TestRunLimitSuspendedArrays(t *testing.T) {
 			_, _, _, err = vm.Next(narrow, g)
 			assertLimit(t, err, php.LimitArray, 2, false)
 			// Rejection must leave the suspended cursor at the same yield.
-			_, v, ok, err = vm.Next(nil, g)
+			_, v, ok, err = vm.Next(exact, g)
 			want(t, v, err, php.Int(3))
 			if !ok {
 				t.Fatal("missing second yield")
@@ -140,4 +162,89 @@ func TestRunLimitArrayScanBudget(t *testing.T) {
 	}
 	v, err := vm.Eval(limitedContext(t, nil, php.Limits{MaxArray: 2}), `return 1;`)
 	want(t, v, err, php.Int(1))
+}
+
+// A suspended finally can hold a pending exception or a return value.
+// Rejected operations must not deliver another error or start cleanup.
+func TestRunLimitPendingFinally(t *testing.T) {
+	narrow := limitedContext(t, nil, php.Limits{MaxArray: 2})
+	exact := limitedContext(t, nil, php.Limits{MaxArray: 3})
+	for name, action := range map[string]string{
+		"throw":  `throw details();`,
+		"return": `return [1,2,3];`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			vm := php.New()
+			g, err := vm.Eval(nil, `
+				class Details extends Exception {public $rows;}
+				function details(){ $e=new Details("original"); $e->rows=[1,2,3]; return $e; }
+				function rows(){
+					try { `+action+` }
+					finally { yield 1; global $finished; $finished=1; }
+				}
+				return rows();`)
+			must(t, err)
+			_, v, ok, err := vm.Next(nil, g)
+			want(t, v, err, php.Int(1))
+			if !ok {
+				t.Fatal("missing yield")
+			}
+			_, _, _, err = vm.Next(narrow, g)
+			assertLimit(t, err, php.LimitArray, 2, false)
+			_, _, _, err = vm.ThrowInto(narrow, g, errors.New("replacement"))
+			assertLimit(t, err, php.LimitArray, 2, false)
+			assertLimit(t, vm.CloseGenerator(narrow, g), php.LimitArray, 2, false)
+			if _, ok := vm.Get("finished"); ok {
+				t.Fatal("rejected operation resumed finally")
+			}
+			_, _, ok, err = vm.Next(exact, g)
+			if ok {
+				t.Fatal("unexpected extra yield")
+			}
+			if name == "throw" {
+				var e *php.Error
+				if !errors.Is(err, php.ErrorKind("Details")) || !errors.As(err, &e) || e.Message != "original" {
+					t.Fatal("pending exception changed", err)
+				}
+			} else {
+				must(t, err)
+				v, err = vm.CallMethod(exact, g, "getReturn")
+				must(t, err)
+				if v.Len() != 3 {
+					t.Fatal("pending return value changed", v)
+				}
+			}
+			if v, ok := vm.Get("finished"); !ok || v != php.Int(1) {
+				t.Fatal("finally did not finish")
+			}
+		})
+	}
+}
+
+// A narrowed run must account for nested constants even if the next
+// script never reads them. The failed scan counts as a request attempt.
+func TestRunLimitConstantAfterRejection(t *testing.T) {
+	vm := php.New(php.WithLimits(php.Limits{MaxArray: 9}))
+	must(t, vm.Define("ROWS", [][]int{{1, 2, 3}}))
+	req := newRequest(t, php.RequestLimits{MaxExecutions: 2, MaxSteps: 500})
+	narrow := limitedContext(t, req.Context(), php.Limits{MaxArray: 2})
+	exact := limitedContext(t, req.Context(), php.Limits{MaxArray: 3})
+	_, err := vm.Eval(narrow, "$started=1;")
+	assertLimit(t, err, php.LimitArray, 2, false)
+	if _, ok := vm.Get("started"); ok {
+		t.Fatal("failed scan ran script")
+	}
+	if s := req.Stats(); s.Executions != 1 || s.Steps == 0 || s.MemoryCharged == 0 {
+		t.Fatal(s)
+	}
+	v, err := vm.Eval(exact, "return count(ROWS[0]);")
+	want(t, v, err, php.Int(3))
+	_, err = vm.Eval(exact, "return 1;")
+	assertLimit(t, err, php.LimitExecutions, 2, true)
+	if limits, err := vm.Limits(); err != nil || limits.MaxArray != 9 {
+		t.Fatal(limits, err)
+	}
+	must(t, vm.ResetForReuse())
+	v, err = vm.Eval(limitedContext(t, nil, php.Limits{MaxArray: 2}), "return 42;")
+	want(t, v, err, php.Int(42))
 }

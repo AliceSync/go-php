@@ -16,10 +16,10 @@ var joinType = reflect.TypeOf(errors.Join(ErrAborted))
 // about a different Is/As target long after the VM has released ownership.
 // Never let errors.Is or errors.As descend directly into custom matchers.
 func Protect(err error, visit func(error)) (safe, failure error) {
-	return protect(err, visit, false)
+	return protect(err, visit, nil)
 }
 
-func protect(err error, visit func(error), resolvingPanic bool) (safe, failure error) {
+func protect(err error, visit func(error), source *panicCause) (safe, failure error) {
 	if err == nil {
 		return nil, nil
 	}
@@ -36,7 +36,7 @@ func protect(err error, visit func(error), resolvingPanic bool) (safe, failure e
 		case interface{ Unwrap() []error }:
 			guard = guard || reflect.TypeOf(item) != joinType
 		}
-	}, resolvingPanic)
+	}, source)
 	if failure != nil {
 		return nil, failure
 	}

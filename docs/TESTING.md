@@ -81,19 +81,32 @@ go test -tags soak -cpu=8 -count=1 -run '^(TestShowcaseSoak|TestPreviewSoak|Test
   ./examples/showcase/rules ./examples/json ./examples/web
 ```
 
+### 宿主错误转交
+
+[公开接口测试](../host_replay_test.go)组合了两次回调分别返回错误或触发 panic、先查内层或外层、两种优化设置，以及同一会话、`Reset`、`ResetForReuse`、不同 VM 四种情形。共 64 组，另测错误观察器、错误注入和池并发复用。[内部测试](../internal/hostfault/replay_test.go)用只能读取一次的错误检查展开次数、匹配顺序、循环引用和大小上限。模糊测试独立计算错误树的层数和节点数。
+
+```bash
+go test -race -count=20 -cpu=1,4,8 -shuffle=on -run '^Test(.*Panic.*|HostErrorReplay)$' . ./internal/hostfault
+go test -run '^$' -fuzz '^FuzzPanicReplay$' -fuzztime=90s -parallel=2 ./internal/hostfault
+go test -run '^$' -cpu=1 -bench '^BenchmarkHostPanicQueries$' -benchmem -benchtime=10000x -count=3 .
+```
+
+[查询基准](../error_bridge_benchmark_test.go)用同一个 VM 和已编译的入口，回调抛出一层 `fmt.Errorf` 包装的错误。`Markers` 和 `FirstCause` 每次重新执行回调，分别检查终止标记、检查标记并匹配原始原因。`CachedCause` 只重复查询先前的错误。缓存占用随错误链增长，随错误对象一起回收。
+
 ### 当前源码验证记录
 
-Linux amd64，Go 1.27.5，`GOMAXPROCS=6`。本轮使用本地工具链及缓存。[当前源码清单](bench/source.sha256)包含 464 项，`sha256sum -c` 与 `python3 -I scripts/report.py` 均通过。
+Linux amd64，Go 1.27.5，默认 `GOMAXPROCS=6`。本轮使用本地工具链及缓存。[当前源码清单](bench/source.sha256)包含 466 项，`sha256sum -c` 与 `python3 -I scripts/report.py` 均通过。
 
 | 检查 | 结果 |
 | --- | --- |
-| `go test -count=1 ./...` | 19 个包、570 个顶层测试、5,957 个子测试通过，无跳过 |
+| `go test -count=1 ./...` | 19 个包、583 个顶层测试、6,045 个子测试通过，无跳过 |
 | `bash scripts/test.sh check` | `go vet`、带标签的随机顺序测试及四种执行路径的结果核对通过 |
-| `bash scripts/test.sh race` | 21 个包通过，启用 cgo |
+| `bash scripts/test.sh race` | 21 个包通过，启用 cgo。另在 1、4、8 个逻辑处理器配置下各重复 20 次关键回归 |
 | `bash scripts/test.sh offline` | 校验并运行 24 个缓存 PHPT，未下载文件 |
-| 使用示例 | [错误处理](../examples/errors/)与 [102 个内置函数](../examples/builtins/)示例通过，生成的手册与仓库文件一致 |
+| 实验 SIMD 与回退 | `GOEXPERIMENT=simd` 的 `check` 及同配置下的 `-tags purego` 测试通过 |
+| 使用示例 | [错误处理](../examples/errors/)、[102 个内置函数](../examples/builtins/)、项目、会话和运行控制示例通过，生成的手册与仓库文件一致 |
 
-本轮回归覆盖[初始化与有效时限](../limits_test.go)、[收紧数组上限](../run_arrays_test.go)、[VM 与编译接口](../host_boundary_test.go)、[错误匹配](../internal/hostfault/inspect_test.go)和[池回调](../pool/boundary_test.go)。未重新采集 PHP CLI 对照、性能计时或长期 GC 数据。
+本轮还验证了[单次运行的数组上限](../run_arrays_test.go)。生成器停在 `finally` 时，因数组超限而被拒绝的推进、注入或关闭操作不会丢失原异常或返回值。另测 `require` 与 `include` 共享的局部变量、自定义迭代器、闭包捕获和宿主常量。未重新采集 PHP CLI 对照或更新历史性能表。
 
 ### `bd60adf` 验证记录
 
