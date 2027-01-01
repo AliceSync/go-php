@@ -13,8 +13,16 @@ func (r *run) checkRunArrays() {
 	s.drain()
 }
 
+func (vm *VM) hasArrayRoots() bool {
+	return vm.globals.binding.kind != KindNull || len(vm.globals.more) != 0 ||
+		len(vm.consts) != 0 || len(vm.loaders) != 0 || len(vm.statics) != 0 || len(vm.fieldValues) != 0
+}
+
 func (s *arrayScan) roots() {
 	vm := s.r.vm
+	if !vm.hasArrayRoots() {
+		return
+	}
 	if vm.globals.binding.kind != KindNull {
 		s.value(vm.globals.binding)
 	}
@@ -46,6 +54,7 @@ type arrayScan struct {
 	pending []any
 	source  *array // already visited inline during a structural copy
 	target  *Value // non-nil for reference checks
+	owner   *Value // count aliases of the same array variable only once
 	matches int
 	aliases map[*Value]bool // additional targets, true once two bindings share a cell
 }
@@ -55,20 +64,37 @@ type arrayScan struct {
 // always leaves the same counters, regardless of traversal order.
 func (s *arrayScan) visit() {
 	s.r.step(1)
-	if s.target != nil {
+	if s.target != nil || s.source != nil {
 		s.r.alloc(48)
 	}
 }
 
 func (s *arrayScan) value(v Value) {
 	s.visit()
-	if s.target != nil && v.kind == kindRef {
-		s.binding(v.refTarget())
+	if v.kind == kindRef {
+		if s.target != nil {
+			s.binding(v.refTarget())
+		} else if s.source != nil && s.arrayBinding(v.refTarget()) {
+			return
+		}
 	}
 	switch v = v.read(); v.kind {
 	case KindArray, KindObject, KindClosure, kindIterator:
 		s.push(v.data)
 	}
+}
+
+// In an ownership check a source table has no children. Its first
+// distinct cell is enough to tell whether a second owner exists.
+func (s *arrayScan) arrayBinding(p *Value) bool {
+	if p.kind != KindArray || p.arr() != s.source {
+		return false
+	}
+	if s.owner != p {
+		s.owner = p
+		s.matches++
+	}
+	return true
 }
 
 func (s *arrayScan) binding(p *Value) {
@@ -84,6 +110,9 @@ func (s *arrayScan) static(p *Value) {
 	// Static variables are stored as bare cells between invocations.
 	if s.target != nil {
 		s.binding(p)
+	} else if s.source != nil && s.arrayBinding(p) {
+		s.visit()
+		return
 	}
 	s.value(*p)
 }
@@ -91,20 +120,28 @@ func (s *arrayScan) static(p *Value) {
 func (s *arrayScan) push(node any) {
 	if a, ok := node.(*array); ok {
 		if a == s.source {
+			if s.target == nil {
+				s.matches++
+			}
 			return
 		}
 		limit := s.r.vm.limits.MaxArray
 		if len(a.items) > limit {
 			s.r.arrayLimit("array size exceeded", 0, int64(len(a.items)))
 		}
-		if a.fits(0, limit) {
-			return
+		if shape := dataShape(a.shape.Load()); shape.fits(0, limit) {
+			// A validated subtree has no references. It can still own
+			// an empty table with an append history. Only empty-table
+			// separation needs to look for such a plain child.
+			if shape&emptyHistoryBit == 0 || s.source == nil || s.target != nil || len(s.source.items) != 0 || len(a.items) == 0 {
+				return
+			}
 		}
 	}
 	if s.first == node || s.seen[node] {
 		return
 	}
-	if s.target == nil {
+	if s.target == nil && s.source == nil {
 		s.r.alloc(96)
 	} else {
 		s.visit()
@@ -180,7 +217,7 @@ func (s *arrayScan) generator(g *generator) {
 	s.value(g.result)
 	s.value(g.key)
 	s.value(g.value)
-	if s.target == nil {
+	if s.target == nil && s.source == nil {
 		for _, v := range g.slots {
 			s.value(v)
 		}

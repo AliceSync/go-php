@@ -2,7 +2,7 @@
 
 在 Go 进程内执行 **PHP 8 语法子集**。Go 提供函数和数据，PHP 编写规则、操作对象、排序并返回结果。只依赖 Go 标准库，无需安装 PHP 或启用 cgo。[MIT 许可](LICENSE)
 
-[内置函数手册](docs/BUILTINS.md) · [六组 PHP 示例](docs/SHOWCASE.md) · [Web 示例与虚拟机池](docs/WEB.md) · [使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/BUILTIN_BENCH.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
+[内置函数手册](docs/BUILTINS.md) · [六组 PHP 示例](docs/SHOWCASE.md) · [Web 示例与虚拟机池](docs/WEB.md) · [使用指南](docs/USAGE.md) · [数组与顺序](docs/ARRAYS.md) · [不兼容点](docs/COMPATIBILITY.md) · [性能测试](docs/PERFORMANCE_CHECKS.md) · [架构设计](docs/ARCHITECTURE.md) · [预编译与加密](docs/OPCODE.md)
 
 **适用范围**　适合经过审核的规则脚本。没有完整的 PHP 标准库、Composer 自动加载或 Web 请求环境。支持 SPL 自动加载。`require` 和 `include` 只访问宿主提供的模块或虚拟文件系统。运行不可信代码需要[进程隔离](SECURITY.md)。
 
@@ -26,7 +26,7 @@ go run ./examples/embed
 
 | 示例 | 运行方式 | 行为 |
 | --- | --- | --- |
-| [内置函数手册](docs/BUILTINS.md) | `go run ./examples/builtins` | 验证 102 个函数示例，再运行 Go 提供单价、PHP 计算订单的流程。加 `-list` 看清单，传 `array_column` 等名称查看单项 |
+| [内置函数手册](docs/BUILTINS.md) | `go run ./examples/builtins` | 验证 103 个函数示例，再运行 Go 提供单价、PHP 计算订单的流程。加 `-list` 看清单，传 `array_column` 等名称查看单项 |
 | [错误处理](docs/ERRORS.md) | `go run ./examples/errors -all` | 捕获 Go 抛出的异常、向运行中的 PHP 投递错误、检查未捕获异常和诊断、识别超限和强制停止，验证池复用 |
 | [消息预览](examples/json/) | `go run ./examples/json` | 解码 JSON，把超过整数范围的编号保留为字符串，用 `mb_strlen` 和 `mb_substr` 按码点截取，使用 `JsonSerializable` 限定输出字段 |
 | [订单开票](examples/session/) | `go run ./examples/session` | Go 从池里借用一个 VM，构造 PHP 对象、调用方法，读取生成器，再归还槽位。账单合计 3,885 美分 |
@@ -132,24 +132,25 @@ func main() {
 默认测试离线运行。可选的 PHP 官方用例按固定提交和 SHA-256 获取，仅存放在本地 `.phpt-cache/`。脚本不会下载 PHP、Go 或其他工具。[数据来源和审核方法](docs/TESTING.md)
 
 ```bash
-bash scripts/test.sh check       # 离线检查、乱序测试和变化输入
+bash scripts/test.sh check       # 离线检查、乱序测试、变化输入和 VM 计数对照
 bash scripts/test.sh upstream    # 补齐缺少的上游用例，校验并测试
 bash scripts/test.sh offline     # 严格使用本地缓存
 ```
 
 ## 性能
 
-Linux amd64，Go 1.27.5 默认构建，对照 PHP 8.5.4 的 CLI、OPcache 和 tracing JIT。函数调用复用已加载的程序，不计进程启动或编译。以下结果取自同一台机器，测试版本为 [`bd60adf`](https://github.com/AliceSync/go-php/commit/bd60adfcc2f5e8970ade3f6d0c481085f2a4ac55)。
+Linux amd64，Go 1.27.5，和 [`24bf38c`](https://github.com/AliceSync/go-php/commit/24bf38c999dc0daf25c5017c965e93c93f497baf) 在同一逻辑 CPU 上逐项配对。100 个场景各测 35 对，76 项确认加快，24 项无法判定，没有确认变慢的项目。[完整报告与复测命令](docs/PERFORMANCE_CHECKS.md)列出区间、实际分配和 VM 计数。新增的 `array_replace` 单列 10 项。
 
-| 负载 | 实测结果 |
-| --- | --- |
-| [11 个内置函数场景](docs/BUILTIN_BENCH.md#builtins) | 每次处理 128 项。相比 CLI、OPcache、JIT，分别有 9、9、8 项更快。清理、拆分、拼接并累计长度为 2,505 ns，PHP CLI 为 7,949.9 ns |
-| [返回完整文本和 JSON](docs/BUILTIN_BENCH.md#builtins) | 导出 128 行文本和生成 64 项发票 JSON 的耗时分别为 PHP CLI 的 0.678× 和 2.026× |
-| [六个业务函数](docs/BUILTIN_BENCH.md#calls) | 轮换 18 组输入，Go 调用 PHP 的耗时为原生 CLI 的 3.460× 至 6.285× |
-| [共享 VM 池](docs/BUILTIN_BENCH.md#pool) | 1、4、8、14 个槽位每秒分别完成 254,907、593,824、611,621、337,667 次调用。这里只计总吞吐 |
-| [64 项回归](docs/BUILTIN_BENCH.md#paired) | 与 v0.1.0 逐轮配对，42 项耗时较低，旧版耗时除以测试版耗时的中位数为 1.010× |
+| 操作 | 原耗时 ns/次 | 新耗时 ns/次 | 配对变化中位数 |
+| --- | ---: | ---: | ---: |
+| 元素仍有显式引用，复制并写入 | 521.0 | 450.2 | −16.0% |
+| 解除显式引用后复制并写入 | 714.3 | 454.7 | −36.0% |
+| 逐项追加并绑定 256 次，解绑后复制并写入 | 48,961.4 | 27,846.3 | −43.1% |
+| 256 项紧凑数组的局部副本写入 | 3,425.7 | 475.2 | −85.5% |
 
-[原始数据与慢项](docs/BUILTIN_BENCH.md) · [拼接、数组与新建会话](docs/BUILTIN_BENCH.md#focused) · [隔离与 GC 长测](docs/BUILTIN_BENCH.md#gc) · [复测命令](docs/BENCHMARKING.md) · [执行计划与回退](docs/OPTIMIZER.md) · [嵌入与 SIMD 历史数据](docs/EMBEDDING_BENCH.md)
+两列耗时各取中位数，变化率按每对样本计算后取中位数。前两项每次多分配 16 B，分配次数不变。局部副本可复用缓冲区的条件见[优化器](docs/OPTIMIZER.md)。
+
+[11 项批处理实测](docs/PERFORMANCE_CHECKS.md#原生-php-对照)中，go-php 的耗时中位数分别有 9、9、8 项低于 PHP 8.5.4 CLI、OPcache 和 tracing JIT。求和和发票 JSON 仍慢于三种 PHP 配置。结果仅适用于所列输入。[池吞吐和 GC](docs/PERFORMANCE_CHECKS.md#池吞吐与-gc) · [历史业务对照](docs/BUILTIN_BENCH.md#calls) · [其他复测命令](docs/BENCHMARKING.md)
 
 ## 更多示例与文档
 

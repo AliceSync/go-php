@@ -15,6 +15,70 @@ type referenceCase struct{ name, source string }
 // Each returns a strict boolean so plain go test needs no PHP executable.
 func referenceCases() []referenceCase {
 	cases := []referenceCase{
+		{"one-diff-lazy", `$a=[1=>8];$x=&$a[1];$b=array_diff($a,[7]);unset($x);$b[1]=9;return [$a,$b]===[[1=>8],[1=>9]];`},
+		{"one-diff-history", `$a=[7,90=>8];unset($a[90]);$b=array_diff($a,[8],[9]);$c=array_diff($a,[3],[7]);$b[]=6;$c[]=6;return [$b,$c]===[[7,91=>6],[6]];`},
+		{"one-diff-string", `class DiffProbe {
+ public static $log='';
+ public $n;
+ function __construct($n){$this->n=$n;}
+ function __toString():string{self::$log.=$this->n;return $this->n;}
+}
+ $x=new DiffProbe("x");$y=new DiffProbe("y");
+ $a=array_diff([$x],[$y,$x,new stdClass],[new stdClass]);
+ $b=array_diff([$y],[]);
+ return $a===[]&&$b===[$y]&&DiffProbe::$log==="xyxy";`},
+		{"one-diff-validate", `try{array_diff([2],[2],false);}catch(TypeError $e){return true;}return false;`},
+		{"one-diff-alias-chain", `$a=array_intersect([7,8,9],[2,3,4]);$b=[7,8,9];$a[1]=&$b[1];$b=array_replace($a);$a=array_diff($b,[888]);$b[1]=111;return [$a,$b]===[[1=>8],[1=>111]];`},
+		{"holes-merge-fresh", `$a=[7,8,9];unset($a[1]);$a=array_merge([],$a);$x=&$a[0];$b=array_values($a);unset($x);$b[0]=11;return $a===[11,9];`},
+		{"holes-merge-packed", `$a=[7,8,9];unset($a[1]);$a=array_merge($a,[]);$x=&$a[0];$b=array_values($a);unset($x);$b[0]=11;return $a===[7,9];`},
+		{"mixed-merge", `$a=array_merge([9=>7,10=>8]);$x=&$a[0];$b=array_merge([],$a);unset($x);$b[0]=11;return $a===[11,8];`},
+		{"mixed-map", `$a=[7,9,"x"=>2];unset($a["x"]);$b=array_map(static fn($v)=>$v,$a);$x=&$b[0];$c=array_values($b);unset($x);$c[0]=8;return $b===[8,9];`},
+		{"mixed-map-values", `$a=[7,9,"x"=>2];unset($a["x"]);$b=array_values(array_map(static fn($v)=>$v,$a));$x=&$b[0];$c=array_values($b);unset($x);$c[0]=8;return $b===[7,9];`},
+		{"empty-keys-map", `$a=[90=>7];unset($a[90]);$b=array_keys($a);$c=array_keys($a,2,true);$d=array_map(static fn($v)=>$v,$a);$e=array_values($a);$b[]=2;$c[]=2;$d[]=2;$e[]=2;return [$b,$c,$d,$e]===[[91=>2],[91=>2],[91=>2],[2]];`},
+		{"empty-sort-chain", `$a=array_intersect([7,8,9],[2,3,4]);sort($a);$b=[7,8,9];$a[0]=&$b[0];$b=array_merge([],$a);$a[1]=112;$a[0]=8;return [$a,$b]===[[8,112],[8]];`},
+		{"index-traversal", `$a=[];for($i=1;$i<=265;$i++)$a[$i]=$i;
+ $x=&$a[129];$b=array_replace($a,[1=>200]);$b[129]=889;
+ $order=[];foreach($a as $k=>&$v){
+   if($k===127){unset($a[1],$a[128]);$a[1023]=2;$a['tag']=3;$a[128]=4;$a[1024]=5;}
+   if(is_string($k)||$k>=125)$order[]=$k;
+ }unset($v);
+ return [array_slice($order,0,5),array_slice($order,-5),count($order),$x,$b[128],$a[129],array_key_last($b)]
+ ===[[125,126,127,129,130],[265,1023,'tag',128,1024],144,889,128,889,265];`},
+		{"replace-prefix-nested", `$a=[1,2,3,4,5,6,7,8,9];$x=&$a[0];$y=&$a[8];$v=[[3],2,3,4,5,6,7,8];$b=array_replace($a,$v);$b[0][0]=99;$b[8]=55;return [$x,$y,$v[0],$b[0]]===[1,55,[3],[99]];`},
+		{"replace-prefix-reference", `$a=[1,2,3,4,5,6,7,8];$x=&$a[0];$v=[9,8,7,6,5,4,3,2];$y=&$v[0];$z=&$v[7];unset($z);$b=array_replace($a,$v);$b[0]=44;$b[7]=11;return [$x,$y,$v[7],$b[7]]===[1,44,2,11];`},
+		{"replace-prefix-next", `$a=[1,2,3,4,5,6,7,8,9,10];unset($a[9]);$v=[8,7,6,5,4,3,2,1];$b=array_replace($a,$v);$b[]=42;return $b===[8,7,6,5,4,3,2,1,9,10=>42];`},
+		{"replace-prefix-mixed", `$a=[1,2,3,4,5,6,7,8];$v=array_reverse([8,7,6,5,4,3,2,1],true);$b=array_replace($a,$v);return $b===[8,7,6,5,4,3,2,1]&&array_key_first($v)===7;`},
+		{"replace-doc", `$a=[8=>2,'cfg'=>['left'=>1]];$x=&$a[8];$y=5;
+ $b=array_replace($a,[8=>&$y,'cfg'=>['right'=>3],12=>4]);$b[8]=7;
+ return $x===2&&$y===7&&$b===[8=>7,'cfg'=>['right'=>3],12=>4];`},
+		{"replace-empty-tail", `$a=[90=>1];unset($a[90]);$b=array_replace($a,[2]);$c=array_replace($a,[8=>2]);$b[]=7;$c[]=7;return [$b,$c]===[[2,7],[8=>2,91=>7]];`},
+		{"empty-diff", `$a=[90=>1];unset($a[90]);$b=array_diff($a,[]);$b[]=7;$c=array_diff($a,[new stdClass]);$c[]=3;return [$b,$c]===[[7],[3]];`},
+		{"empty-replace", `$a=[90=>1];unset($a[90]);$b=array_replace($a);unset($a);$b[0]=3;$b[]=7;return $b===[3,7];`},
+		{"empty-reinit", `$a=[90=>1];unset($a[90]);$b=$a;$b[0]=2;$b[]=7;$c=$a;$c['s']=7;$c[0]=2;$c[]=8;return [$b,$c]===[[2,7],['s'=>7,0=>2,91=>8]];`},
+		{"empty-wide", `$a=[];for($i=0;$i<24;$i++)$a[]=$i;for($i=0;$i<24;$i++)unset($a[$i]);$a[10]=1;$a[]=2;return $a===[10=>1,2];`},
+		{"replace-keys", `return array_replace([9=>1,'x'=>2],['x'=>4,5,9=>6],['v'=>9,9=>8])===[9=>8,'x'=>4,0=>5,'v'=>9];`},
+		{"replace-null", `return array_replace(['a'=>1],['a'=>null,'b'=>false])===['a'=>null,'b'=>false];`},
+		{"replace-shallow", `$a=['x'=>['a'=>1]];$b=['x'=>['b'=>2]];$c=array_replace($a,$b);$c['x']['b']=8;return $c===['x'=>['b'=>8]]&&$b===['x'=>['b'=>2]]&&$a===['x'=>['a'=>1]];`},
+		{"replace-object", `$x=new stdClass;$a=array_replace([],['x'=>$x]);$a['x']->n=2;return $x===$a['x']&&$x->n===2;`},
+		{"replace-ref-overwritten", `$a=[2,3];$x=&$a[0];$b=array_replace($a,[4]);$b[0]++;return [$b,$x,$a]===[[5,3],2,[2,3]];`},
+		{"replace-ref-both", `$a=[2,3];$b=[4];$x=&$a[0];$y=&$b[0];$q=array_replace($a,$b);$q[0]=7;return [$x,$y,$a,$b]===[2,7,[2,3],[7]];`},
+		{"replace-ref-same-key", `$x=2;$a=[&$x,&$x];$b=array_replace($a,[8]);$b[1]++;return [$x,$a,$b]===[3,[3,3],[8,3]];`},
+		{"replace-ref-detached", `$a=[2];$x=&$a[0];unset($x);$b=array_replace([5],$a);$b[0]++;return [$a,$b]===[[2],[3]];`},
+		{"replace-cursor", `$a=[2,3];$a[9]=0;unset($a[9]);$b=array_replace($a,[]);$c=array_replace([],$a);$b[]=8;$c[]=8;return [$b,$c]===[[2,3,10=>8],[2,3,8]];`},
+		{"replace-negative", `$a=array_replace([-8=>9],[-3=>2,-4=>4]);$a[]=5;return $a===[-8=>9,-3=>2,-4=>4,-2=>5];`},
+		{"replace-numeric-key", `return array_replace(['2'=>2,'02'=>8,'+2'=>9],[2=>1,'-2'=>7])===[2=>1,'02'=>8,'+2'=>9,-2=>7];`},
+		{"replace-callback", `return array_map('array_replace',[[2,3],['k'=>0]],[[9],['k'=>7]])===[[9,3],['k'=>7]];`},
+		{"replace-named", `return array_replace(array:[3,1])===[3,1]&&array_replace(...[[1,2],[3]])===[3,2];`},
+		{"multi-tagged", `$a=[1,2];$x=&$a[0];$y=&$a[0];unset($x);$b=$a;$b[0]=4;return [$a,$y]===[[4,2],4];`},
+		{"multi-tagged-drop", `$a=[2];$x=&$a[0];$y=&$a[0];unset($y,$x);$b=$a;$b[0]=7;return $a===[2];`},
+		{"element-local-return", `$f=static function(){$a=[3];$x=&$a[0];return $a;};$a=$f();$b=$a;$b[0]++;return $a===[3];`},
+		{"element-local-throw", `$f=static function(&$a){$x=&$a[0];throw new Exception();};$a=[3];try{$f($a);}catch(Throwable $e){}$b=$a;$b[0]++;return $a===[3];`},
+		{"element-in-finally", `$a=[3];try{$x=&$a[0];}finally{unset($x);}$b=$a;$b[0]++;return $a===[3];`},
+		{"element-in-closure", `$a=[3];$x=&$a[0];$f=function()use(&$x){return ++$x;};unset($x);$b=$a;$b[0]++;return [$f(),$a,$b]===[5,[5],[5]];`},
+		{"element-owner-dropped", `$a=[3];$x=&$a[0];$q=[&$x];unset($q,$x);$b=$a;$b[0]++;return $a===[3];`},
+		{"element-generator-live", `$a=[3];$f=static function(&$a){$x=&$a[0];yield 1;yield $x;};$g=$f($a);$g->current();$b=$a;$b[0]++;$g->next();return [$g->current(),$a]===[4,[4]];`},
+		{"element-generator-dropped", `$a=[3];$f=static function(&$a){$x=&$a[0];yield 1;};$g=$f($a);$g->current();unset($g);$b=$a;$b[0]++;return $a===[3];`},
+		{"element-generator-finished", `$a=[3];$f=static function(&$a){$x=&$a[0];yield 1;};$g=$f($a);$g->current();$g->next();$b=$a;$b[0]++;return $a===[3];`},
 		{"ordinary", `$a=[2,3];$b=$a;$b[0]=9;return [$a[0],$b[0]]===[2,9];`},
 		{"one-left", `$a=[2,3];$x=&$a[0];$y=&$x;unset($x);$b=$a;$b[0]=9;return [$a[0],$y]===[9,9];`},
 		{"all-unset", `$a=[2,3];$x=&$a[0];$y=&$x;unset($x,$y);$b=$a;$b[0]=9;return [$a[0],$b[0]]===[2,9];`},
@@ -102,8 +166,11 @@ func referenceCases() []referenceCase {
 		name, expr string
 		lazy       bool
 	}{
+		{"replace-one", "array_replace($a)", false}, {"replace-first", "array_replace($a,[])", false},
+		{"replace-last", "array_replace([],$a)", false}, {"replace-repeat", "array_replace($a,[],$a)", false},
 		{"assign", "$a", true}, {"values", "array_values($a)", true}, {"merge-left", "array_merge([],$a)", true},
 		{"merge-right", "array_merge($a,[])", true}, {"map", "array_map(null,$a)", true}, {"iterator", "iterator_to_array($a)", true},
+		{"iterator-list", "iterator_to_array($a,false)", false}, {"diff-match", "array_diff($a,[3])", false},
 		{"diff-empty", "array_diff($a,[])", true}, {"merge", "array_merge($a)", false}, {"spread", "[...$a]", false},
 		{"union", "$a+[]", false}, {"slice", "array_slice($a,0)", false}, {"chunk", "array_chunk($a,2)[0]", false},
 		{"combine", "array_combine([0,1],$a)", false}, {"intersect", "array_intersect($a)", false},
@@ -127,8 +194,150 @@ func referenceCases() []referenceCase {
 			cases = append(cases, referenceCase{op.name + "/" + when.name, code})
 		}
 	}
-	// Cover the full binding scan when the quick variable probe is
-	// bounded, and a pending argument across a long call.
+	// A sole table still contains writable reference cells after the
+	// external name is gone. A real separation unwraps these cells.
+	for _, setup := range []struct{ name, code string }{
+		{"variable", "$x=&$a[0];$x=&$a[1];$x=&$a[2];unset($x);"},
+		{"foreach", "foreach($a as &$x){}unset($x);"},
+	} {
+		for _, owner := range []struct {
+			name, code string
+			shared     bool
+		}{
+			{"alias", "$h=&$a;", false}, {"copy", "$h=$a;", true},
+			{"separated", "$h=$a;$h[]=4;", false}, {"gone", "$h=$a;unset($h);", false},
+		} {
+			for _, op := range []struct {
+				name, code string
+				duplicates bool
+			}{
+				{"write", "$a[0]=1;", false},
+				{"sort", "sort($a);", false},
+				{"parallel", "array_multisort($a);", false},
+				{"custom", "usort($a,static fn($l,$r)=>$l<=>$r);", true},
+				{"replace", "$a=array_replace($a);", true},
+			} {
+				for _, call := range []struct{ name, code string }{
+					{"filter", "array_filter($a,$f);"}, {"map", "array_map($f,$a);"},
+				} {
+					state, want := "writable", "[2,3,4]"
+					if owner.shared || op.duplicates {
+						state, want = "detached", "[1,2,3]"
+					}
+					name := strings.Join([]string{"writer", setup.name, owner.name, op.name, call.name, state}, "/")
+					code := "$a=[1,2,3];" + setup.code + owner.code + op.code + "$f=static function(&$n){return ++$n;};" + call.code + "return $a===" + want + ";"
+					cases = append(cases, referenceCase{name, code})
+				}
+			}
+		}
+	}
+
+	// Empty tables can have an append cursor and initialized storage.
+	// Forcing a subsequent merge makes the copying decision observable.
+	for _, kind := range []struct {
+		name, expression string
+		packed           bool
+	}{
+		{"fresh", "[]", false}, {"removed", "$a", true},
+		{"copied", "array_replace($a)", false}, {"intersect", "array_intersect([2,3],[])", true},
+		{"keys", "array_keys($a)", true}, {"reverse", "array_reverse($a)", true},
+		{"iterator", "iterator_to_array([],false)", true}, {"map", "array_map(static fn($x)=>$x,$a)", true},
+		{"zip", "array_map(null,[],[])", true}, {"values", "array_values($a)", false},
+	} {
+		first := 8
+		if kind.packed {
+			first = 7
+		}
+		body := fmt.Sprintf(`$a=[1];unset($a[0]);$q=array_merge(%s,[1=>7]);$x=&$q[0];$v=array_values($q);unset($x);$v[0]=8;return $q===[%d];`, kind.expression, first)
+		cases = append(cases, referenceCase{"storage/" + kind.name, body})
+	}
+	for _, op := range []struct {
+		name, code   string
+		values, user bool
+	}{
+		{"sort", "sort($a);", true, false}, {"asort", "asort($a);", true, false},
+		{"ksort", "ksort($a);", false, false}, {"natural", "natsort($a);", true, false},
+		{"usort", "usort($a,static fn($x,$y)=>$x<=>$y);", false, true},
+		{"multi", "array_multisort($a);", false, false},
+	} {
+		for _, key := range []int{2, 90} {
+			for _, share := range []bool{false, true} {
+				setup, first := "", 7
+				if share {
+					setup = "$h=$a;"
+				}
+				if (key == 90 || op.values) && (!share || op.user) {
+					first = 8
+				}
+				name := fmt.Sprintf("sort-empty/%s/%d/copy-%t", op.name, key, share)
+				body := fmt.Sprintf(`$a=[%d=>3];unset($a[%d]);%s%s unset($h);$c=$a;$c[]=2;$cursor=array_key_last($c);unset($c);$a[0]=7;$x=&$a[0];$b=array_merge([],$a);unset($x);$b[0]=8;return $cursor===%d&&$a===[%d];`, key, key, setup, op.code, key+1, first)
+				cases = append(cases, referenceCase{name, body})
+			}
+		}
+	}
+	// Sharing the same variable through a reference differs from keeping
+	// the array in a second, by-value variable. On a real separation PHP
+	// initializes fresh storage, even for a previously mixed empty array.
+	for _, holder := range []struct {
+		name, setup string
+		copy        bool
+	}{
+		{"last", "", false},
+		{"copy", "$d=$b;", true},
+		{"alias", "$d=&$b;", false},
+		{"aliases", "$d=&$b;$e=&$d;", false},
+		{"container", "$d=[[[$b]]];", true},
+		{"member", "$d=[&$b];", false},
+		{"closure", "$d=function()use($b){};", true},
+		{"capture", "$d=function()use(&$b){};", false},
+		{"object", "$d=new stdClass;$d->v=$b;", true},
+		{"property", "$d=new stdClass;$d->v=&$b;", false},
+		{"discarded", "$d=[$b];unset($d);", false},
+		{"indirect", "$d=[$b];$e=&$d[0];unset($d);", true},
+	} {
+		for _, write := range []struct {
+			name, code string
+			copy       bool
+		}{
+			{"direct", "$b[0]=3;$b[]=7;", false},
+			{"refcall", "$f=static function(&$c){$c[0]=3;$c[]=7;};$f($b);", false},
+			{"valuecall", "$b=(static function($c){$c[0]=3;$c[]=7;return $c;})($b);", true},
+			{"replace", "$b=array_replace($b,[3]);$b[]=7;", true},
+		} {
+			key := 91
+			if holder.copy || write.copy {
+				key = 1
+			}
+			src := fmt.Sprintf(`$a=[90=>5];unset($a[90]);$b=$a;unset($a);%s%sreturn $b===[3,%d=>7];`, holder.setup, write.code, key)
+			cases = append(cases, referenceCase{"empty/" + holder.name + "/" + write.name, src})
+		}
+	}
+	// A named element alias can now avoid probing any scope. Array
+	// literals and captures still exercise the bitmap, map and full
+	// traversal as slot numbers and symbol counts cross their cutoffs.
+	for _, extra := range []int{30, 31, 32, 60, 61, 62, 80, 124, 125, 126, 127, 140} {
+		var pad strings.Builder
+		for i := range extra {
+			fmt.Fprintf(&pad, "$v%d=%d;", i, i)
+		}
+		for _, probe := range []struct {
+			name, hold string
+			want       int
+		}{
+			{"named", "", 9},
+			{"released", "unset($x);", 2},
+			{"sibling", "$h=[&$x];unset($x);", 9},
+			{"capture", "$f=static function()use(&$x){};unset($x);", 9},
+		} {
+			body := fmt.Sprintf(`%s$x=2;$a=[&$x];%s$b=$a;$b[0]=9;return $a===[%d];`, pad.String(), probe.hold, probe.want)
+			cases = append(cases, referenceCase{fmt.Sprintf("probe/%d/%s", extra, probe.name), body})
+		}
+	}
+	cases = append(cases,
+		referenceCase{"repeated-detached", `$x=2;$a=[&$x];unset($x);$b=array_merge($a,$a);$b[0]=7;return [$a,$b]===[[2],[7,2]];`},
+		referenceCase{"string-reference", `$s='a';try{$x=&$s[0];}catch(Error $e){return $s==='a';}return false;`},
+	)
+	// Direct borrowers in a wide scope and a pending argument across a long call.
 	var scope strings.Builder
 	for i := 0; i < 140; i++ {
 		fmt.Fprintf(&scope, "$pad%d=%d;", i, i)
@@ -163,6 +372,48 @@ func TestArrayReferenceLifetime(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestArrayReferenceCallbackDiagnostics(t *testing.T) {
+	for _, tc := range referenceCases() {
+		if !strings.HasPrefix(tc.name, "writer/") {
+			continue
+		}
+		vm := php.New(php.WithDiagnostics(php.DiagnosticConfig{}))
+		v, e := vm.Eval(ctx, tc.source)
+		want(t, v, e, php.Bool(true))
+		d, e := vm.LastDiagnostics()
+		must(t, e)
+		warnings := int64(0)
+		if strings.HasSuffix(tc.name, "/detached") {
+			warnings = 3
+		}
+		if d.Warnings != warnings || d.Notices != 0 {
+			t.Fatalf("%s got %+v want %d warnings", tc.name, d, warnings)
+		}
+	}
+}
+
+func TestArrayReferencePastSnapshot(t *testing.T) {
+	for _, op := range []string{"$a[]=4;", "$a[0]=1;", "sort($a);", "array_multisort($a);"} {
+		for _, fast := range []bool{true, false} {
+			vm := php.New(php.WithOptimizations(fast))
+			_, e := vm.Eval(ctx, `$a=[1,2,3];foreach($a as &$v){}unset($v);`)
+			must(t, e)
+			prior, ok := vm.Get("a")
+			if !ok {
+				t.Fatal("missing snapshot")
+			}
+			v, e := vm.Eval(ctx, op+`array_map(static function(&$x){++$x;},$a);return $a[0];`)
+			want(t, v, e, php.Int(2))
+			must(t, vm.ResetForReuse())
+			for i := range 3 {
+				if v, ok := prior.Lookup(php.Int(int64(i))); !ok || v != php.Int(int64(i+1)) {
+					t.Fatalf("%s mutated past snapshot at %d", op, i)
+				}
+			}
+		}
 	}
 }
 
@@ -312,6 +563,84 @@ func TestArrayReferenceHostRemovedKey(t *testing.T) {
 		}))
 		v, e := vm.Eval(ctx, `$a=[5=>2];return replace(...$a)&&!isset($a[5]);`)
 		want(t, v, e, php.Bool(true))
+	}
+}
+
+// The binding is made two files deep. In the caller it may use a
+// compiled variable slot, an include-only name, or a generator frame.
+func referenceModules() map[string]string {
+	return map[string]string{
+		"open.php": `require 'bind.php';include 'action.php';`,
+		"bind.php": `$alias=&$a[0];`,
+		"action.php": `
+if ($mode === 1) unset($alias);
+if ($mode === 2) $alias=&$a[1];
+if ($mode === 3) { $other=&$alias;unset($alias); }
+if ($mode === 4 || $mode === 5) {
+    $keep=static function()use(&$alias){return $alias;};
+    unset($alias);
+    if ($mode === 5) unset($keep);
+}`,
+	}
+}
+
+func referenceModuleCases() []referenceCase {
+	var cases []referenceCase
+	const open = `require 'open.php';`
+	const pause = `$g=(static function(&$a,$mode){require 'open.php';yield 1;})($a,$mode);$g->current();`
+	for _, scope := range []struct {
+		name, body    string
+		local, exited bool
+	}{
+		{"main", open, false, false},
+		{"main-slot", "$alias=0;" + open, false, false},
+		{"extra", open, true, false},
+		{"slot", "$alias=0;" + open, true, false},
+		{"paused", pause, true, false},
+		{"discarded", pause + "unset($g);", true, true},
+		{"resumed", pause + "$g->next();", true, true},
+	} {
+		for mode := range 6 {
+			first := 2
+			if !scope.exited && (mode == 0 || mode == 3 || mode == 4) {
+				first = 9
+			}
+			for _, op := range []struct{ name, expr string }{
+				{"assign", "$a"}, {"slice", "array_slice($a,0)"},
+				{"replace", "array_replace($a,[1=>4])"}, {"spread", "[...$a]"},
+			} {
+				code := fmt.Sprintf(`$a=[2,3];$mode=%d;%s$b=%s;$b[0]=9;return $a[0]===%d;`, mode, scope.body, op.expr, first)
+				if scope.local {
+					code = "return (static function(){" + code + "})();"
+				}
+				cases = append(cases, referenceCase{fmt.Sprintf("%s/%d/%s", scope.name, mode, op.name), code})
+			}
+		}
+	}
+	return cases
+}
+
+func TestArrayReferenceNestedModules(t *testing.T) {
+	for _, tc := range referenceModuleCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			files := referenceModules()
+			files["main.php"] = tc.source
+			m, err := php.CompileModules(files)
+			must(t, err)
+			raw, err := m.MarshalBinary()
+			must(t, err)
+			loaded, err := php.LoadModules(raw)
+			must(t, err)
+			proj, err := loaded.Prepare(ctx)
+			must(t, err)
+			for _, install := range []php.Option{php.WithModules(m), php.WithModules(loaded), php.WithProject(proj)} {
+				for _, fast := range []bool{true, false} {
+					vm := php.New(install, php.WithOptimizations(fast))
+					v, e := vm.RunFile(ctx, "main.php")
+					want(t, v, e, php.Bool(true))
+				}
+			}
+		})
 	}
 }
 

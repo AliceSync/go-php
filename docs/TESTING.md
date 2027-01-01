@@ -7,6 +7,7 @@
 | 运行默认测试 | `go test ./...` | 否 |
 | [内置函数、手册与订单](#builtin-checks) | `go run ./examples/builtins`、`go test -count=1 ./examples/builtins` | 否 |
 | [Go 与 PHP 双向错误处理](ERRORS.md) | `go run ./examples/errors -all` | 否 |
+| [脚本计费对照](PERFORMANCE_CHECKS.md) | `go test -tags perfcheck -count=1 -v -run '^TestPerformanceBudget$' .` | 否 |
 | [内置函数性能与并发](BUILTIN_BENCH.md) | `python3 -I scripts/bench.py --builtins`，可加 `--smoke` 仅核对结果 | 否 |
 | [池隔离、超限重建与 GC](BUILTIN_BENCH.md#gc) | `python3 -I scripts/bench.py --builtin-gc`，可加 `--smoke` 只验证隔离 | 否 |
 | [消息预览与异常](TEXT_JSON.md) | `go run ./examples/json` | 否 |
@@ -17,7 +18,7 @@
 | [请求计量、预热及回滚](REQUEST.md) | `go run ./examples/runtime` | 否 |
 | [多态与异常的五条执行路径](DIFFERENTIAL.md) | `go test -count=1 -run "^TestRuntimeCorpus$" ./scripts` | 否 |
 | [投递错误与捕获诊断](#error-bridge) | `go run ./examples/errors` | 否 |
-| 静态检查、乱序测试、业务样例、缓存策略和变化输入 | `bash scripts/test.sh check` | 否 |
+| 静态检查、乱序测试、VM 计数对照、业务样例、缓存策略和变化输入 | `bash scripts/test.sh check` | 否 |
 | [逐步核对数组顺序](#array-checks) | `go run scripts/checks/arrays.go` | 否 |
 | 检测数据竞争，需本地受信的 C 编译器 | `bash scripts/test.sh race` | 否 |
 | [对照本机 64 位 PHP 8.5 CLI](#reference)，可选 mbstring | `PHP_CLI=/usr/bin/php8.5 bash scripts/test.sh reference` | 否 |
@@ -73,6 +74,8 @@ go test -run '^$' -fuzz '^FuzzSpecializations$' -fuzztime=150s -parallel=2 .
 ```bash
 # 在 shell 中先配置下文说明的 PHP_CLI、PHP_MBSTRING 等变量
 go test -count=1 -tags phpref -run '^TestNativeBuiltin' -v . ./examples/builtins
+# 长序列全量对照共 16 批，每批 2,048 组，含上条命令已测的两批
+go test -count=1 -tags phpref,soak -run '^TestLongAliasSequences$' -timeout=15m -v .
 for gc in 50 100 200; do
   GOGC="$gc" go test -count=1 -cpu=8 -tags soak -run '^TestBuiltinPoolSoak$' -v ./pool
 done
@@ -95,19 +98,21 @@ go test -run '^$' -cpu=1 -bench '^BenchmarkHostPanicQueries$' -benchmem -benchti
 
 ### 当前源码验证记录
 
-Linux amd64，Go 1.26.8 和 1.27.5，默认 `GOMAXPROCS=6`。使用本地工具链、PHP 8.5.4 CLI、同版 mbstring 和已校验的 PHPT 缓存。[源码清单](bench/source.sha256)共 471 项。下表按每个 Go 版本分别统计。
+Linux amd64，Go 1.26.8 和 1.27.5，默认 `GOMAXPROCS=6`。使用本地工具链、PHP 8.5.4 CLI、同版 mbstring 和已校验的 PHPT 缓存。[源码清单](bench/source.sha256)共 503 项。下表按每个 Go 版本分别统计。
 
 | 检查 | 结果 |
 | --- | --- |
-| `go test -count=1 -shuffle=on ./...` | 19 个包通过，无跳过。600 个顶层项目含 579 个测试、15 个模糊测试的种子集和 6 个示例，另有 6,257 个子测试 |
-| `bash scripts/test.sh check` | `go vet`、带标签的随机顺序测试及四种执行路径的结果核对通过 |
-| `bash scripts/test.sh reference` | 956 组固定预期和原生 PHP 一致，另有 168 组数组引用对照通过。内置函数、语法和示例对照也通过 |
+| `go test -count=1 -shuffle=on ./...` | 19 个包通过，无跳过。622 个顶层项目含 601 个测试、15 个模糊测试的种子集和 6 个示例，另有 7,016 个子测试 |
+| `bash scripts/test.sh check` | `go vet`、带标签的随机顺序测试、110 项 VM 计数对照及四种执行路径的结果核对通过 |
+| `bash scripts/test.sh reference` | 956 组固定预期和原生 PHP 一致，另有 456 组数组引用、168 组嵌套模块与 320 组嵌套空表对照通过。内置函数、语法和示例对照也通过 |
 | `bash scripts/test.sh race` | 启用 cgo，21 个包通过 |
 | `bash scripts/test.sh offline` | 校验并运行 24 个缓存 PHPT，未下载文件 |
 | 实验 SIMD 与回退 | `GOEXPERIMENT=simd` 下的 `check`、`reference`、`-tags purego` 和 `GODEBUG=cpu.avx2=off` 均通过 |
 | 数组顺序 | `go run scripts/checks/arrays.go` 四条路径各检查 16 个场景、1,500 个状态和 354,451 个条目 |
 
-Go 1.27.5 下另在 1、4、8 个逻辑处理器配置下各重复 20 次重点竞态测试。核对[错误处理](../examples/errors/)、[102 个内置函数](../examples/builtins/)、项目、会话和运行控制示例，生成的手册与仓库文件一致。`sha256sum -c docs/bench/source.sha256` 和 `python3 -I scripts/report.py` 通过。历史性能表保留原采样版本。
+Go 1.27.5 另有以下验证。Linux 386 执行默认测试，Linux arm64、macOS arm64、Windows amd64 只做交叉编译。1、4、8 个逻辑处理器配置各重复 20 次重点竞态测试。PHP 长序列全量对照通过 32,768 组，每组 48 次操作，包含常规对照已执行的 4,096 组。Web 回环测试完成 16,384 次报价和 9,216 次示例调用，另有 512 次交错报价。
+
+核对[错误处理](../examples/errors/)、[103 个内置函数](../examples/builtins/)、项目、会话和运行控制示例，生成的手册与仓库文件一致。`sha256sum -c docs/bench/source.sha256` 和 `python3 -I scripts/report.py` 通过。历史性能表保留原采样版本。
 
 ### `bd60adf` 验证记录
 
@@ -160,19 +165,25 @@ go test -tags soak -count=1 -v -run '^TestEnum(ScheduleModel|StreamAllCheckpoint
 以下命令均可离线运行。前三条包含在 `go test ./...` 中，最后一条单独运行。
 
 ```sh
-go test -count=1 -run '^Test(ArrayLayouts|ArrayValidationCache|IterationOrderChanges|ShortArrayGrowth|HostContainerAgreement|LiveForeach|ReferenceBoundaries|PrivatePackedReset)$' .
+go test -count=1 -run '^Test(ArrayLayouts|ArrayBorrowSlots|IntegerOffsetTransitions|ArrayValidationCache|IterationOrderChanges|ShortArrayGrowth|HostContainerAgreement|LiveForeach|ReferenceBoundaries|PrivatePackedReset)$' .
 go test -count=1 -run '^Test(Baseline|Opcode|Sealed)?PHP85$/^(array-order|key-coercion|negative-keys|array-union|array-copy|array-equality|asort-ties-SORT_NUMERIC)$' .
-go test -count=1 -run '^Test(ArrayReference|VirtualFS)' .
+go test -count=1 -run '^Test(ArrayReference|ArrayReplace|ArrayFastPath|ArrayEmptyWrites|IntegerSet|SignedCallback|PrivateOffset|PerformanceContract|VirtualFS)' .
 go run scripts/checks/arrays.go
 ```
 
 | 检查 | 核对方式 |
 | --- | --- |
-| [数组复制与解绑](../array_reference_test.go) | 168 组固定脚本各在全局和函数作用域运行，覆盖源码与加载字节码、开启与关闭优化。`bash scripts/test.sh reference` 用[相同脚本](../array_native_reference_test.go)对照本机 PHP。另测限额中断、重置、模块、引用实参的求值顺序和 Go 回写 |
+| [数组复制与解绑](../array_reference_test.go) | 456 组固定脚本各在全局和函数作用域运行，覆盖源码与加载字节码、开启与关闭优化。`bash scripts/test.sh reference` 用[相同脚本](../array_native_reference_test.go)对照本机 PHP。另测 64 个槽位和 128 个变量附近的查找路径、限额中断、重置、引用实参的求值顺序和 Go 回写 |
+| [引用跨文件](../array_reference_test.go) | 168 组嵌套 `require` 和 `include` 在源码模块、加载字节码和预链接项目中开关优化。覆盖全局、函数内额外变量、已编译槽和生成器挂起、丢弃、结束 |
+| [嵌套空表](../array_fast_path_test.go) | 320 组脚本比较 1、2、8、32 层容器中空表的追加键。原生 PHP 用临时参数，VM 经 Go 传回同一份数据两次，覆盖持有与释放外层数组、排序、替换和键提取。另测预算、校验缓存的深度与宽度，确保无关的 32,768 行宿主数据不增加扫描步数或计费字节 |
+| [按键覆盖](../array_replace_test.go) | 2,048 组三层有序数组逐项检查键、值与顺序。验证输入不变、引用覆盖、异常捕获、重复键与新增键的额度。连续键覆盖另测 7、8、9、255、256、257、513 项，检查在轮询处取消和注入错误 |
+| [优化边界](../array_fast_path_test.go) | 比较整数集合、过滤、切片与局部复制的执行预算。覆盖 32 位与 64 位有符号整数边界，检查回退、快照、VM 复用和并发隔离。另测 96 组空表写入、追加位置和分配限额 |
+| [性能用例](../performance_test.go) | 100 个共有场景和 10 个 `array_replace` 场景在四条路径上预热并重复检查结果与计数。计时方法和 [13 项统计工具测试](../scripts/perf_test.py) 见[性能检查](PERFORMANCE_CHECKS.md) |
+| [格式化与分隔](../optimize_scalar_test.go) | 45,056 个十进制布局与 `strconv.FormatFloat` 逐位核对。另比较 75,504 个整数部分宽度，检查 5,979 个适用的拆分和拼接布局的长度、步数和分配 |
 | [动态文件限额](../module_fs_test.go) | 对照 `Stat` 提前拒绝和流式读取，检查 VM、单次调用、累计请求的错误类型、已用量、申请量、缓存、取消、关闭和池复用。[计费规则](OPERATIONS.md#fs-limits) |
 | [键、下标与引用游标](../array_compact_test.go) | 检查字符串键标准化、有序映射、整数溢出、写时复制、引用和遍历中切换索引。另有[生成器挂起时的跨会话拒绝测试](../reuse_test.go) |
 | [整数列表复用](../sort_reuse_test.go) | 缩短、再次追加和切换类型，检查旧条目不可见、混合列表不保留指针，已导出的快照和元素引用仍然有效 |
-| [存储和查找](../array_layout_test.go) | `TestArrayLayouts` 对照独立的键序切片和键值表执行 6,000 次操作。逐步检查条目顺序、值、列表判定和键查找，覆盖复制与索引切换 |
+| [存储和查找](../array_layout_test.go) | `TestArrayLayouts` 对照独立的键序切片和键值表执行 6,000 次操作。逐步检查条目顺序、值、列表判定和键查找，覆盖复制与索引切换。`TestIntegerOffsetTransitions` 检查 127/128、1,023/1,024 等边界。`TestArrayBorrowSlots` 核对单槽、多槽、异常退出与宽作用域的绑定释放 |
 | [遍历与引用](../iteration_test.go) | `TestLiveForeach` 的 24 例覆盖遍历中删除、追加、重新插入、嵌套遍历和生成器暂停后恢复。`TestReferenceBoundaries` 检查引用共享、解绑及跨 VM 拒绝 |
 | [固定预期值](../compat_test.go) | 第二条命令从项目的 956 组固定用例中选出 7 组，按四条执行路径核对 PHP 8.5.4 的预期结果。运行时无需 PHP |
 | [连续操作](../scripts/checks/arrays.go) | 每条路径先验证 16 个场景，再用固定种子 `20261228` 重放相同的 1,500 次操作。前 140 次依次写入整数键，之后混合删除、写入与追加 |
@@ -207,8 +218,9 @@ PHP_CLI=/usr/bin/php8.5 PHP_MBSTRING=/usr/lib/php/20250925/mbstring.so \
 
 | 原生对照 | 这轮核对的内容 |
 | --- | --- |
-| [内置函数](#builtin-checks) | 全部 102 个函数的手册示例和反射签名。另核对 736 组数组、960 组文本、384 组导出与列提取、1,392 组编码及 1,112,064 个 Unicode 标量 |
-| [数值与格式](../builtin_numeric_reference_test.go) | 13,528 组舍入和格式化、9,756 个二进制浮点输入组合、1,134 组整数格式、2,944 组 `sprintf`，覆盖负零、极大值、动态精度和非法组合 |
+| [内置函数](#builtin-checks) | 全部 103 个函数的手册示例和反射签名。另核对 736 组数组、960 组文本、384 组导出与列提取、1,392 组编码及 1,112,064 个 Unicode 标量 |
+| [数组和性能样本](../builtin_vectors_test.go) | `array_replace` 与整数集合各 2,048 组。4,096 组短序列各含 24 次操作，4,096 组长序列各含 48 次操作，逐步核对引用读数和最终数组。另核对 1,024 组有符号整数回调和 110 个性能场景的返回值 |
+| [数值与格式](../builtin_numeric_reference_test.go) | 13,528 组舍入和格式化、10,416 个二进制浮点输入组合、1,134 组整数格式、2,944 组 `sprintf`，覆盖负零、极大值、动态精度和非法组合 |
 | [字符串](../scripts/strings_reference_test.go) | 4,688 组输入 × 8 个函数。另对照 100 个严格与弱类型调用和 18 次函数名查询，比较返回值或异常类别 |
 | [mbstring](../scripts/mb_reference_test.go) | 26 个编码名称 × 4,951 条输入。另遍历 65,536 种双字节组合，每种检查 13 个计数结果。再核对 89,118 次截取和 4,896 组偏移边界（含 544 次非法参数），覆盖字节序、截断字符、非法字节和向量边界 |
 | [JSON](../scripts/json_reference_test.go) | 12,921 条常规和随机样本、240,896 条字节与语法边界样本、4,941 条分块与 Unicode 边界样本、234 条长数字输入。合计 258,992 条，每条对比 14 个结果，共 3,625,888 项。比较编码字节、校验结果、解码类型、再次编码结果和错误码 |

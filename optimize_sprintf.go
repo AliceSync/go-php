@@ -316,7 +316,7 @@ func (f *frame) numberSequence(site *callSite, code []instruction) int {
 	length := site.pair == pairNumberLength || code[1].aux.(*callSite).pair == pairFormatLength
 	var buf [64]byte
 	scratch := buf[:]
-	if length && v.kind == KindInt {
+	if length {
 		scratch = nil
 	}
 	n := formatDecimal(v, places, seps[0], seps[1], scratch)

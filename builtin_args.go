@@ -71,7 +71,7 @@ var builtinSignatures = func() map[string]builtinSignature {
 	add("sort rsort asort arsort ksort krsort array_unique", "array ? flags")
 	add("natcasesort natsort array_is_list array_key_first array_key_last array_values array_sum array_flip", "array")
 	add("usort uasort uksort", "array callback")
-	add("array_multisort array_diff array_intersect", "array ? ...")
+	add("array_multisort array_diff array_intersect array_replace", "array ? ...")
 	add("array_key_exists", "key array")
 	add("array_keys", "array ? filter_value strict")
 	add("in_array array_search", "needle haystack ? strict")

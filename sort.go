@@ -62,6 +62,16 @@ func sortArray(r *run, name string, a arguments) Value {
 		mode = 0
 	}
 	r.entries(v.Len())
+	if v.Len() == 0 {
+		if !user {
+			op := keepStorage
+			if !keys {
+				op = sortValues
+			}
+			a.writeResult(target, r.separateEmpty(v.arr(), op))
+		}
+		return Bool(true)
+	}
 	if reset && !user && mode == 0 && v.Len() >= 32 && plainIntegers(v.arr()) {
 		out := r.sortIntegers(v.arr(), reverse, false)
 		v.arr().continueTraversal(r, out.arr())
@@ -121,6 +131,9 @@ func sortArray(r *run, name string, a arguments) Value {
 		}
 	}
 	copies := arrayCopy{r: r, src: v.arr()}
+	if !user {
+		copies.mode = checkOwners
+	}
 	arr := v.arr().copyItems(&copies)
 	if mode == 0 && !user && needsOrdinalSort(arr.items, keys) {
 		r.alloc(8 * len(arr.items))
@@ -150,7 +163,7 @@ func sortArray(r *run, name string, a arguments) Value {
 		arr.hasInt = len(arr.items) > 0
 	} else {
 		arr.reindex()
-		if !keys || len(arr.items) > 1 {
+		if user || !keys || len(arr.items) > 1 {
 			arr.origin = mixedArray
 		}
 	}
@@ -420,6 +433,9 @@ func multiSort(r *run, name string, args arguments) Value {
 		}
 	}
 	if size == 0 {
+		for _, c := range cols {
+			args.writeResult(c.target, r.separateEmpty(c.input, keepStorage))
+		}
 		return Bool(true)
 	}
 	r.alloc(8 * size)
@@ -443,7 +459,7 @@ func multiSort(r *run, name string, args arguments) Value {
 	for _, c := range cols {
 		out := makeArray(size)
 		a := out.arr()
-		copies := arrayCopy{r: r, src: c.input}
+		copies := arrayCopy{r: r, src: c.input, mode: checkOwners}
 		counter := int64(0)
 		for _, i := range order {
 			p := c.input.items[i]

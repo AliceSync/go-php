@@ -1,4 +1,4 @@
-# 内置函数手册（102 个）
+# 内置函数手册（103 个）
 
 在仓库根目录运行。默认逐项验证示例，再运行 [Go 绑定](../examples/builtins/main.go) 和 [订单脚本](../examples/builtins/orders.php)。
 
@@ -33,7 +33,7 @@ Go 通过 `php.BuiltinNames()` 取得按名称排序的独立切片。它只列�
 
 ## 数组的截取、组合与去重
 
-`array_slice` 按位置截取，负数从尾部计算。它和 `array_reverse` 默认只重编整数键，`array_chunk` 默认重编所有键。`array_merge` 遇到同名字符串键时原位覆盖。`array_column` 跳过缺少目标列的行。`array_diff` 和 `array_intersect` 按字符串值比较，保留首个数组的键。
+`array_slice` 按位置截取，负数从尾部计算。它和 `array_reverse` 默认只重编整数键，`array_chunk` 默认重编所有键。`array_merge` 遇到同名字符串键时原位覆盖。`array_replace` 保留整数键及字符串键，后面的值覆盖同名键，嵌套数组整体替换。`array_column` 跳过缺少目标列的行。`array_diff` 和 `array_intersect` 按字符串值比较，保留首个数组的键。
 
 | 签名 | PHP 示例 | 预期结果 |
 | --- | --- | --- |
@@ -41,6 +41,7 @@ Go 通过 `php.BuiltinNames()` 取得按名称排序的独立切片。它只列�
 | `array_reverse($array, $preserve_keys = false)` | `array_reverse(['a' => 1, 9 => 2], true)` | `[9 => 2, 'a' => 1]` |
 | `array_chunk($array, $length, $preserve_keys = false)` | `array_chunk(['k' => 1, 2, 3], 2)` | `[[1, 2], [3]]` |
 | `array_merge(...$arrays)` | `array_merge([8 => 'a', 'x' => 1], ['x' => 2, 'b'])` | `['a', 'x' => 2, 'b']` |
+| `array_replace($array, ...$replacements)` | `array_replace([8 => 'a', 'x' => 1], ['x' => 2, 'b'])` | `[8 => 'a', 'x' => 2, 0 => 'b']` |
 | `array_column($array, $column_key, $index_key = null)` | `$rows = [['id' => 7, 'qty' => 2], ['id' => 3]]; array_column($rows, 'qty', 'id')` | `[7 => 2]` |
 | `array_combine($keys, $values)` | `array_combine(['b', 'a'], [2, 1])` | `['b' => 2, 'a' => 1]` |
 | `array_flip($array)` | `array_flip(['a' => 7, 'b' => 7])` | `[7 => 'b']` |

@@ -7,6 +7,168 @@ import (
 	"testing"
 )
 
+// Only a unique, statically known borrower may skip the scope walk.
+// Check generated and loaded functions, including slots beyond the mask.
+func TestArrayBorrowSlots(t *testing.T) {
+	var pad string
+	for i := range 80 {
+		pad += "$v" + strconv.Itoa(i) + "=0;"
+	}
+	for _, tc := range []struct {
+		name, body, single string
+		multiple           bool
+	}{
+		{"none", "$x=$a[0];", "", false},
+		{"member", "$h=[&$a[0]];", "", false},
+		{"direct", "$x=&$a[0];", "x", false},
+		{"rebind", "$x=&$a[0];$x=&$a[1];", "x", false},
+		{"foreach", "foreach($a as &$x){}$x=&$a[0];", "x", false},
+		{"multiple", "$x=&$a[0];$y=&$a[1];", "", true},
+		{"both", "$y=&$a[0];foreach($a as &$x){}", "", true},
+		{"include", "$x=&$a[0];if(false)include 'unreached.php';", "", true},
+		{"require", "if(false)require 'unreached.php';$x=&$a[0];", "", true},
+	} {
+		for _, prefix := range []string{"", pad} {
+			for _, exit := range []string{"", "throw new Exception();"} {
+				src := "function binding(&$a){" + prefix + tc.body + exit + "}" +
+					"$a=[1,2];try{binding($a);}catch(Exception $e){}$b=$a;$b[0]=3;$b[1]=4;return $a===[1,2];"
+				p, err := Compile(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := p.MarshalBinary()
+				if err != nil {
+					t.Fatal(err)
+				}
+				q, err := LoadProgram(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, program := range []*Program{p, q} {
+					fn := program.funcs[0]
+					expected := 0
+					if tc.multiple {
+						expected = -1
+					} else if tc.single != "" {
+						expected = fn.vars[tc.single] + 1
+					}
+					if fn.borrowSlot != expected || (prefix != "") != (fn.localMask == 0) {
+						t.Fatalf("%s: slot %d, want %d, mask %x", tc.name, fn.borrowSlot, expected, fn.localMask)
+					}
+					for _, fast := range []bool{true, false} {
+						vm := New(WithOptimizations(fast))
+						got, err := vm.Run(context.Background(), program)
+						if err != nil || got != Bool(true) {
+							t.Fatalf("%s: result %v, err %v", src, got, err)
+						}
+						for _, pair := range vm.globals.lookup("a").read().arr().items {
+							v := pair.Value
+							if v.kind == kindRef && v.n != 0 && v.data.(*bindingCell).bindings != 0 {
+								t.Fatalf("%s: retained local binding", src)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Cross each integer-index boundary in both directions. The physical
+// position of key zero can be 1024 (one-based), well beyond one byte.
+func TestIntegerOffsetTransitions(t *testing.T) {
+	a := makeArray(0).arr()
+	var order []key
+	values := map[key]Value{}
+	put := func(k key, x int64) {
+		if _, ok := values[k]; !ok {
+			order = append(order, k)
+		}
+		values[k] = Int(x)
+		a.put(k, values[k])
+	}
+	remove := func(k key) {
+		a.remove(k)
+		delete(values, k)
+		for j, x := range order {
+			if x == k {
+				order = append(order[:j], order[j+1:]...)
+				return
+			}
+		}
+	}
+	verify := func(kind string) {
+		t.Helper()
+		for _, x := range []*array{a, a.clone(nil)} {
+			if len(order) != len(x.items) {
+				t.Fatalf("%s: size %d, want %d", kind, len(x.items), len(order))
+			}
+			for i, k := range order {
+				j, ok := x.find(k)
+				if !ok || i != j || x.items[i] != (Pair{k.value(), values[k]}) {
+					t.Fatalf("%s key %+v at %d, want %d", kind, k, j, i)
+				}
+			}
+			for _, k := range []key{{i: -1}, {i: 0}, {i: 128}, {i: 255}, {i: 1023}, {i: 1024}, {i: 1 << 62}, stringKey("tag")} {
+				_, ok := x.find(k)
+				_, want := values[k]
+				if ok != want {
+					t.Fatalf("%s: lookup %+v", kind, k)
+				}
+			}
+			got := "packed"
+			if x.small {
+				got = "small"
+			} else if x.indexed() {
+				switch {
+				case x.extra.dense != nil:
+					got = "byte"
+				case x.extra.wide != nil:
+					got = "wide"
+				case x.extra.index != nil:
+					got = "map"
+				}
+			}
+			if got != kind {
+				t.Fatalf("%d rows: got %s, want %s", len(order), got, kind)
+			}
+		}
+	}
+	for i := int64(1); i < 1024; i++ {
+		put(key{i: i}, 3*i)
+		switch i {
+		case 8:
+			verify("small")
+		case 9, 64, 127:
+			verify("byte")
+		case 128, 255, 256, 511, 512, 1023:
+			verify("wide")
+		}
+	}
+	put(key{}, 1)
+	verify("wide")
+	for _, k := range []key{{i: 1024}, {i: -1}, {i: 1 << 62}, stringKey("tag")} {
+		put(k, 55)
+		verify("map")
+		remove(k)
+		verify("wide")
+	}
+	remove(key{})
+	for i := int64(1023); i >= 1; i-- {
+		remove(key{i: i})
+		switch i {
+		case 1023, 512, 129:
+			verify("wide")
+		case 128, 11:
+			verify("byte")
+		case 9, 2:
+			verify("small")
+		case 1:
+			verify("packed")
+		}
+	}
+}
+
 // Check the packed, inline and indexed layouts against an ordered reference
 // map. Repeated threshold crossings exercise removal, copying and promotion.
 func TestArrayLayouts(t *testing.T) {
@@ -156,6 +318,46 @@ func TestArrayValidationCache(t *testing.T) {
 	}
 	if vm.accept(List(pure)) == nil {
 		t.Fatal("nested depth limit bypassed")
+	}
+}
+
+// A cached historical table can cross a Go boundary inside a new parent.
+// Its flag must not overlap the maximum child width or depth in the proof.
+func TestArrayEmptyHistoryShape(t *testing.T) {
+	vm := New()
+	for _, src := range []string{"$a=[90=>3];unset($a[90]);return $a;", "$a=[3];unset($a[0]);return $a;"} {
+		child, err := vm.Eval(context.Background(), src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := vm.accept(child); err != nil {
+			t.Fatal(err)
+		}
+		rows := []Value{List(Int(1), Int(2), Int(3), Int(4), Int(5)), child}
+		for i := range 2 {
+			rows[0], rows[1] = rows[1], rows[0]
+			parent := List(rows...)
+			shape := dataShape(parent.arr().shape.Load())
+			if shape&emptyHistoryBit == 0 || shape&depthMask != 2 || !shape.fits(0, 5) || shape.fits(0, 4) {
+				t.Fatalf("parent %d shape %x", i, shape)
+			}
+			if New(WithLimits(Limits{MaxArray: 4})).accept(parent) == nil {
+				t.Fatal("nested width lost")
+			}
+			for depth := 3; depth <= 257; depth++ {
+				parent = List(parent)
+				shape = dataShape(parent.arr().shape.Load())
+				if shape&emptyHistoryBit == 0 || shape&depthMask != dataShape(depth) || !shape.fits(0, 5) || shape.fits(0, 4) {
+					t.Fatalf("depth %d shape %x", depth, shape)
+				}
+			}
+			if vm.accept(parent) != nil || vm.accept(List(parent)) == nil {
+				t.Fatal("incorrect nested depth")
+			}
+		}
+	}
+	if shape := dataShape(List(List(), List(Int(2))).arr().shape.Load()); shape&emptyHistoryBit != 0 {
+		t.Fatalf("ordinary host lists acquired history bit: %x", shape)
 	}
 }
 

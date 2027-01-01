@@ -106,11 +106,11 @@ type function struct {
 	directRefs      bool
 	recursive       bool
 	localNumbers    bool // bounded scalar helper, derived after verification
-	hasBorrows      bool
 	generator       bool
 	module          bool
 	strict          bool
 	argWidth        uint8 // extra register space for short nonadjacent argument lists
+	borrowSlot      int   // 0 for none, slot+1 for a single borrower, -1 for a full scope
 	order           *comparator
 	leaf            *intLeaf
 	record          *recordPlan
@@ -121,6 +121,8 @@ type function struct {
 	thisSlot        int              // slot+1, zero when the body does not use $this
 	packedLocal     int              // slot+1, zero if none
 	location        *closureLocation // lexical names only, rebuilt after image checks
+	localMask       localSet         // named slots below 64, zero falls back to vars
+	mainNames       []string         // small module scopes, indexed by variable slot
 	plans           map[int]fastPlan
 	bodyStart       int
 	name, file, ret string

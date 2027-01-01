@@ -1,5 +1,7 @@
 # 复测与读数
 
+开发中检查性能变化，先按[本地版本对照](PERFORMANCE_CHECKS.md)保存源码快照。工具会复用同一份驱动，逐组交替测量两个版本。
+
 从仓库根目录校验[内置函数与虚拟机池](BUILTIN_BENCH.md)、[嵌入与 SIMD](EMBEDDING_BENCH.md)、[请求控制和自适应测试](CONTROL_BENCH.md)、[项目加载测试](PROJECT_BENCH.md)、[运行时测试](RUNTIME_BENCH.md)、[六组规则初版](SHOWCASE_BENCH.md)、[Web 初版](WEB_BENCH.md)与[首版报告](PERFORMANCE.md)。以下命令不执行 PHP 或测试程序。
 
 ```sh

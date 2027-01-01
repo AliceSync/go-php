@@ -88,7 +88,14 @@ func iteratorBuiltin(r *run, name string, a arguments) Value {
 		if keep {
 			return v.share()
 		}
-		return basic(r, "array_values", arguments{values: a.values[:1]})
+		// iterator_to_array($array, false) eagerly copies each member,
+		// even when array_values could reuse a contiguous source.
+		copies := arrayCopy{r: r, src: v.arr()}
+		list := copies.listRange(v.arr().items, false, false)
+		if v.Len() == 0 {
+			list.arr().origin = emptyPacked
+		}
+		return list
 	}
 	o := r.traversable(v)
 	if counting {

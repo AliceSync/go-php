@@ -144,8 +144,12 @@ func basic(r *run, name string, a arguments) Value {
 	}
 	switch name {
 	case "array_keys":
+		strict := len(a.values) > 2 && r.boolArg(a, 2)
+		if v.Len() == 0 {
+			r.entries(0)
+			return v.share()
+		}
 		if len(a.values) > 1 {
-			strict := len(a.values) > 2 && r.boolArg(a, 2)
 			r.entries(0)
 			dst := makeArray(0)
 			for _, p := range v.arr().items {

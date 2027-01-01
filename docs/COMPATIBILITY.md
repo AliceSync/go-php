@@ -115,13 +115,13 @@ return array_keys($a); // ["d", "e", "f", "a", "b", "c"]
 
 ## 内置函数和常量
 
-[102 个内置函数及示例](BUILTINS.md) · [执行错误](ERRORS.md) · [升级检查](UPGRADING.md)
+[103 个内置函数及示例](BUILTINS.md) · [执行错误](ERRORS.md) · [升级检查](UPGRADING.md)
 
 | 范围 | 规则与限制 |
 | --- | --- |
 | 查询 | `function_exists` 按字面名称查询内置函数、Go 绑定及已声明的 PHP 函数，忽略 ASCII 大小写和单个前导反斜杠。不补当前命名空间，也不触发类加载。`method_exists`、`property_exists` 等类名查询可能触发自动加载 |
 | 命名实参 | 按[固定形参名](BUILTINS.md)绑定，省略项使用默认值。未知名称通常抛 `Error`，内部可变参数不接收额外命名实参。直接从 Go 调用无法提供 PHP 变量地址 |
-| 有序数组 | 键转换、重编、去重和引用规则见[数组说明](ARRAYS.md)。`count` 接受数组和 `Countable`，递归模式只展开子数组 |
+| 有序数组 | 键转换、重编、去重和引用规则见[数组说明](ARRAYS.md)。[`array_replace`](ARRAYS.md#replace) 按键浅覆盖，保留整数键。不支持 `array_replace_recursive`。`count` 接受数组和 `Countable`，递归模式只展开子数组 |
 | 对象与迭代 | 可用 `Iterator` 或 `IteratorAggregate` 实现遍历，同一类不能同时实现两者。普通对象的可见属性可被 `foreach` 读取，`is_iterable` 只接受数组和 `Traversable`。`iterator_count` 会消耗迭代器 |
 | `ArrayAccess` | 支持直接读取、赋值、追加、`isset`、`empty`、`??`、`unset`。不支持按引用返回偏移。对返回的数组间接修改不会写回，需取出后显式赋值。重载偏移上的复杂复合写入和引用行为须单独验证 |
 | 可调用值 | 支持函数名、闭包、可调用对象、静态方法与二元数组。内部类只提供已实现的方法。闭包显示名、可见性和魔术调用组合可能与 Zend 不同。异常的 `message`、`code`、`file`、`line` 参与 `property_exists`，读取内容用 [Throwable 方法](ERRORS.md) |

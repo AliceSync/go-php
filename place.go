@@ -134,7 +134,11 @@ func (r *run) writable(p *Value) *array {
 	a := p.arr()
 	if a.shared.Load() {
 		r.entries(len(a.items))
-		b := a.clone(r)
+		if len(a.items) == 0 {
+			*p = r.separateEmpty(a, keepStorage)
+			return p.arr()
+		}
+		b := a.duplicate(&arrayCopy{r: r, src: a, mode: checkOwners})
 		a.continueTraversal(r, b)
 		a, p.data = b, b
 	}
@@ -294,7 +298,21 @@ func (f *frame) write(l *place, v Value) {
 		if p.kind == KindArray {
 			// As in addressOf, separate after evaluating the RHS, then
 			// update through an existing reference or insert the final value.
-			a := f.r.writable(p)
+			a := p.arr()
+			if a.shared.Load() {
+				// A verified local cannot publish the address of this
+				// copy. The ordinary return path still rejects snapshots.
+				if !f.main && f.fn.packedLocal == l.base+1 && f.slots[l.base].kind == KindArray &&
+					a.id == nil && a.packed() && len(a.items) > 0 && len(a.items) <= 4096 {
+					a = f.copyPacked(p, a)
+				} else if len(a.items) == 0 && f.slots[l.path[0].key] == Int(0) {
+					f.r.entries(0)
+					*p = f.r.separateEmpty(a, insertFirst)
+					a = p.arr()
+				} else {
+					a = f.r.writable(p)
+				}
+			}
 			src := f.slots[l.path[0].key]
 			k := mustKey(src)
 			if i, ok := a.find(k); ok {
@@ -347,6 +365,14 @@ func (f *frame) write(l *place, v Value) {
 		f.r.deferCycle(v)
 	}
 }
+
+// A plain variable can borrow a writable element. All other destinations
+// (including properties and array literals) can outlive a named slot.
+func variableElementAlias(loc [2]*place) bool {
+	path := loc[1].path
+	return len(loc[0].path) == 0 && len(path) != 0 && path[len(path)-1].op == "index"
+}
+
 func (f *frame) ref(l *place) Value {
 	if l.unpack != nil {
 		return reference(f.unpackedSlot(l))
@@ -357,13 +383,33 @@ func (f *frame) ref(l *place) Value {
 		}
 		return reference(&f.slots[l.base])
 	}
+	return reference(f.elementAddress(l))
+}
+func (f *frame) elementAddress(l *place) *Value {
+	// An existing element of a private, direct array needs neither
+	// growth nor separation. Keep all conversions on the general path.
+	if len(l.path) == 1 && l.path[0].op == "index" && l.path[0].key >= 0 {
+		p := f.slots[l.base].target()
+		index := f.slots[l.path[0].key]
+		if p.kind == KindArray && index.kind == KindInt {
+			if a := p.arr(); !a.shared.Load() {
+				if i, ok := a.find(key{i: index.n}); ok {
+					a.id = f.r.vm.id
+					return &a.items[i].Value
+				}
+			}
+		}
+	}
 	a := f.addressOf(l, false)
 	if a.setter != nil || a.isString || a.typed != nil {
 		fail("Error", "reference to string offset or typed property unsupported")
 	}
-	return reference(a.p)
+	return a.p
 }
 func (f *frame) rebind(slot int, v Value) {
+	if v.kind == kindRef && v.n != 0 && (f.fn.generator || f.parent != nil) {
+		v.data.(*bindingCell).suspendable = true
+	}
 	// An include delegates rebinding to the frame that owns the slot.
 	if !f.main || f.parent == nil {
 		f.slots[slot].dropBinding()
@@ -377,21 +423,33 @@ func (f *frame) rebind(slot int, v Value) {
 // Keep local foreach bindings on the stack. Only globals and included
 // modules need a durable slot accessible through the session's symbol table.
 func (f *frame) globalBinding(slot int, v Value) Value {
-	for name, i := range f.fn.vars {
-		if i != slot {
-			continue
+	var name string
+	if f.fn.mainNames != nil {
+		if f.fn.localMask&(1<<slot) == 0 {
+			return v
 		}
-		if f.parent != nil {
-			return f.parent.includeBind(name, v)
+		name = f.fn.mainNames[slot]
+	} else {
+		found := false
+		for key, i := range f.fn.vars {
+			if i == slot {
+				name, found = key, true
+				break
+			}
 		}
-		if v.kind != kindRef {
-			cell := new(Value)
-			*cell = v
-			v = Value{kind: kindRef, data: cell}
+		if !found {
+			return v
 		}
-		f.r.vm.globals.bind(name, v)
-		break
 	}
+	if f.parent != nil {
+		return f.parent.includeBind(name, v)
+	}
+	if v.kind != kindRef {
+		cell := new(Value)
+		*cell = v
+		v = Value{kind: kindRef, data: cell}
+	}
+	f.r.vm.globals.bind(name, v)
 	return v
 }
 func (f *frame) unset(l *place) {
@@ -450,7 +508,7 @@ func (f *frame) updateOffset(l *place, op string, delta int64) bool {
 		}
 		if a.shared.Load() {
 			f.r.entries(len(a.items))
-			b := a.clone(f.r)
+			b := a.duplicate(&arrayCopy{r: f.r, src: a, mode: checkOwners})
 			a.continueTraversal(f.r, b)
 			a, slot.data = b, b
 		}

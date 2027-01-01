@@ -139,13 +139,8 @@ func (f *frame) copyPacked(dst *Value, a *array) *array {
 	r.entries(len(a.items))
 	buf := r.vm.packed(len(a.items)).arr()
 	buf.items = buf.items[:len(a.items)]
-	copy(buf.items, a.items)
+	copyPlainRows(buf.items, a.items, a.origin)
 	buf.keepKeyHistory(a)
-	if a.origin != hostArray {
-		for i := range buf.items {
-			buf.items[i].Value.share()
-		}
-	}
 	f.privateCopy = buf
 	dst.data = buf
 	return buf

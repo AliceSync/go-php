@@ -100,14 +100,15 @@ func reference(v *Value) Value {
 
 // The tagged reference form tracks a cell until explicit promotion.
 // A VM reusing global cells retains only ones that never escaped.
-// A by-reference foreach borrows the current element. Once the variable
-// advances, is unset or leaves its local scope, that temporary reference
-// must not make a future array copy alias the original. Explicit aliases
-// and captures turn it into an ordinary persistent reference.
+// An element bound to a variable tracks that variable until rebinding,
+// unset or frame exit. Copying the reference to another member or capturing
+// it makes the owner count insufficient. A suspended generator may disappear
+// without releasing its bindings, so a positive count then needs a scan.
 type bindingCell struct {
-	value    Value
-	bindings int
-	escaped  bool
+	value       Value
+	bindings    int
+	escaped     bool
+	suspendable bool
 }
 
 func borrow(v *Value) Value {
@@ -143,12 +144,17 @@ const smallMapLimit = 8
 // always follows items, including for reordered and deleted integer keys.
 type intIndex [128]uint8
 
+// Lists with holes commonly outgrow the byte index after a filter.
+// Keep the second tier bounded and use it only for at least 64 entries.
+type wideIndex [1024]uint16
+
 // Most arrays are packed or tiny. Keep optional large-key indexes and
 // deletion history out of their headers. They have different lifetimes:
 // rebuilding the key index must preserve a live reference cursor.
 type arrayExtras struct {
 	index       map[key]int
 	dense       *intIndex
+	wide        *wideIndex
 	order       *iterationOrder
 	packedWidth uint64 // retained PHP capacity after a smaller explicit tail
 	traversal   *byte  // shared by write-time separations of a reference iteration
@@ -177,6 +183,7 @@ const (
 	packedScratch             // private sort result or indexed copy at the top level
 	mixedArray                // key-preserving sort or removed mixed keys
 	iteratorArgs              // unpacked Traversable yields have no writable offsets
+	emptyPacked               // initialized packed table after removing its last item
 )
 
 // A reference traversal has a live cursor, even across nested loops or
@@ -286,8 +293,20 @@ func (a *array) packed() bool { return !a.small && !a.indexed() }
 // A PHP hash table can still have exactly that sequence.
 func (a *array) packedStorage() bool { return a.packed() && a.origin != mixedArray }
 
+// A packed table may have holes. After the last removal it still
+// differs from a fresh empty array, even with the same append cursor.
+func (a *array) initializedPacked() bool {
+	return a.origin != mixedArray && (len(a.items) > 0 || a.origin == emptyPacked)
+}
+
+// Only these empty tables can retain a storage layout on an in-place
+// PHP write. A plain container can still hold one of them by value.
+func (a *array) hasEmptyHistory() bool {
+	return len(a.items) == 0 && (a.origin == mixedArray || a.origin == emptyPacked)
+}
+
 func (a *array) indexed() bool {
-	return a.extra != nil && (a.extra.index != nil || a.extra.dense != nil)
+	return a.extra != nil && (a.extra.index != nil || a.extra.dense != nil || a.extra.wide != nil)
 }
 
 const inlinePairs = 8
@@ -452,6 +471,13 @@ func (a *array) find(k key) (int, bool) {
 		}
 		return 0, false
 	}
+	if a.extra != nil && a.extra.wide != nil {
+		if !k.text && uint64(k.i) < uint64(len(a.extra.wide)) {
+			i := a.extra.wide[k.i]
+			return int(i) - 1, i != 0
+		}
+		return 0, false
+	}
 	if a.extra != nil && a.extra.index != nil {
 		i, ok := a.extra.index[k]
 		return i, ok
@@ -479,17 +505,41 @@ func (a *array) find(k key) (int, bool) {
 	}
 	return 0, false
 }
-func (a *array) indexInts() bool {
-	var positions intIndex
-	if len(a.items) > len(positions) {
+func indexOffsets[T uint8 | uint16](rows []Pair, positions []T) bool {
+	if len(rows) > len(positions) {
 		return false
 	}
-	for n := range a.items {
-		k := &a.items[n].Key
+	for n := range rows {
+		k := &rows[n].Key
 		if k.kind != KindInt || uint64(k.n) >= uint64(len(positions)) {
 			return false
 		}
-		positions[k.n] = uint8(n + 1)
+		positions[k.n] = T(n + 1)
+	}
+	return true
+}
+
+func (a *array) indexWide() bool {
+	if len(a.items) < 64 || len(a.items) > len(wideIndex{}) || a.items[0].Key.kind != KindInt {
+		return false
+	}
+	var positions wideIndex
+	if !indexOffsets(a.items, positions[:]) {
+		return false
+	}
+	e := a.extras()
+	if e.wide == nil {
+		e.wide = new(wideIndex)
+	}
+	*e.wide = positions
+	e.dense, e.index = nil, nil
+	return true
+}
+
+func (a *array) indexInts() bool {
+	var positions intIndex
+	if !indexOffsets(a.items, positions[:]) {
+		return a.indexWide()
 	}
 	if a.extra == nil {
 		x := new(struct {
@@ -502,6 +552,7 @@ func (a *array) indexInts() bool {
 		a.extra.dense = new(intIndex)
 	}
 	*a.extra.dense = positions
+	a.extra.wide = nil
 	return true
 }
 
@@ -525,14 +576,27 @@ func (a *array) reindex() {
 			idx[mustKey(a.items[j].Key)] = j
 		}
 		extra := a.extras()
-		extra.index, extra.dense = idx, nil
+		extra.index, extra.dense, extra.wide = idx, nil, nil
 		return
 	}
 	if a.extra != nil {
 		if a.extra.order == nil && a.extra.packedWidth == 0 && a.extra.traversal == nil {
 			a.extra = nil
 		} else {
-			a.extra.index, a.extra.dense = nil, nil
+			a.extra.index, a.extra.dense, a.extra.wide = nil, nil, nil
+		}
+	}
+}
+
+// The caller has proved there are no references. Nested arrays
+// must still separate on the first write through either parent.
+func copyPlainRows(dst, src []Pair, origin arrayOrigin) {
+	copy(dst, src)
+	if origin != hostArray {
+		for i := range dst {
+			if v := &dst[i].Value; v.kind == KindArray {
+				v.share()
+			}
 		}
 	}
 }
@@ -547,16 +611,18 @@ func (a *array) copyItems(c *arrayCopy) *array {
 	copy(b.items, a.items)
 	if a.origin != hostArray {
 		for i := range b.items {
-			v := b.items[i].Value
+			v := &b.items[i].Value
 			if v.kind != kindRef {
-				v.share()
+				if v.kind == KindArray {
+					v.share()
+				}
 				continue
 			}
 			// A self-reference must keep pointing to the old table.
 			if p := v.refTarget(); p.kind == KindArray && p.arr() == a {
 				b.items[i].Value = v.promote()
 			} else {
-				b.items[i].Value = c.reference(v)
+				b.items[i].Value = c.reference(*v)
 			}
 		}
 	}
@@ -565,15 +631,33 @@ func (a *array) copyItems(c *arrayCopy) *array {
 
 func (a *array) keepKeyHistory(src *array) {
 	a.next, a.hasInt = src.next, src.hasInt
+	// A duplicated empty PHP table retains the next free integer but
+	// starts with fresh storage, even when the source had mixed keys.
+	if len(src.items) == 0 {
+		return
+	}
+	a.inheritStorage(src)
+}
+
+func (a *array) inheritStorage(src *array) {
 	if src.origin == mixedArray {
 		a.origin = mixedArray
-	} else if src.extra != nil && src.extra.packedWidth != 0 {
-		a.extras().packedWidth = src.extra.packedWidth
+	} else {
+		if len(a.items) == 0 && src.initializedPacked() {
+			a.origin = emptyPacked
+		}
+		if src.extra != nil && src.extra.packedWidth != 0 {
+			a.extras().packedWidth = src.extra.packedWidth
+		}
 	}
 }
 
 func (a *array) clone(r *run) *array {
-	b := a.copyItems(&arrayCopy{r: r, src: a})
+	return a.duplicate(&arrayCopy{r: r, src: a})
+}
+
+func (a *array) duplicate(c *arrayCopy) *array {
+	b := a.copyItems(c)
 	if a.indexed() {
 		b.reindex()
 	}
@@ -628,7 +712,7 @@ func (a *array) trackSparseKey(pos int, i int64) {
 		return
 	}
 	width := uint64(8)
-	if a.next > 8 {
+	if pos != 0 && a.next > 8 {
 		width = uint64(1) << bits.Len64(uint64(a.next-1))
 	}
 	if a.extra != nil {
@@ -664,6 +748,12 @@ func (a *array) insert(k key, normalized, v Value) {
 			a.reindex()
 		} else {
 			a.extra.dense[k.i] = uint8(n + 1)
+		}
+	} else if a.extra != nil && a.extra.wide != nil {
+		if k.text || uint64(k.i) >= uint64(len(a.extra.wide)) {
+			a.reindex()
+		} else {
+			a.extra.wide[k.i] = uint16(n + 1)
 		}
 	} else if a.extra != nil && a.extra.index != nil {
 		a.extra.index[k] = n
@@ -704,6 +794,14 @@ func (a *array) remove(k key) {
 		copy(a.items[i:], a.items[i+1:])
 		a.items[len(a.items)-1] = Pair{}
 		a.items = a.items[:len(a.items)-1]
+		if len(a.items) == 0 && a.origin != mixedArray {
+			a.origin = emptyPacked
+			if a.next > 8 {
+				// In-place deletion can reuse the existing packed capacity.
+				e := a.extras()
+				e.packedWidth = max(e.packedWidth, uint64(1)<<bits.Len64(uint64(a.next-1)))
+			}
+		}
 		if i != len(a.items) || !a.packed() {
 			a.reindex()
 		}
@@ -719,20 +817,27 @@ func (a *array) lookup(k key) (Value, bool) {
 
 // dataShape is a proof that a published array contains only plain scalar
 // data and other such arrays. Zero means unknown. Pack the largest child
-// width and one plus the nesting depth in a single atomic publication.
+// width, a flag for empty tables with storage history, and one plus the
+// nesting depth in a single atomic publication. Never cache identities.
 type dataShape uint64
 
-const depthMask dataShape = 511
+const (
+	depthMask       dataShape = 1<<9 - 1
+	emptyHistoryBit dataShape = 1 << 9
+	widthShift                = 10
+)
 
 func (s dataShape) fits(depth, limit int) bool {
-	return s != 0 && depth+int(s&depthMask) <= 257 && s>>9 <= dataShape(limit)
+	return s != 0 && depth+int(s&depthMask) <= 257 && s>>widthShift <= dataShape(limit)
 }
 
 func (s dataShape) nested(child dataShape, width int) dataShape {
-	if s == 0 || child == 0 || child&depthMask > 256 || uint64(width) > math.MaxUint64>>9 {
+	if s == 0 || child == 0 || child&depthMask > 256 || uint64(width) > math.MaxUint64>>widthShift {
 		return 0
 	}
-	return max(s>>9, child>>9, dataShape(width))<<9 | max(s&depthMask, (child&depthMask)+1)
+	widest := max(s>>widthShift, child>>widthShift, dataShape(width))
+	depth := max(s&depthMask, (child&depthMask)+1)
+	return widest<<widthShift | (s|child)&emptyHistoryBit | depth
 }
 
 func (s dataShape) add(v Value) dataShape {

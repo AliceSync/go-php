@@ -32,6 +32,17 @@ func TestNativeBuiltinNumericEdges(t *testing.T) {
 			}
 		}
 	}
+	// The short fixed-decimal path only handles integral scaled values
+	// below 2^51. Test both neighbours and both signs at its boundary.
+	for p := 0; p <= 10; p++ {
+		for _, n := range []float64{0, 1, .5, 9.5, 99.5, 1000, 1 << 24, 1<<51 - 1, 1 << 51, 1<<51 + 1} {
+			x := n / math.Pow10(p)
+			for _, y := range []float64{math.Nextafter(x, math.Inf(-1)), x, math.Nextafter(x, math.Inf(1))} {
+				add(y, p, 1)
+				add(-y, p, 1)
+			}
+		}
+	}
 	rng := rand.New(rand.NewPCG(23456, 99112))
 	for i := 0; i < 5200; i++ {
 		x := math.Float64frombits(rng.Uint64())

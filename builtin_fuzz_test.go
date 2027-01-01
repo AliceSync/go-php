@@ -54,6 +54,16 @@ func FuzzBuiltinInputs(f *testing.F) {
 		`$rows=[];for($i=0;$i<66;$i++)$rows[]=$i%3-1;$rows[31]=$n;$rows[32]=2;$rows[33]=-2;$total=0;foreach($rows as $key=>$v)$total+=$v;return [$total,$key,$v,array_sum($rows),array_reduce($rows,static fn($a,$b)=>$a+$b,0)];`,
 		`$v=[];for($i=0;$i<39;$i++)$v[]=$i%7;$v[strlen($s)%39]=$other;$v[8]=$n;$v[9]=1;return [array_sum($v),array_reduce($v,static fn($a,$b)=>$b+$a,$n)];`,
 	}
+	// Keep the earlier operation numbers stable for saved inputs.
+	totals := len(sources) - 2
+	sources = append(sources,
+		`$a=[$s=>1,$n=>2,$other=>3];$x=&$a[$n];$v=4;$b=array_replace($a,[$s=>&$v],[$other=>5]);$b[$n]=6;return [$a,$b,$x,$v];`,
+		`$a=[1,2,3,4,5,6,7,8,9];$i=strlen($s)%9;$x=&$a[$i];$b=array_replace($a,[[$s],$n,$other,4,5,6,7,8]);$b[0][0]="x";$b[$i]=44;return [$x,$b,$a];`,
+		`$a=[$n,2,3,-3,0,-1,1,1024];$b=[$n%11,-3,-1,$n];return [array_unique($a),array_diff($a,$b),array_intersect($a,$b),array_diff([$s],[$other,$n])];`,
+		`$a=[$n,2,-3,4,5,6,7,8,9];foreach($a as &$v){}unset($v);$i=strlen($s)%9;$x=&$a[$i];$b=array_filter($a,static fn($v)=>($v*3-1)%8);$b[$i]=7;return [$x,$a,$b,array_map(static fn($v)=>($v*7+3)%8,$a)];`,
+		`$a=[$n=>$s];unset($a[$n]);$b=$a;if(strlen($other)%2)unset($b);sort($a);$a[0]=7;$x=&$a[0];$q=array_merge([],$a);unset($x);$q[0]=$other;$q[]=8;return [$a,$b??null,$q];`,
+		`$a=[$s=>1,2,3,$n=>4];$x=&$a[$s];$c=iterator_to_array($a,false);$b=array_values($a);unset($x);$c[0]=6;$b[0]=$other;return [$a,$b,$c];`,
+	)
 	var programs []*php.Program
 	for i, src := range sources {
 		p, e := php.Compile(src)
@@ -69,8 +79,8 @@ func FuzzBuiltinInputs(f *testing.F) {
 	f.Add(byte(0), "%99999999999999999$f", "0", int64(7))
 	f.Add(byte(0), "%*.*g", "1", int64(math.MinInt64))
 	f.Add(byte(1), ".", ",", int64(math.MaxInt64))
-	f.Add(byte(len(sources)-2), "", "", int64(math.MaxInt64))
-	f.Add(byte(len(sources)-1), "x", "-1", int64(math.MinInt64))
+	f.Add(byte(totals), "", "", int64(math.MaxInt64))
+	f.Add(byte(totals+1), "x", "-1", int64(math.MinInt64))
 	f.Fuzz(func(t *testing.T, k byte, s, other string, n int64) {
 		if len(s) > 4096 || len(other) > 4096 {
 			return

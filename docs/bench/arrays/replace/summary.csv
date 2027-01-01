@@ -1,0 +1,11 @@
+case,before_ns,after_ns,paired_pct,low_pct,high_pct,status,before_B/op,after_B/op,before_allocs/op,after_allocs/op,before_steps/op,after_steps/op,before_logicalB/op,after_logicalB/op,before_depth/op,after_depth/op
+active,,725.12691,,,,single,,560,,4,,29,,896,,1
+layers_128,,2739.54843,,,,single,,9856,,4,,410,,17120,,1
+layers_512,,9248.1456,,,,single,,33152,,4,,1562,,66272,,1
+layers_8,,929.45787,,,,single,,960,,3,,50,,1760,,1
+nested,,1040.59474,,,,single,,896,,7,,36,,1408,,1
+overwrite,,728.6801,,,,single,,576,,3,,34,,1024,,1
+retired,,820.83241,,,,single,,624,,5,,30,,896,,1
+single_128,,314.56691,,,,single,,0,,0,,262,,16512,,1
+single_512,,612.44427,,,,single,,0,,0,,1030,,65664,,1
+single_8,,232.35114,,,,single,,0,,0,,22,,1152,,1

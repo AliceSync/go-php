@@ -195,16 +195,26 @@ func (r *run) splitCost(s, from, to string) (count, size int, steps, charge int6
 		return
 	}
 	remaining := s
-	for {
-		at := strings.Index(remaining, from)
-		if at < 0 {
-			break
-		}
-		count++
+	if len(from) == 1 {
+		count = strings.Count(s, from)
 		if count >= 64 {
 			return
 		}
-		remaining = remaining[at+len(from):]
+		if count > 0 {
+			remaining = s[strings.LastIndexByte(s, from[0])+1:]
+		}
+	} else {
+		for {
+			at := strings.Index(remaining, from)
+			if at < 0 {
+				break
+			}
+			count++
+			if count >= 64 {
+				return
+			}
+			remaining = remaining[at+len(from):]
+		}
 	}
 	n := count + 1
 	if n > r.vm.limits.MaxArray {

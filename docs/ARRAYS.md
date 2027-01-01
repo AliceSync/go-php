@@ -60,6 +60,10 @@ return [$same, array_keys($a), array_keys($b)]; // [true, [0, 8], [0, 1]]
 
 在 PHP 的混合键存储中，写回较小的整数键不会回退追加位置。即使后来删除了字符串键，存储方式也可能保留。需要连续编号时显式调用 `array_values`。
 
+空表真正分离后会重新初始化存储。例如先执行 `$a = [90 => 1]; unset($a[90]); $b = $a;`。直接对 `$b` 追加仍用键 `91`。若改为先写 `$b[0] = 3;` 再追加，原变量仍持有数组时得到键 `1`。若写入前先 `unset($a)`，唯一持有者保留原存储，追加键为 `91`。
+
+外层数组的成员也可以是持有者。把上述空表放在 `$outer = [$a]`，再执行 `unset($a); $b = $outer[0]; $b[0] = 3; $b[] = 4;` 时，追加键仍为 `1`。经 Go 取得 `$outer` 再传回 VM 的结果相同。只有 Go 保留该值、PHP 中也已解除 `$outer` 时，写入前才只剩 `$b`。[嵌套持有者测试](../array_fast_path_test.go)
+
 | [数组运算](https://www.php.net/manual/en/language.operators.array.php) | 顺序和冲突处理 |
 | --- | --- |
 | `$a + $b` | 保留左侧全部键值，再按右侧顺序追加左侧没有的键，整数键不重编 |
@@ -85,11 +89,34 @@ return [$same, array_keys($a), array_keys($b)]; // [true, [0, 8], [0, 1]]
 | `array_key_first`、`array_key_last`、`array_search` | 返回实际键。空数组的首尾键为 `null`，搜索失败为 `false`，键 `0` 有效 |
 | `array_slice`、`array_reverse` | 默认重编整数键，保留字符串键。传 `preserve_keys: true` 保留所有键。`array_chunk` 默认对每个分块重编全部键 |
 | `array_merge`、`array_combine`、`array_flip` | 合并时所有整数键重排。重复字符串键、新组合键或翻转后的同名键在原位置覆盖。翻转时非整数且非字符串的值被跳过，可产生警告 |
+| `array_replace` | 保留整数键和字符串键。按参数顺序覆盖已有键，在末尾插入新键。值为数组时替换整项 |
 | `array_map`、`array_filter` | 单数组映射与过滤保留键。多数组映射按迭代位置配对，输出重新编号，较短输入补 `null`。普通元素按值传给回调，显式引用元素可通过引用形参更新原变量 |
 | `array_diff`、`array_intersect`、`array_unique` | 保留输入键。前两者按字符串表示比较，去重默认按字符串比较。混合布尔、数字和字符串时，`SORT_REGULAR` 的宽松相等不一定有传递性 |
 | `iterator_to_array` | 默认保留键，同键后值覆盖前值。传 `false` 则按访问顺序保留每个产出值 |
 
-本版未内置 `array_replace`。需要按原键覆盖普通值时，可用 `foreach ($updates as $k => $v) { $a[$k] = $v; }`。`array_merge` 会重编整数键。目标元素已有引用时，直接赋值还会更新该引用关联的变量。
+<a id="replace"></a>
+
+### 按键覆盖与引用
+
+`array_replace($array, ...$replacements)` 至少接收一个数组。首个数组提供原始键序和追加位置。后面的数组从左到右处理，重复的键取最后的值，键的位置不变。覆盖时替换结果中的成员，原引用指向的变量不受这次覆盖影响。新值本身是共享引用时，结果可继续通过它写回。
+
+```php
+$a = [8 => 2, 'cfg' => ['left' => 1]];
+$x =& $a[8];
+$y = 5;
+$b = array_replace($a, [8 => &$y, 'cfg' => ['right' => 3], 12 => 4]);
+$b[8] = 7;
+// $x === 2, $y === 7
+// $b === [8 => 7, 'cfg' => ['right' => 3], 12 => 4]
+```
+
+`array_merge` 会重编整数键。`$a[8] = 7` 则会直接修改 `$x`。当前未提供 `array_replace_recursive`。
+
+### 集合比较与计数
+
+`array_diff` 会先校验全部数组参数。首个数组为空时直接返回新的空数组。只有一项时先将该项转为字符串，再按顺序比较后续元素，命中后立即返回，不再调用后面对象的 `__toString`。未命中时保留原表及其追加位置，写入时才分离。
+
+`array_keys` 和单数组 `array_map` 遇到空数组会保留它的追加位置。例如 `$a = [90 => 1]; unset($a[90]); $b = array_keys($a); $b[] = 2;` 得到 `[91 => 2]`。改用 `array_values($a)` 则得到 `[0 => 2]`。
 
 `COUNT_RECURSIVE` 对同一个子数组出现在不同分支的情况分别计数。遇到当前路径上的循环引用时，计入该元素并停止向下递归，可通过 `DiagnosticCountRecursion` 观察。数组内的 `Countable` 对象按普通元素处理。
 
@@ -111,7 +138,29 @@ return [$same, array_keys($a), array_keys($b)]; // [true, [0, 8], [0, 1]]
 | `$b = $a; $b[1] = 5; unset($x);` | `[9, 9]` | 第一次写入已产生两个持有引用的数组成员 |
 | `$b = [...$a]; unset($x);` | `[9, 9]` | 展开时就复制了成员 |
 
-`array_values($a)` 对连续且追加位置紧随尾部的紧凑数组可推迟复制。`array_merge([], $a)` 和 `array_merge($a, [])` 对紧凑连续键或纯字符串键也可推迟复制，并保留原追加位置。`array_merge($a)`、`array_slice($a, 0)` 会立即复制成员。`array_map(null, $a, $b)` 将各列原有的引用单元放入对应行。[PHP 8.5 对照](../array_native_reference_test.go)
+`array_values($a)` 对连续且追加位置紧随尾部的紧凑数组可推迟复制。`array_merge([], $a)` 和 `array_merge($a, [])` 对紧凑连续键或纯字符串键也可推迟复制，并保留原追加位置。`array_merge($a)`、`array_slice($a, 0)` 和 `array_replace($a)` 在调用时决定复制后保留的引用。`iterator_to_array($a, false)` 始终在调用时复制成员。`array_map(null, $a, $b)` 将各列原有的引用单元放入对应行。[PHP 8.5 对照](../array_native_reference_test.go)
+
+键重编为连续整数后，后续的复制时机仍可能不同。以 `$a = [7, 8, 9]; unset($a[1]);` 开始，下表两种合并都得到 `[7, 9]`。随后执行 `$x =& $q[0]; $v = array_values($q); unset($x); $v[0] = 11;`。
+
+| 合并 | `$q[0]` | 原因 |
+| --- | ---: | --- |
+| `$q = array_merge([], $a);` | 11 | 首个数组是新空表，合并结果使用混合存储，`array_values` 立即复制成员 |
+| `$q = array_merge($a, []);` | 7 | 首个数组仍使用紧凑存储，合并结果可推迟复制到 `$v` 写入时 |
+
+对已删除全部元素的数组排序仍保留原追加位置。`sort` 等值排序可能把独占的空紧凑表转为混合表。多个变量按值共享时，排序前的分离会重新初始化空表的存储。[排序与空表测试](../array_reference_test.go)
+
+### 引用回调的写回
+
+`unset($x)` 解除了变量绑定，原数组中的引用单元仍可能存在。以 `$a = [1, 2, 3]; foreach ($a as &$x) {} unset($x);` 开始，分别执行下表操作，再调用 `array_map(static function (&$n) { return ++$n; }, $a);`。
+
+| 调用前的操作 | 调用后的 `$a` | 原因 |
+| --- | --- | --- |
+| `$h = $a; unset($h); $a[0] = 1;` | `[2, 3, 4]` | 写入时只剩一份数组，三个元素仍可写回 |
+| `$h = $a; $a[0] = 1;` | `[1, 2, 3]` | 写入时与 `$h` 分离，新表取得普通值 |
+| `$h =& $a; sort($a);` | `[2, 3, 4]` | 同一变量的另一个名字不会导致分离 |
+| `$a = array_replace($a);` | `[1, 2, 3]` | 调用时已经复制了成员 |
+
+`array_filter` 的值参数遵循相同的写回规则。回调声明引用形参却收到普通值时，PHP 发出警告，修改留在回调内。VM 可通过 [`DiagnosticByReference`](DIAGNOSTICS.md) 记录这类警告。业务中需要逐项改写时，优先显式使用 `foreach` 引用遍历，循环后解绑。
 
 ### 遍历来源和循环变量
 

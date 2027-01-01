@@ -402,7 +402,7 @@ func (r *run) resume(g *generator, sent Value, injected *Error, closing bool) {
 		r.depth--
 		if g.status != genPaused {
 			g.status = genDone
-			if f.fn.hasBorrows {
+			if f.fn.borrowSlot != 0 {
 				f.releaseBindings()
 			}
 			g.genFrame = nil

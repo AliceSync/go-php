@@ -102,7 +102,7 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 		if vm.inspect != nil {
 			vm.inspect.leave(f)
 		}
-		if !f.main && (f.fn.hasBorrows) {
+		if !f.main && f.fn.borrowSlot != 0 {
 			f.releaseBindings()
 		}
 		clear(slots[:space])
@@ -117,15 +117,20 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 	}()
 	if main {
 		f.parent = caller
-		for name, i := range fn.vars {
-			if name == "this" {
-				slots[i] = sc.self
-				continue
+		if caller == nil && fn.thisSlot == 0 && fn.mainNames != nil {
+			for mask := fn.localMask; mask != 0; {
+				i := mask.pop()
+				slots[i] = vm.global(fn.mainNames[i])
 			}
-			if caller != nil {
-				slots[i] = caller.includeRef(name)
-			} else {
-				slots[i] = vm.global(name)
+		} else {
+			for name, i := range fn.vars {
+				if name == "this" {
+					slots[i] = sc.self
+				} else if caller != nil {
+					slots[i] = caller.includeRef(name)
+				} else {
+					slots[i] = vm.global(name)
+				}
 			}
 		}
 	} else {
@@ -172,17 +177,27 @@ func (r *run) invokePHP(fn *function, sc scope, a arguments, caller *frame, main
 	return f.result, nil
 }
 
-// An iterator lives entirely in its temporary register. The data field
-// holds the source and n holds the cursor. Suspended frames retain both.
 func (f *frame) releaseBindings() {
-	for _, slot := range f.fn.vars {
-		f.slots[slot].dropBinding()
+	if slot := f.fn.borrowSlot; slot > 0 {
+		f.slots[slot-1].dropBinding()
+		return
+	}
+	if mask := f.fn.localMask; mask != 0 {
+		for mask != 0 {
+			f.slots[mask.pop()].dropBinding()
+		}
+	} else {
+		for _, slot := range f.fn.vars {
+			f.slots[slot].dropBinding()
+		}
 	}
 	for _, v := range f.extra {
 		v.dropBinding()
 	}
 }
 
+// An iterator lives entirely in its temporary register. The data field
+// holds the source and n holds the cursor. Suspended frames retain both.
 func (f *frame) iter(s *iterSite, v Value) Value {
 	r := f.r
 	var a *array
@@ -734,6 +749,10 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			f.unset(ins.aux.(*place))
 		case opAlias:
 			loc := ins.aux.([2]*place)
+			if variableElementAlias(loc) {
+				f.rebind(loc[0].base, borrow(f.elementAddress(loc[1])))
+				continue
+			}
 			ref := f.ref(loc[1])
 			dst := loc[0]
 			if len(dst.path) == 0 {
@@ -807,7 +826,7 @@ func (f *frame) execFrom(pc, start, end int) (int, *Error) {
 			if err != nil {
 				return 0, err
 			}
-			if producer != nil && producer.generator && !producer.hasBorrows && r.steps > 0 && r.steps&255 != 1 &&
+			if producer != nil && producer.generator && producer.borrowSlot == 0 && r.steps > 0 && r.steps&255 != 1 &&
 				f.temporaryIterator(producer, ins, &code[pc], v) {
 				pc++
 				continue

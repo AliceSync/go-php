@@ -4,6 +4,7 @@
 
 使用 `go run ./examples/builtins -list` 查看当前运行时提供的全局函数。[内置函数手册](BUILTINS.md)列出了签名和可运行示例。
 
+- 本轮新增全局函数 `array_replace`。已有同名 Go 绑定或 PHP 封装时，先改名再加载脚本。它按键浅覆盖，保留整数键，详见[数组示例](ARRAYS.md#replace)。
 - PHP 全局函数与内置函数重名时会报 `Error`。函数名忽略 ASCII 大小写。将业务函数移到命名空间或改名。
 - `vm.Bind` 和 `vm.Register` 拒绝覆盖内置函数。用 `errors.Is(err, php.ErrBuiltinConflict)` 区分此类冲突。不要静默跳过绑定，否则脚本可能调用签名或行为不同的内置函数。
 - `php.BuiltinNames()` 每次返回已排序的独立切片。它不包含类和常量。还需检查 `ArrayAccess`、`Countable`、`IteratorAggregate`、`Stringable`、`RoundingMode`，以及 `COUNT_*`、`ARRAY_FILTER_USE_*`、`PHP_ROUND_HALF_*` 和 `SORT_LOCALE_STRING`。已有 `Iterator` 实现需提供 `rewind`、`valid`、`current`、`key` 和 `next`。
@@ -27,7 +28,8 @@ v, err := vm.Eval(ctx, `namespace App; return trim(\trim(" X "));`)
 | 可迭代对象 | 实现 `Iterator` 或 `IteratorAggregate` 的对象使用迭代协议。展开、委托和收集都可能运行用户代码，并推进生成器 |
 | 排序 | 单数组排序校验标志类型，无法识别的整数标志回退到普通比较。多列排序仍会拒绝非法标志。区域比较固定为 C 规则 |
 | 可选诊断 | 默认关闭。若启用全部类别并将 Warning 或 Notice 升级为异常，请复核[诊断类别](DIAGNOSTICS.md)和回调引用处理 |
-| 执行预算 | 内置函数、迭代器方法和回调消耗执行预算。用实际输入复核 `MaxSteps`、`MaxDepth`、`MaxMemory` 和 `MaxArray` |
+| 数组复制 | [引用与键历史](ARRAYS.md#replace)会影响按引用回调、单元素 `array_diff`、`iterator_to_array($a, false)` 及空表排序。请复核依赖副本写回或下一个整数键的代码 |
+| 执行预算 | 直接绑定可减少扫描，已解绑引用或空表排序有时需额外检查持有者。用 `LastStats` 复核 `MaxSteps`、`MaxDepth`、`MaxMemory` 和 `MaxArray`。[本轮计数对照](PERFORMANCE_CHECKS.md) |
 
 ## 核对 Go 接入
 

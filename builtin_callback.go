@@ -72,7 +72,7 @@ func collectionBuiltin(r *run, name string, a arguments) Value {
 	if !cb.IsNull() {
 		argv = make([]Value, 1+asInt(mode == 1))
 	}
-	bulk := mode == 0 && target.affine()
+	bulk := mode == 0 && target.scalar != nil && (target.affine() || target.scalar.collectionTest != nil)
 	// This proof must not depend on whether fast execution is enabled.
 	// With scalar inputs these closures have no writes or nested calls.
 	stable := false
@@ -85,7 +85,10 @@ func collectionBuiltin(r *run, name string, a arguments) Value {
 	}
 	for i := 0; i < len(src.items); {
 		if bulk {
-			if count := target.filterIntegers(r, dst, src.items[i:], a.privateResult); count != 0 {
+			if count := target.filterBatch(r, dst, src.items[i:], a.privateResult); count != 0 {
+				if !stable {
+					copies.invalidate()
+				}
 				i += count
 				continue
 			}
@@ -127,16 +130,23 @@ func collectionBuiltin(r *run, name string, a arguments) Value {
 // method that may execute user code still goes through normal dispatch.
 // Callback state is private to this traversal, including on reentry.
 type collectionTarget struct {
-	value   Value
-	name    string
-	builtin builtin
-	scalar  *function
-	refs    *collectionRefs
-	hint    int
+	value      Value
+	name       string
+	builtin    builtin
+	scalar     *function
+	refs       *collectionRefs
+	hint       int
+	valuesOnly bool
 }
 
 func (r *run) collectionTarget(cb Value) collectionTarget {
 	t := collectionTarget{value: cb}
+	// Plain positional closures cannot write back to argument cells.
+	// Establish this before testing noFast so both modes bill the same.
+	if cb.kind == KindClosure {
+		cl := cb.data.(*closure)
+		t.valuesOnly = cl.target.IsNull() && cl.fn != nil && cl.fn.positional
+	}
 	if r.vm.noFast {
 		return t
 	}
@@ -212,7 +222,15 @@ func (t *collectionTarget) bindRefs(r *run, argv []Value) {
 func (t *collectionTarget) call(r *run, argv []Value) Value {
 	r.alloc(len(argv) * 32)
 	if t.refs != nil || len(argv) > 2 || len(argv) > 0 && argv[0].kind == kindRef || len(argv) > 1 && argv[1].kind == kindRef {
-		t.bindRefs(r, argv)
+		if t.valuesOnly {
+			for i, v := range argv {
+				if v.kind == kindRef {
+					argv[i] = v.read().share()
+				}
+			}
+		} else {
+			t.bindRefs(r, argv)
+		}
 	}
 	if fn := t.scalar; fn != nil && len(argv) == len(fn.params) && r.warmFrame(fn) {
 		if q := fn.collectionTest; q != nil {
@@ -254,12 +272,18 @@ func (r *run) mapArrays(a arguments) Value {
 		return inputs[0].share()
 	}
 	r.entries(n)
+	r.alloc(32 * len(inputs))
+	if len(inputs) == 1 && n == 0 {
+		return inputs[0].share()
+	}
 	out := r.builtinArray(n, a.privateResult)
 	dst := out.arr()
-	r.alloc(32 * len(inputs))
 	argv := make([]Value, len(inputs))
 	if len(inputs) == 1 {
 		src := inputs[0].arr()
+		if src.origin == mixedArray && !a.privateResult {
+			dst.origin = mixedArray
+		}
 		if (src.packed() || a.privateResult) && !r.vm.noFast {
 			dst.items = dst.items[:n]
 			dst.next, dst.hasInt = int64(n), n > 0
@@ -287,6 +311,9 @@ func (r *run) mapArrays(a arguments) Value {
 			dst.insert(mustKey(p.Key), p.Key, result)
 		}
 		return out
+	}
+	if n == 0 {
+		dst.origin = emptyPacked
 	}
 	for i := 0; i < n; i++ {
 		r.step(int64(len(inputs)))

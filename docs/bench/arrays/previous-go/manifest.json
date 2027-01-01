@@ -1,0 +1,60 @@
+{
+  "arch": "x86_64",
+  "binary_sha256": {
+    "after": "75a32baa10bca2a2d3e2993905090267078f777ca870353cad5c4d6c8ec4bf83",
+    "before": "27fdcc687a28a148eedc197fb102260b45ef7eef1353c40e7017c986fbc388cd"
+  },
+  "cases": [
+    "batch_invoice",
+    "batch_text",
+    "bind_256",
+    "business_text",
+    "byref_call",
+    "copy_256",
+    "diff_ids",
+    "empty_cursor",
+    "filter_256",
+    "filter_bind_256",
+    "foreach_256",
+    "holder",
+    "intersect_ids",
+    "live",
+    "locals_live_80",
+    "merge_256",
+    "plain",
+    "released",
+    "session_live",
+    "session_released",
+    "unique_ids"
+  ],
+  "cgo": false,
+  "cpu": 2,
+  "cpu_policy": {
+    "energy_performance_preference": "performance",
+    "scaling_driver": "intel_pstate",
+    "scaling_governor": "powersave"
+  },
+  "driver_sha256": "69ba1c24a971103c1567c615e9147fffc4987376c36eeb52af681de2482d4117",
+  "finished_utc": "2027-01-01T11:57:09.632199+00:00",
+  "format": 1,
+  "go": "go version go1.26.8 linux/amd64",
+  "gogc": 100,
+  "gomaxprocs": 1,
+  "model": "Intel(R) Core(TM) Ultra 5 225H",
+  "ms": 95,
+  "os": "Linux",
+  "paired": true,
+  "python": "3.14.4",
+  "rounds": 31,
+  "samples_sha256": "44ac8299c8461eeb21a0406bda633468e638d9f29b53474797df7e6a549b7f07",
+  "seed": 512,
+  "source_sha256": {
+    "after": "c8ae1eaca77b5e65048aaa8b2b4c62d833d6f2a30cf443c34bbab8ec4bc2af1c",
+    "before": "3d3a8fe29be7e115c522ae31ad77fc1d39876eab80a0a376e9b379cbd1111d4a"
+  },
+  "started_utc": "2027-01-01T11:53:51.396500+00:00",
+  "suite": "common",
+  "summary_sha256": "01e070c114eba79144871c89e1fbdca08d186402130e050f1f8ee6e5806ada04",
+  "threshold_pct": 3.0,
+  "tool_sha256": "8a8bf48905ff190689b152802f8da04901bdf5bb64291c95e9ebe20a7e4905fb"
+}

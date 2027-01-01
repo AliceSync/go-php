@@ -293,12 +293,12 @@ func formatDecimal(v Value, places int64, point, sep string, buf []byte) decimal
 		// PHP 8.5 formats up to 318 fractional places internally and
 		// pads the rest of a requested field with literal zeroes.
 		n := min(digits, 318)
-		integer = strconv.AppendFloat(buf[:0], math.Abs(x), 'f', n, 64)
-		if n > 0 {
-			cut := len(integer) - n
-			integer, fraction = integer[:cut-1], integer[cut:]
+		if buf == nil {
+			width = decimalFloatWidth(math.Abs(x), n)
+		} else {
+			integer, fraction = decimalParts(buf, math.Abs(x), n)
+			width = len(integer)
 		}
-		width = len(integer)
 	}
 	groups := (width - 1) / 3
 	if digits == 0 {
@@ -310,6 +310,48 @@ func formatDecimal(v Value, places int64, point, sep string, buf []byte) decimal
 	}
 	size += len(point) + groups*len(sep) + digits
 	return decimalLayout{integer, fraction, point, sep, digits, size, negative}
+}
+
+// Fixed-point conversion of a rounded magnitude can increase the
+// integer part by at most one. The width can grow only if the last
+// digit is 9 and the remaining fraction is at least a half.
+func decimalFloatWidth(x float64, digits int) int {
+	if x < 1<<63 {
+		n := uint64(x)
+		if n%10 != 9 || x-float64(n) < 0.5 {
+			return decimalWidth(n)
+		}
+	}
+	var scratch [64]byte
+	integer, _ := decimalParts(scratch[:], x, digits)
+	return len(integer)
+}
+
+// decimalParts only renders the already-rounded magnitude. If an exact
+// power of ten gives an integral product below 2^51, the real product
+// is within 1/4 of that integer. Fixed-point formatting must select it.
+// All other products retain the standard library's exact conversion.
+func decimalParts(buf []byte, x float64, digits int) ([]byte, []byte) {
+	if digits <= 9 {
+		scale := math.Pow10(digits)
+		product := x * scale
+		if product < 1<<51 && product == math.Trunc(product) {
+			n, d := uint64(product), uint64(scale)
+			integer := strconv.AppendUint(buf[:0], n/d, 10)
+			if digits == 0 {
+				return integer, nil
+			}
+			// The leading 1 supplies exactly the required zero padding.
+			parts := strconv.AppendUint(integer, d+n%d, 10)
+			return integer, parts[len(integer)+1:]
+		}
+	}
+	parts := strconv.AppendFloat(buf[:0], x, 'f', digits, 64)
+	if digits == 0 {
+		return parts, nil
+	}
+	cut := len(parts) - digits
+	return parts[:cut-1], parts[cut:]
 }
 
 // decimalWidth counts bytes without materializing any digits.

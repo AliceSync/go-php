@@ -1,0 +1,10 @@
+block,group,engine,version,opcache,cached,jit_enabled,jit_on,jit_kind,jit_buffer
+1,builtins,jit,8.5.4,1,2,1,1,5,67108848
+1,builtins,opcache,8.5.4,1,2,0,0,0,0
+1,builtins,cli,8.5.4,0,0,0,0,-1,0
+2,builtins,cli,8.5.4,0,0,0,0,-1,0
+2,builtins,opcache,8.5.4,1,2,0,0,0,0
+2,builtins,jit,8.5.4,1,2,1,1,5,67108848
+3,builtins,opcache,8.5.4,1,2,0,0,0,0
+3,builtins,jit,8.5.4,1,2,1,1,5,67108848
+3,builtins,cli,8.5.4,0,0,0,0,-1,0

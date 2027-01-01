@@ -372,7 +372,8 @@ func TestBuiltinNumberOperand(t *testing.T) {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			p := checkedPlan(t, "return "+tc.expr+";", tc.label, tc.eligible)
 			values := []php.Value{php.Int(0), php.Int(-1), php.Int(-950), php.Int(1000), php.Int(-9223372036854775808), php.Int(9223372036854775807),
-				php.Float(1.005), php.Float(-0.001), php.Float(9007199254740992), php.Float(1.23e300), php.Float(math.Inf(1)), php.Float(math.NaN()), php.String("42"), php.Null(), php.List()}
+				php.Float(1.005), php.Float(-0.001), php.Float(9.5), php.Float(-99.995), php.Float(999.999999),
+				php.Float(math.Nextafter(1000, 0)), php.Float(math.Nextafter(1e16, 0)), php.Float(9007199254740992), php.Float(1.23e300), php.Float(math.Inf(1)), php.Float(math.NaN()), php.String("42"), php.Null(), php.List()}
 			for _, v := range values {
 				for j, prec := range []int64{-20, -19, -2, 0, 1, 2, 19, 32, 33, 1200} {
 					sep := []php.Value{php.String(","), php.String(""), php.Null(), php.String("字"), php.Int(7), php.String(strings.Repeat("a", 128)), php.String(strings.Repeat("b", 129)), php.List()}[j%8]

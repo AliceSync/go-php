@@ -6,7 +6,7 @@ import (
 )
 
 func init() {
-	for _, name := range strings.Fields("array_key_first array_key_last array_slice array_reverse array_merge array_column array_chunk array_combine array_flip array_sum array_diff array_intersect array_unique") {
+	for _, name := range strings.Fields("array_key_first array_key_last array_slice array_reverse array_merge array_replace array_column array_chunk array_combine array_flip array_sum array_diff array_intersect array_unique") {
 		builtins[name] = arrayBuiltin
 	}
 }
@@ -35,6 +35,8 @@ func arrayBuiltin(r *run, name string, a arguments) Value {
 	switch name {
 	case "array_merge":
 		return r.mergeArrays(a)
+	case "array_replace":
+		return r.replaceArrays(a)
 	case "array_diff", "array_intersect":
 		return r.arraySet(a, name == "array_intersect")
 	case "array_slice":
@@ -75,6 +77,10 @@ func arrayBuiltin(r *run, name string, a arguments) Value {
 		return copies.arrayRange(rows[lo:hi], keep, false)
 	case "array_reverse":
 		keep := len(a.values) > 1 && r.boolArg(a, 1)
+		if !keep && n == 0 && src.initializedPacked() {
+			r.entries(0)
+			return Value{kind: KindArray, data: &array{origin: emptyPacked}}
+		}
 		if !keep && src.packed() && !r.vm.noFast {
 			return copies.listRange(rows, true, a.privateResult)
 		}
@@ -160,6 +166,14 @@ func (copies *arrayCopy) listRange(rows []Pair, reverse, private bool) Value {
 	dst := out.arr()
 	dst.items = dst.items[:n]
 	dst.next, dst.hasInt = int64(n), n > 0
+	// Only an unchanged packed prefix can be copied with the original
+	// keys. Longer ranges retain the ordinary interrupt checkpoints.
+	if !reverse && n >= 8 && n < 1024 && rows[0].Key == Int(0) {
+		if src := copies.inputs[0].arr(); src.packed() && !src.mayHaveRefs() {
+			copyPlainRows(dst.items, rows, src.origin)
+			return out
+		}
+	}
 	for i := range rows {
 		if i&1023 == 1023 {
 			r.poll()
@@ -258,6 +272,18 @@ func (r *run) mergeArrays(a arguments) Value {
 	}
 	out := makeArray(size)
 	dst := out.arr()
+	// PHP selects the result storage from the first table. Reindexing
+	// the visible integer keys does not turn a mixed table into a packed
+	// one. A later array_values or merge with [] can observe this.
+	if len(a.values) != 0 {
+		if first := a.values[0].arr(); first.initializedPacked() {
+			if size == 0 {
+				dst.origin = emptyPacked
+			}
+		} else if size != 0 {
+			dst.origin = mixedArray
+		}
+	}
 	for _, input := range a.values {
 		r.step(1)
 		for _, p := range input.arr().items {
@@ -279,6 +305,72 @@ func (r *run) mergeArrays(a arguments) Value {
 		}
 	}
 	return out
+}
+
+// array_replace is shallow. The first table supplies the insertion order
+// and the next integer key, including the history of deleted tail keys.
+// Later tables overwrite the member itself, never the value of an alias.
+func (r *run) replaceArrays(a arguments) Value {
+	if len(a.values) == 0 {
+		fail("ArgumentCountError", "array_replace expects at least one array")
+	}
+	first := arrayArg(a, 0)
+	unchanged := true
+	for i := 1; i < len(a.values); i++ {
+		r.step(1)
+		if len(arrayArg(a, i).items) != 0 {
+			unchanged = false
+		}
+	}
+	r.step(1 + int64(len(first.items)))
+	r.entries(len(first.items))
+	if unchanged && !first.mayHaveRefs() && len(first.items) != 0 {
+		return a.values[0].share()
+	}
+	if !first.packed() {
+		for i := range first.items {
+			if i&255 == 255 {
+				r.poll()
+			}
+			r.stringWork(first.items[i].Key)
+		}
+	}
+	copies := arrayCopy{r: r, src: first, inputs: a.values}
+	dst := first.duplicate(&copies)
+	for _, v := range a.values[1:] {
+		src := v.arr()
+		if n := len(src.items); !r.vm.noFast && n >= 8 && n <= len(dst.items) &&
+			src.packed() && dst.packed() && !src.mayHaveRefs() {
+			r.replacePrefix(dst.items[:n], src)
+			continue
+		}
+		for _, item := range src.items {
+			r.step(1)
+			r.stringWork(item.Key)
+			k := mustKey(item.Key)
+			if i, ok := dst.find(k); ok {
+				dst.items[i].Value = copies.putMember(dst, item.Value)
+				continue
+			}
+			r.newEntry(dst)
+			dst.insertKey(k, item.Key, copies.putMember(dst, item.Value))
+		}
+	}
+	return Value{kind: KindArray, data: dst}
+}
+
+// Both tables have consecutive keys. Overwriting a member replaces its
+// cell, even if that cell was a reference. Only the incoming rows must be
+// reference-free. Charge the first row of each block normally, then copy
+// only up to the next native poll or the end of the remaining step budget.
+func (r *run) replacePrefix(dst []Pair, src *array) {
+	for i := 0; i < len(dst); {
+		r.step(1)
+		n := min(len(dst)-i, 1+int(r.steps&255))
+		r.steps -= int64(n - 1)
+		copyPlainRows(dst[i:i+n], src.items[i:i+n], src.origin)
+		i += n
+	}
 }
 
 func (r *run) columnKey(a arguments, i int) Value {
@@ -515,6 +607,28 @@ func (r *run) arraySum(rows []Pair) Value {
 	return total
 }
 
+// PHP compares a single candidate directly, left to right. It returns
+// the original table on a miss, including its references and next key.
+// In particular, a match must suppress all later __toString calls.
+func (r *run) diffOne(inputs []Value) Value {
+	r.step(1)
+	needle := r.text(inputs[0].arr().items[0].Value.read())
+	r.byteWork(len(needle))
+	for _, input := range inputs[1:] {
+		r.step(1)
+		for _, p := range input.arr().items {
+			r.step(1)
+			s := r.text(p.Value.read())
+			r.byteWork(len(s))
+			if s == needle {
+				r.entries(0)
+				return makeArray(0)
+			}
+		}
+	}
+	return inputs[0].share()
+}
+
 func (r *run) arraySet(a arguments, intersect bool) Value {
 	copies := arrayCopy{r: r, inputs: a.values}
 	if len(a.values) == 0 {
@@ -523,11 +637,23 @@ func (r *run) arraySet(a arguments, intersect bool) Value {
 	for i := range a.values {
 		arrayArg(a, i)
 	}
+	if !intersect && a.values[0].Len() == 0 {
+		// PHP validates the arguments, then returns a fresh empty table
+		// without converting any of the other arrays' values to strings.
+		r.entries(0)
+		return makeArray(0)
+	}
+	if !intersect && a.values[0].Len() == 1 {
+		return r.diffOne(a.values)
+	}
 	if len(a.values) == 1 && intersect {
 		v := a.values[0]
 		r.entries(v.Len())
 		r.step(int64(v.Len()))
 		return Value{kind: KindArray, data: v.arr().clone(r)}
+	}
+	if !r.vm.noFast && integerInputs(a.values) {
+		return r.integerSet(a.values, intersect)
 	}
 	// Record the last consecutive array containing a string. Duplicates in
 	// one array never count for a subsequent array.
@@ -580,6 +706,18 @@ func (copies *arrayCopy) unique(rows []Pair, flag int64) Value {
 	mode, fold := flag&^8, flag&8 != 0
 	if mode == 2 || mode == 5 {
 		r.alloc(48 * n)
+		if !r.vm.noFast && !fold && integerInputs(copies.inputs[:1]) {
+			seen := intMembership{base: uint64(rows[0].Value.n) &^ 255}
+			for i := range rows {
+				r.step(1)
+				p := &rows[i]
+				if seen.get(p.Value.n) == 0 {
+					seen.put(p.Value.n, 1)
+					dst.insert(mustKey(p.Key), p.Key, p.Value)
+				}
+			}
+			return out
+		}
 		seen := make(map[string]struct{}, n)
 		for _, p := range rows {
 			r.step(1)

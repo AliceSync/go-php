@@ -371,6 +371,8 @@ func (vm *VM) checkValue(x Value, d int, seen map[*array]dataShape) (dataShape, 
 		// A live reference traversal can attach new cells after suspension.
 		if a.byRef {
 			shape = 0
+		} else if a.hasEmptyHistory() {
+			shape |= emptyHistoryBit
 		}
 		for i := range a.items {
 			v := a.items[i].Value

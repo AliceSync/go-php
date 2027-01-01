@@ -2,6 +2,7 @@ package php
 
 import (
 	"math"
+	"math/bits"
 	"slices"
 )
 
@@ -13,7 +14,42 @@ func WithOptimizations(enabled bool) Option { return func(vm *VM) { vm.noFast = 
 // They contain no VM values. Never deserialize or trust an optimizer plan.
 type fastPlan interface{ label() string }
 
+// Small scopes can enumerate their variables without starting a map
+// iterator, allocating a per-function slice or visiting temporary registers.
+type localSet uint64
+
+func (m *localSet) pop() int {
+	slot := bits.TrailingZeros64(uint64(*m))
+	*m &= *m - 1
+	return slot
+}
+
+// A named binding can only be borrowed by foreach or an element alias.
+// Includes can rebind arbitrary names in the caller, including extra slots.
+func (f *function) recordBorrow(slot int) {
+	if f.borrowSlot == 0 {
+		f.borrowSlot = slot + 1
+	} else if f.borrowSlot != slot+1 {
+		f.borrowSlot = -1
+	}
+}
+
 func (f *function) optimize(g *compileGuard) {
+	var mask localSet
+	for _, slot := range f.vars {
+		if uint(slot) >= 64 {
+			mask = 0
+			break
+		}
+		mask |= 1 << slot
+	}
+	f.localMask = mask
+	if mask != 0 && f.name == "{main}" {
+		f.mainNames = make([]string, bits.Len64(uint64(mask)))
+		for name, slot := range f.vars {
+			f.mainNames[slot] = name
+		}
+	}
 	f.positional = len(f.params) > 0 && len(f.params) <= 8
 	if f.positional {
 		for _, p := range f.params {
@@ -94,8 +130,17 @@ func (f *function) optimize(g *compileGuard) {
 				}
 			}
 		}
-		if x.op == opRequire || x.op == opInclude {
-			f.hasBorrows = true // included code may bind a local with foreach
+		switch x.op {
+		case opRequire, opInclude:
+			f.borrowSlot = -1
+		case opAlias:
+			if loc := x.aux.([2]*place); variableElementAlias(loc) {
+				f.recordBorrow(loc[0].base)
+			}
+		case opNext:
+			if it := x.aux.(*iterSite); it.byRef {
+				f.recordBorrow(it.val)
+			}
 		}
 		if x.op == opConst && pc+1 < len(f.code) {
 			x.read = literalRead(x, &f.code[pc+1])
@@ -124,9 +169,6 @@ func (f *function) optimize(g *compileGuard) {
 			}
 		}
 		if x.op == opNext && x.a > pc && x.a <= len(f.code) {
-			if x.aux.(*iterSite).byRef {
-				f.hasBorrows = true
-			}
 			x.tuple = unpackWidth(f.code[pc:x.a])
 			if x.tuple == 0 {
 				x.moves = iterationMoves(f.code[pc:x.a])
@@ -528,7 +570,7 @@ func (r *run) reservePacked(dst *Value, n int64) (*array, int64) {
 
 // Select a candidate for scratch storage. Locals are eligible at return,
 // main variables only at their next assignment. Reject instructions
-// capable of publishing cells (including references, calls, closures,
+// capable of publishing cells (including references, user calls, closures,
 // modules, and global/static bindings). The runtime also checks ownership
 // and rejects shared snapshots, associative arrays and composite results.
 func (f *function) privateLocal() int {
@@ -545,6 +587,23 @@ func (f *function) privateLocal() int {
 		switch x.op {
 		case opEmptyArray:
 			reg = x.a + 1
+		case opArray, opPush, opPut:
+			// By-value literals share their children. A reference insertion,
+			// spread or escaping call is still excluded.
+			if f.name == "{main}" {
+				return 0
+			}
+		case opCall:
+			s := x.aux.(*callSite)
+			if f.name == "{main}" || s.op != "call" || s.dynamic >= 0 || s.firstClass || s.fallback != "" ||
+				(s.name != "array_merge" && s.name != "array_replace") {
+				return 0
+			}
+			for _, arg := range s.args {
+				if arg.spread {
+					return 0
+				}
+			}
 		case opSort:
 			reg = x.b + 1
 		case opWrite:
